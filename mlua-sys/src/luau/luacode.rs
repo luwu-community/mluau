@@ -4,9 +4,11 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::os::raw::{c_char, c_int, c_void};
 use std::{ptr, slice};
 
+/// Luwu: the options `luwu_compile` takes (`luwu_CompileOptions` in luacode.h). The fields up to `disabledBuiltins`
+/// are upstream's `lua_CompileOptions`; Luwu's come after them.
 #[repr(C)]
 #[non_exhaustive]
-pub struct lua_CompileOptions {
+pub struct luwu_CompileOptions {
     pub optimizationLevel: c_int,
     pub debugLevel: c_int,
     pub typeInfoLevel: c_int,
@@ -14,23 +16,23 @@ pub struct lua_CompileOptions {
     pub vectorLib: *const c_char,
     pub vectorCtor: *const c_char,
     pub vectorType: *const c_char,
-    pub vectorPrecision: c_int,
     pub mutableGlobals: *const *const c_char,
     pub userdataTypes: *const *const c_char,
     pub librariesWithKnownMembers: *const *const c_char,
     pub libraryMemberTypeCallback: Option<lua_LibraryMemberTypeCallback>,
     pub libraryMemberConstantCallback: Option<lua_LibraryMemberConstantCallback>,
     pub disabledBuiltins: *const *const c_char,
-    // Luwu: the language the source is written in, one of the LUA_LANGUAGE_* constants
+    pub vectorPrecision: c_int,
+    /// The language the source is written in, one of the `LUA_LANGUAGE_*` constants
     pub language: c_int,
 }
 
-// Luwu: values of lua_CompileOptions::language (lua_Language in luacode.h)
+// Luwu: values of luwu_CompileOptions::language (lua_Language in luacode.h)
 pub const LUA_LANGUAGE_LUWU: c_int = 0;
 pub const LUA_LANGUAGE_LUAU: c_int = 1;
 pub const LUA_LANGUAGE_LUA: c_int = 2;
 
-impl Default for lua_CompileOptions {
+impl Default for luwu_CompileOptions {
     fn default() -> Self {
         Self {
             optimizationLevel: 1,
@@ -40,14 +42,14 @@ impl Default for lua_CompileOptions {
             vectorLib: ptr::null(),
             vectorCtor: ptr::null(),
             vectorType: ptr::null(),
-            vectorPrecision: 0,
             mutableGlobals: ptr::null(),
             userdataTypes: ptr::null(),
             librariesWithKnownMembers: ptr::null(),
             libraryMemberTypeCallback: None,
             libraryMemberConstantCallback: None,
             disabledBuiltins: ptr::null(),
-            // Luau, as mlua compiles it: Luwu syntax is opt-in. The C API's own default is Luwu.
+            vectorPrecision: 0,
+            // Luau, as mlua compiles it: Luwu syntax is opt-in. luwu_compile's own default is Luwu.
             language: LUA_LANGUAGE_LUAU,
         }
     }
@@ -96,11 +98,11 @@ unsafe extern "C" {
 }
 
 unsafe extern "C-unwind" {
-    #[link_name = "luau_compile"]
-    pub fn luau_compile_(
+    #[link_name = "luwu_compile"]
+    pub fn luwu_compile_(
         source: *const c_char,
         size: usize,
-        options: *mut lua_CompileOptions,
+        options: *const luwu_CompileOptions,
         outsize: *mut usize,
     ) -> *mut c_char;
 }
@@ -109,15 +111,15 @@ unsafe extern "C" {
     fn free(p: *mut c_void);
 }
 
-pub unsafe fn luau_compile(source: &[u8], mut options: lua_CompileOptions) -> Vec<u8> {
+pub unsafe fn luwu_compile(source: &[u8], options: luwu_CompileOptions) -> Vec<u8> {
     let mut outsize = 0;
-    let data_ptr = luau_compile_(
+    let data_ptr = luwu_compile_(
         source.as_ptr() as *const c_char,
         source.len(),
-        &mut options,
+        &options,
         &mut outsize,
     );
-    assert!(!data_ptr.is_null(), "luau_compile failed");
+    assert!(!data_ptr.is_null(), "luwu_compile failed");
     let data = slice::from_raw_parts(data_ptr as *mut u8, outsize).to_vec();
     free(data_ptr as *mut c_void);
     data

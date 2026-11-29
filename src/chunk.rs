@@ -244,7 +244,7 @@ pub enum Language {
 }
 
 impl Language {
-    // the lua_CompileOptions::language value
+    // the luwu_CompileOptions::language value
     fn ffi_value(self) -> std::os::raw::c_int {
         match self {
             Language::Luwu => ffi::LUA_LANGUAGE_LUWU,
@@ -602,7 +602,7 @@ impl Compiler {
         }
 
         let bytecode = unsafe {
-            let mut options = ffi::lua_CompileOptions::default();
+            let mut options = ffi::luwu_CompileOptions::default();
             options.optimizationLevel = self.optimization_level as c_int;
             options.debugLevel = self.debug_level as c_int;
             options.typeInfoLevel = self.type_info_level as c_int;
@@ -621,7 +621,7 @@ impl Compiler {
             }
             options.disabledBuiltins = disabled_builtins_ptr;
             options.language = self.language.ffi_value();
-            ffi::luau_compile(source.as_ref(), options)
+            ffi::luwu_compile(source.as_ref(), options)
         };
 
         if bytecode.first() == Some(&0) {

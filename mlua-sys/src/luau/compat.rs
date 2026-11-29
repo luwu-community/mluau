@@ -396,9 +396,9 @@ pub unsafe fn luaL_loadbufferenvx(
             env -= 1;
         }
         let data_ud = lua_newuserdatadtor(L, mem::size_of::<*mut c_char>(), data_dtor) as *mut *mut c_char;
-        let mut options = lua_CompileOptions::default();
+        let mut options = luwu_CompileOptions::default();
         options.language = language;
-        let data = luau_compile_(data, size, &mut options, &mut size);
+        let data = luwu_compile_(data, size, &options, &mut size);
         ptr::write(data_ud, data);
         // By deferring the `free(data)` to the userdata destructor, we ensure that
         // even if `luau_load` throws an error, the `data` is still released.

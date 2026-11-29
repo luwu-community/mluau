@@ -1010,6 +1010,8 @@ void TypeChecker2::visit(AstStat* stat)
         return visit(s);
     else if (auto s = stat->as<AstStatPush>())
         return visit(s);
+    else if (auto s = stat->as<AstStatOkAssign>())
+        return visit(s);
     else if (auto s = stat->as<AstStatFunction>())
         return visit(s);
     else if (auto s = stat->as<AstStatLocalFunction>())
@@ -1356,6 +1358,16 @@ void TypeChecker2::visit(AstStatReturn* ret)
         return;
     }
 
+    // Luwu: a value the parser couldn't read (`return (a, b)`) already has a parse error, so the values aren't compared
+    // with the return type. Upstream compares them and reports a second error about the same code.
+    bool unreadable = std::any_of(ret->list.begin(), ret->list.end(), [](AstExpr* expr) { return expr->is<AstExprError>(); });
+    if (unreadable)
+    {
+        for (AstExpr* expr : ret->list)
+            visit(expr, ValueContext::RValue);
+        return;
+    }
+
     auto [head, _] = extendTypePack(*module->internalTypes, builtinTypes, expectedRetType, ret->list.size);
 
     // Luwu literal types: a returned table checked against the literal fields of the return type
@@ -1404,11 +1416,16 @@ void TypeChecker2::visit(AstStatReturn* ret)
         actualHead.push_back(lastType);
     }
 
+    // Luwu: `return error("x")` in a function that returns several values. The call never returns, so it fits any list
+    // of return values. Upstream compares its one `never` against the whole list and reports the count.
+    std::optional<TypeId> firstTailValue = actualTail ? first(*actualTail) : std::nullopt;
+    bool tailNeverReturns = firstTailValue && get<NeverType>(follow(*firstTailValue));
+
     // After all that, we still fire a pack subtype test to determine
     // whether we have a well-formed return statement. We only fire
     // this if all the previous subtype tests have succeeded, lest
     // we double error.
-    if (isSubtype)
+    if (isSubtype && !tailNeverReturns)
     {
         padOmittedOptionalReturns(actualHead, actualTail, expectedRetType);
         auto reconstructedRetType = module->internalTypes->addTypePack(TypePack{std::move(actualHead), std::move(actualTail)});
@@ -1930,6 +1947,16 @@ void TypeChecker2::visit(AstStatCompoundAssign* stat)
     TypeId varTy = lookupType(stat->var);
 
     testIsSubtype(*resultTy, varTy, stat->location);
+}
+
+// Luwu ok operators: `var ?= value` checks value like `var = value`. The read of var's old value isn't visited: its
+// children are var's.
+void TypeChecker2::visit(AstStatOkAssign* stat)
+{
+    AstExpr* vars[] = {stat->var};
+    AstExpr* values[] = {stat->value};
+    AstStatAssign assign{stat->location, AstArray<AstExpr*>{vars, 1}, AstArray<AstExpr*>{values, 1}};
+    visit(&assign);
 }
 
 void TypeChecker2::visit(AstStatFunction* stat)
@@ -2679,6 +2706,8 @@ void TypeChecker2::checkTraitRefs(AstStatClass* stat, const AstArray<AstClassTra
         std::optional<std::string> got;
         // the entry names a trait whose type failed to check, e.g. one exported from a module that failed to export
         bool isBrokenTrait = false;
+        // the entry is a name with no value or type of that name
+        bool notInScope = false;
 
         const ExternType* valueType = globalValue ? get<ExternType>(follow(*globalValue)) : nullptr;
         bool isTraitValue = valueType && valueType->root == builtinTypes->traitType;
@@ -2708,7 +2737,7 @@ void TypeChecker2::checkTraitRefs(AstStatClass* stat, const AstArray<AstClassTra
                     got = "nil";
             }
             else if (global && !globalValue)
-                got = "nil";
+                notInScope = true;
             else if (AstExprIndexName* index = ref.trait->as<AstExprIndexName>())
             {
                 // `mod.Trait`, where `mod` is a required module that has no such type. Any other expression is only
@@ -2735,6 +2764,8 @@ void TypeChecker2::checkTraitRefs(AstStatClass* stat, const AstArray<AstClassTra
                 ref.trait->location
             );
         }
+        else if (notInScope)
+            reportError(GenericError{format("A trait named '%s' is not in scope here", global->name.value)}, ref.trait->location);
         else if (isClass && stat->isTrait)
             reportError(GenericError{"This is a class, traits are not allowed to depend on classes (only other traits)"}, ref.trait->location);
         else if (isClass)
@@ -3409,6 +3440,18 @@ void TypeChecker2::visit(AstExpr* expr, ValueContext context)
         return visit(e->classOf, context);
     else if (auto e = expr->as<AstExprTry>())
         return visit(e->expr, ValueContext::RValue);
+    else if (auto e = expr->as<AstExprOkStep>())
+        return visit(e->expr, ValueContext::RValue);
+    else if (auto e = expr->as<AstExprOkTest>())
+        return visit(e->expr, ValueContext::RValue);
+    else if (auto e = expr->as<AstExprOkChain>())
+        return visit(e->expr, ValueContext::RValue);
+    else if (auto e = expr->as<AstExprOkCoalesce>())
+    {
+        visit(e->left, ValueContext::RValue);
+        visit(e->right, ValueContext::RValue);
+        return;
+    }
     else if (auto e = expr->as<AstExprError>())
         return visit(e);
     else
@@ -4877,6 +4920,12 @@ struct SelfAliasCollector : AstVisitor
         return true;
     }
 
+    bool visit(AstStatOkAssign* node) override
+    {
+        markWritten(node->var);
+        return true;
+    }
+
     bool visit(AstStatFunction* node) override
     {
         markWritten(node->name);
@@ -4931,6 +4980,16 @@ static bool isClassValue(const ExternType* cls, NotNull<BuiltinTypes> builtinTyp
     return cls->root == builtinTypes->classType || cls->root == builtinTypes->traitType;
 }
 
+// Luwu Traits (rfcs/classes/traits.md): a receiver as written when it's a name, and `fallback` otherwise
+static std::string writtenReceiver(const AstExpr* objectExpr, const std::string& fallback)
+{
+    if (const AstExprLocal* local = objectExpr ? objectExpr->as<AstExprLocal>() : nullptr)
+        return local->local->name.value;
+    if (const AstExprGlobal* global = objectExpr ? objectExpr->as<AstExprGlobal>() : nullptr)
+        return global->name.value;
+    return fallback;
+}
+
 // Luwu Traits (rfcs/classes/traits.md): writing a `shared` field through an object, which the runtime refuses with the
 // same message. The receiver is named as written when it's a name, and by its class otherwise. A scoped field's `prop` is
 // `Trait.name`, after a ':' `separator`.
@@ -4942,12 +5001,7 @@ void TypeChecker2::reportSharedFieldWrite(
     const char* separator
 )
 {
-    std::string receiver = cls->name;
-    if (const AstExprLocal* local = objectExpr ? objectExpr->as<AstExprLocal>() : nullptr)
-        receiver = local->local->name.value;
-    else if (const AstExprGlobal* global = objectExpr ? objectExpr->as<AstExprGlobal>() : nullptr)
-        receiver = global->name.value;
-
+    std::string receiver = writtenReceiver(objectExpr, cls->name);
     std::string message = format(
         "%s%s%s is shared between all objects of its class and cannot be mutated through this object; mutate it through class '%s' instead",
         receiver.c_str(),
@@ -4956,6 +5010,69 @@ void TypeChecker2::reportSharedFieldWrite(
         cls->name.c_str()
     );
     reportError(GenericError{std::move(message)}, location);
+}
+
+// Luwu Traits (rfcs/classes/traits.md): `mod.Json` when a local `mod` in scope before `use` holds `trait` as `Json`, and ""
+// when no local holds it
+static std::string pathToTrait(const Scope* scope, const ExternType* trait, const AstExprGlobal* use)
+{
+    const std::string& name = trait->name;
+    for (const Scope* s = scope; s; s = s->parent.get())
+    {
+        // the first local by name, so the help doesn't depend on hash order
+        std::string found;
+        for (const auto& [symbol, binding] : s->bindings)
+        {
+            const TableType* table = symbol.local ? get<TableType>(follow(binding.typeId)) : nullptr;
+            bool beforeUse = binding.location.begin < use->location.begin;
+            if (!table || !beforeUse)
+                continue;
+
+            auto prop = table->props.find(name);
+            bool holdsTrait = prop != table->props.end() && prop->second.readTy && traitOfValue(*prop->second.readTy) == trait;
+            if (!holdsTrait)
+                continue;
+
+            std::string local = symbol.local->name.value;
+            if (found.empty() || local < found)
+                found = std::move(local);
+        }
+
+        if (!found.empty())
+            return found + "." + name;
+    }
+    return "";
+}
+
+void TypeChecker2::reportUnknownTraitQualifier(const AstExprIndexName* indexName, const AstExprGlobal* trait)
+{
+    NotNull<Scope> scope = stack.back();
+    UnknownSymbol error = unknownVariableError(unknownVariableExplainer(), trait, *scope, module->notes);
+
+    TypeId receiverType = follow(lookupType(indexName->expr));
+    const ExternType* receiver = get<ExternType>(receiverType);
+    bool throughClass = receiver && isClassValue(receiver, builtinTypes);
+    std::optional<TypeId> objectType = throughClass ? objectTypeOfClassValue(builtinTypes, receiverType) : std::nullopt;
+    const ExternType* cls = objectType ? get<ExternType>(follow(*objectType)) : receiver;
+
+    UnknownSymbol::TraitQualifier qualifier;
+    qualifier.receiver = writtenReceiver(indexName->expr, cls ? cls->name : "obj");
+    qualifier.receiverIsClass = throughClass;
+    if (indexName->op == ':')
+        qualifier.access = std::string(":") + indexName->index.value + "()";
+    else
+        qualifier.access = std::string(".") + indexName->index.value;
+
+    for (TypeId implemented : cls ? cls->implementedTraits : std::vector<TypeId>{})
+    {
+        const ExternType* implementedTrait = get<ExternType>(follow(implemented));
+        if (implementedTrait && implementedTrait->name == trait->name.value)
+            qualifier.path = pathToTrait(scope.get(), implementedTrait, trait);
+    }
+
+    error.traitQualifier = std::move(qualifier);
+    error.showHelp = helpifier.enabled;
+    reportError(std::move(error), trait->location);
 }
 
 // Luwu Traits (rfcs/classes/traits.md): whether `objectTy` is an object whose class implements the trait `trait` (an object type),
@@ -5134,6 +5251,13 @@ void TypeChecker2::visit(AstExprIndexName* indexName, ValueContext context)
     if (indexName->qualifiedTrait)
     {
         visit(indexName->expr, ValueContext::RValue);
+
+        const AstExprGlobal* unboundTrait = indexName->qualifiedTrait->as<AstExprGlobal>();
+        if (unboundTrait && !indexName->dynamicTrait && !stack.back()->lookup(unboundTrait->name))
+        {
+            reportUnknownTraitQualifier(indexName, unboundTrait);
+            return;
+        }
 
         TypeId traitValue = lookupType(indexName->qualifiedTrait);
         const ExternType* trait = traitOfValue(traitValue);
@@ -8654,6 +8778,12 @@ bool TypeChecker2::testPotentialLiteralIsSubtype(AstExpr* expr, TypeId expectedT
         return passes;
     }
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): each arm's value, like an if-else expression's branches
+    // Luwu ok operators: an ok value skips the arms of `x ? case ...` and is the match's value, so the whole type is
+    // checked
+    else if (auto match = expr->as<AstExprMatch>(); match && match->okPosition)
+    {
+        return testIsSubtype(exprType, expectedType, expr->location);
+    }
     else if (auto match = expr->as<AstExprMatch>())
     {
         bool passes = true;

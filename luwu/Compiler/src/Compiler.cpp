@@ -7993,6 +7993,121 @@ struct Compiler
         bytecode.emitABC(LOP_POP, target, container, 0);
     }
 
+    // Luwu ok operators: tests whether the value in reg is ok, and returns the label of a jump taken when it is
+    // (`jumpWhenOk`) or when it isn't
+    size_t compileOkTestJump(AstNode* node, uint8_t reg, bool jumpWhenOk)
+    {
+        RegScope rs(this);
+        uint8_t flag = allocReg(node, 1u);
+
+        bytecode.emitABC(LOP_OKTEST, flag, reg, 0);
+
+        size_t jumpLabel = bytecode.emitLabel();
+        bytecode.emitAD(jumpWhenOk ? LOP_JUMPIF : LOP_JUMPIFNOT, flag, 0);
+        return jumpLabel;
+    }
+
+    // Luwu ok operators: `x?` as a boolean, true when x isn't ok
+    void compileExprOkTest(AstExprOkTest* expr, uint8_t target)
+    {
+        RegScope rs(this);
+        uint8_t reg = allocReg(expr, 1u);
+        compileExprTemp(expr->expr, reg);
+        bytecode.emitABC(LOP_OKTEST, reg, reg, 0);
+        bytecode.emitABC(LOP_NOT, target, reg, 0);
+    }
+
+    // Luwu ok operators: `x?` in a chain. compileExprOkChain moves a failed step's value into the chain's target at the
+    // chain's end.
+    void compileExprOkStep(AstExprOkStep* expr, uint8_t target)
+    {
+        LUAU_ASSERT(!okChains.empty());
+
+        compileExpr(expr->expr, target);
+
+        size_t failLabel = compileOkTestJump(expr, target, /* jumpWhenOk= */ false);
+        okChains.back()->failures.push_back({failLabel, target});
+    }
+
+    void compileExprOkChain(AstExprOkChain* expr, uint8_t target, bool targetTemp)
+    {
+        OkChain chain;
+        okChains.push_back(&chain);
+        compileExpr(expr->expr, target, targetTemp);
+        okChains.pop_back();
+
+        // A step that tested the target itself has nothing to move
+        std::vector<size_t> doneJumps;
+        std::vector<OkChainFailure> moves;
+        for (const OkChainFailure& failure : chain.failures)
+        {
+            if (failure.reg == target)
+                doneJumps.push_back(failure.jumpLabel);
+            else
+                moves.push_back(failure);
+        }
+
+        if (!moves.empty())
+        {
+            doneJumps.push_back(bytecode.emitLabel());
+            bytecode.emitAD(LOP_JUMP, 0, 0);
+        }
+
+        for (size_t i = 0; i < moves.size(); ++i)
+        {
+            patchJump(expr, moves[i].jumpLabel, bytecode.emitLabel());
+            bytecode.emitABC(LOP_MOVE, target, moves[i].reg, 0);
+
+            // the last move falls through to the end
+            if (i + 1 < moves.size())
+            {
+                doneJumps.push_back(bytecode.emitLabel());
+                bytecode.emitAD(LOP_JUMP, 0, 0);
+            }
+        }
+
+        patchJumps(expr, doneJumps, bytecode.emitLabel());
+    }
+
+    // Luwu ok operators: `left ? right`
+    void compileExprOkCoalesce(AstExprOkCoalesce* expr, uint8_t target, bool targetTemp)
+    {
+        RegScope rs(this);
+
+        // As for `or`: computing into a target that isn't a temporary could clobber a local the right side reads
+        uint8_t reg = targetTemp ? target : allocReg(expr, 1u);
+
+        compileExprTemp(expr->left, reg);
+        size_t okLabel = compileOkTestJump(expr, reg, /* jumpWhenOk= */ true);
+        compileExprTemp(expr->right, reg);
+        patchJump(expr, okLabel, bytecode.emitLabel());
+
+        if (target != reg)
+            bytecode.emitABC(LOP_MOVE, target, reg, 0);
+    }
+
+    // Luwu ok operators: `var ?= value`, which evaluates var's table and key once, like a compound assignment
+    void compileStatOkAssign(AstStatOkAssign* stat)
+    {
+        RegScope rs(this);
+
+        LValue var = compileLValue(stat->var, rs);
+
+        // Optimization: assign to locals directly
+        uint8_t target = (var.kind == LValue::Kind_Local) ? var.reg : allocReg(stat, 1u);
+
+        if (var.kind != LValue::Kind_Local)
+            compileLValueUse(var, target, /* set= */ false, stat->var);
+
+        size_t okLabel = compileOkTestJump(stat, target, /* jumpWhenOk= */ true);
+        compileExpr(stat->value, target);
+
+        if (var.kind != LValue::Kind_Local)
+            compileAssign(var, target, stat->var);
+
+        patchJump(stat, okLabel, bytecode.emitLabel());
+    }
+
     void compileExprUnary(AstExprUnary* expr, uint8_t target)
     {
         RegScope rs(this);
@@ -8015,7 +8130,7 @@ struct Compiler
         // Luwu Table Comprehensions (rfcs/control-flow/table-comprehensions.md): nothing can observe the table in `#{ for ... }`, so only
         // its length is computed and the table is never built
         AstExprTableComprehension* counted = expr->op == AstExprUnary::Op::Len ? expr->expr->as<AstExprTableComprehension>() : nullptr;
-        if (counted && !counted->item->isMap())
+        if (counted && !counted->item->isMap() && !comprehensionReadsTable(counted))
             return compileComprehensionCount(counted, target);
 
         uint8_t re = compileExprAuto(expr->expr, rs);
@@ -8411,6 +8526,26 @@ struct Compiler
         compileMatchSubject(expr->subject);
 
         std::vector<size_t> endJumps;
+
+        // Luwu ok operators: an ok subject of `x ? case ...` is the match's value, and only the other values reach the arms
+        if (expr->okPosition)
+        {
+            // a subject the compiler folded to a constant has no register
+            int subjectReg = getLocalReg(expr->subject.local);
+            uint8_t subject = subjectReg >= 0 ? uint8_t(subjectReg) : allocReg(expr, 1u);
+            if (subjectReg < 0)
+            {
+                AstExprLocal read(expr->subject.value->location, expr->subject.local, /* upvalue= */ false);
+                compileExprTemp(&read, subject);
+            }
+
+            size_t notOkLabel = compileOkTestJump(expr, subject, /* jumpWhenOk= */ false);
+            bytecode.emitABC(LOP_MOVE, target, subject, 0);
+            endJumps.push_back(bytecode.emitLabel());
+            bytecode.emitAD(LOP_JUMP, 0, 0);
+            patchJump(expr, notOkLabel, bytecode.emitLabel());
+        }
+
         for (const AstMatchArm& arm : expr->arms)
         {
             auto compileValue = [&]()
@@ -8530,7 +8665,8 @@ struct Compiler
     // table grown one element at a time.
     void compileExprTableComprehension(AstExprTableComprehension* expr, uint8_t target, bool targetTemp)
     {
-        if (options.optimizationLevel >= 2 && tryCompileConstantComprehension(expr, target))
+        bool readsTable = comprehensionReadsTable(expr);
+        if (options.optimizationLevel >= 2 && !readsTable && tryCompileConstantComprehension(expr, target))
             return;
 
         RegScope rs(this);
@@ -8574,15 +8710,52 @@ struct Compiler
             bytecode.emitABC(LOP_LOADN, counter, 0, 0);
         }
 
-        comprehensionFrames.push_back({table, counter, presizeLoop});
+        size_t localsBefore = localStack.size();
+        if (readsTable)
+            pushLocal(expr->it, table, kDefaultAllocPc);
+
+        comprehensionFrames.push_back({table, counter, presizeLoop, /* appendsByLength= */ readsTable && !isMap});
         compileStat(expr->loop);
         comprehensionFrames.pop_back();
 
-        if (!isMap && sized)
+        closeLocals(localsBefore);
+        popLocals(localsBefore);
+
+        // the counter only knows the length while APPENDTABLE is the only writer
+        if (!isMap && sized && !readsTable)
             bytecode.emitABC(LOP_PRESIZETABLE, table, counter, LBC_PRESIZE_TRIM);
 
         if (table != target)
             bytecode.emitABC(LOP_MOVE, target, table, 0);
+    }
+
+    // Luwu Table Comprehensions (rfcs/control-flow/table-comprehensions.md): whether the comprehension reads `it`, the table it builds
+    static bool comprehensionReadsTable(AstExprTableComprehension* expr)
+    {
+        struct Visitor : AstVisitor
+        {
+            AstLocal* table = nullptr;
+            bool found = false;
+
+            bool visit(AstNode*) override
+            {
+                return !found;
+            }
+
+            bool visit(AstExprLocal* node) override
+            {
+                found = found || node->local == table;
+                return false;
+            }
+        };
+
+        if (!expr->it)
+            return false;
+
+        Visitor visitor;
+        visitor.table = expr->it;
+        expr->loop->visit(&visitor);
+        return visitor.found;
     }
 
     // Luwu Table Comprehensions (rfcs/control-flow/table-comprehensions.md): the trip count of a numeric for whose bounds and step are
@@ -8796,7 +8969,7 @@ struct Compiler
         uint8_t key = stat->key ? compileExprAuto(stat->key, rs) : kInvalidReg;
         uint8_t value = compileExprAuto(stat->value, rs);
 
-        if (!stat->key)
+        if (!stat->key && !frame.appendsByLength)
         {
             bytecode.emitABC(LOP_APPENDTABLE, frame.table, value, frame.counter);
             return;
@@ -8806,7 +8979,15 @@ struct Compiler
         bytecode.emitAD(LOP_JUMPXEQKNIL, value, 0);
         bytecode.emitAux(0);
 
-        if (stat->accumulate)
+        if (!stat->key)
+        {
+            // `it` can change the table's length, so the next element goes after whatever is there (table.insert's rule)
+            uint8_t index = allocReg(stat, 1u);
+            bytecode.emitABC(LOP_LENGTH, index, frame.table, 0);
+            emitAddOne(stat, index, index);
+            bytecode.emitABC(LOP_SETTABLE, value, frame.table, index);
+        }
+        else if (stat->accumulate)
             compileComprehensionAccumulate(stat, frame.table, key, value);
         else
             bytecode.emitABC(LOP_SETTABLE, value, frame.table, key);
@@ -8835,24 +9016,30 @@ struct Compiler
             bytecode.emitAux(0);
         }
 
+        emitAddOne(stat, counter, counter);
+
+        if (!knownValue)
+            patchJump(stat, skipLabel, bytecode.emitLabel());
+    }
+
+    // Luwu Table Comprehensions (rfcs/control-flow/table-comprehensions.md): `target = source + 1`
+    void emitAddOne(AstNode* node, uint8_t target, uint8_t source)
+    {
         int32_t one = bytecode.addConstantNumber(1.0);
         if (one < 0)
-            CompileError::raise(stat->location, "Exceeded constant limit; simplify the code to compile");
+            CompileError::raise(node->location, "Exceeded constant limit; simplify the code to compile");
 
         if (one <= 255)
         {
-            bytecode.emitABC(LOP_ADDK, counter, counter, uint8_t(one));
+            bytecode.emitABC(LOP_ADDK, target, source, uint8_t(one));
         }
         else
         {
             RegScope rs(this);
-            uint8_t step = allocReg(stat, 1u);
+            uint8_t step = allocReg(node, 1u);
             bytecode.emitABC(LOP_LOADN, step, 1, 0);
-            bytecode.emitABC(LOP_ADD, counter, counter, step);
+            bytecode.emitABC(LOP_ADD, target, source, step);
         }
-
-        if (!knownValue)
-            patchJump(stat, skipLabel, bytecode.emitLabel());
     }
 
     // Luwu Table Comprehensions (rfcs/control-flow/table-comprehensions.md): `[key] op= value`. The key's current value is combined
@@ -10162,6 +10349,22 @@ struct Compiler
         {
             compileExprTry(expr, target);
         }
+        else if (AstExprOkStep* expr = node->as<AstExprOkStep>())
+        {
+            compileExprOkStep(expr, target);
+        }
+        else if (AstExprOkTest* expr = node->as<AstExprOkTest>())
+        {
+            compileExprOkTest(expr, target);
+        }
+        else if (AstExprOkChain* expr = node->as<AstExprOkChain>())
+        {
+            compileExprOkChain(expr, target, targetTemp);
+        }
+        else if (AstExprOkCoalesce* expr = node->as<AstExprOkCoalesce>())
+        {
+            compileExprOkCoalesce(expr, target, targetTemp);
+        }
         else
         {
             LUAU_ASSERT(!"Unknown expression type");
@@ -10872,6 +11075,24 @@ struct Compiler
 
         AstStatIf guard(stat->location, condition, body, nullptr, std::nullopt, std::nullopt, stat->location);
         compileStatIf(&guard);
+    }
+
+    // Luwu ok operators: `x ? return v` as a statement runs the leave when x isn't ok
+    void compileStatOkLeave(AstExprOkCoalesce* expr)
+    {
+        AstExprDo* leave = asLeave(expr->right);
+        LUAU_ASSERT(leave);
+
+        size_t okLabel = 0;
+        {
+            RegScope rs(this);
+            uint8_t reg = allocReg(expr, 1u);
+            compileExprTemp(expr->left, reg);
+            okLabel = compileOkTestJump(expr, reg, /* jumpWhenOk= */ true);
+        }
+
+        compileStat(leave->body);
+        patchJump(expr, okLabel, bytecode.emitLabel());
     }
 
     void compileStatWhile(AstStatWhile* stat)
@@ -12289,6 +12510,10 @@ struct Compiler
                     patchJumps(stat, assertSkip, bytecode.emitLabel());
                 }
             }
+            else if (AstExprOkCoalesce* okLeave = asOkLeave(stat->expr))
+            {
+                compileStatOkLeave(okLeave);
+            }
             else if (isLeaveStatement(stat->expr))
             {
                 compileStatLeave(stat, stat->expr->as<AstExprBinary>());
@@ -12328,6 +12553,10 @@ struct Compiler
         else if (AstStatPush* stat = node->as<AstStatPush>())
         {
             compileStatPush(stat);
+        }
+        else if (AstStatOkAssign* stat = node->as<AstStatOkAssign>())
+        {
+            compileStatOkAssign(stat);
         }
         else if (AstStatFunction* stat = node->as<AstStatFunction>())
         {
@@ -12926,6 +13155,12 @@ struct Compiler
         }
 
         bool visit(AstStatCompoundAssign* node) override
+        {
+            escapeWrittenThrough(node->var);
+            return true;
+        }
+
+        bool visit(AstStatOkAssign* node) override
         {
             escapeWrittenThrough(node->var);
             return true;
@@ -14276,6 +14511,9 @@ struct Compiler
         uint8_t counter;
         // The loop whose header sizes the table with PRESIZETABLE, or null when the table isn't sized at runtime.
         AstStat* presizeLoop;
+        // An array comprehension that reads `it` appends at `#it + 1` instead of through `counter`, which only
+        // APPENDTABLE would keep up to date.
+        bool appendsByLength = false;
     };
     std::vector<ComprehensionFrame> comprehensionFrames;
 
@@ -14318,6 +14556,22 @@ struct Compiler
     // (tryCompileNewObjectFieldParameters), innermost last
     std::vector<AstStatClass*> fieldsExpansionStack;
     std::vector<Capture> captures;
+
+    // Luwu ok operators: a step of a chain that jumps to the chain's end when its value in `reg` isn't ok
+    struct OkChainFailure
+    {
+        size_t jumpLabel;
+        uint8_t reg;
+    };
+
+    // Luwu ok operators: a chain being compiled
+    struct OkChain
+    {
+        std::vector<OkChainFailure> failures;
+    };
+
+    // Luwu ok operators: the chains being compiled, innermost last
+    std::vector<OkChain*> okChains;
     std::vector<AstLocal*> exportedLocals;
     DenseHashMap<AstLocal*, uint8_t> exportedClasses{nullptr};
 };

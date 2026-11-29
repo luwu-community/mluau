@@ -410,6 +410,12 @@ struct LocalAssignmentFinder : AstVisitor
         return !assigned;
     }
 
+    bool visit(AstStatOkAssign* node) override
+    {
+        check(node->var);
+        return !assigned;
+    }
+
     bool visit(AstStatFunction* node) override
     {
         check(node->name);
@@ -2076,7 +2082,7 @@ std::optional<ConstraintGenerator::TraitInstantiation> ConstraintGenerator::inst
     if (!FFlag::LuwuGenericNominals || ref.typeArguments.size == 0)
         return std::nullopt;
 
-    std::optional<TypeFun> traitFun = scope->lookupTraitRef(ref);
+    std::optional<TypeFun> traitFun = lookupTraitRef(scope, ref);
     if (!traitFun || traitFun->typeParams.empty())
         return std::nullopt;
 
@@ -2186,9 +2192,26 @@ Property ConstraintGenerator::instantiateTraitProperty(
     return result;
 }
 
+std::optional<TypeFun> ConstraintGenerator::lookupTraitRef(const ScopePtr& scope, const AstClassTraitRef& ref)
+{
+    if (std::optional<TypeFun> found = scope->lookupTraitRef(ref))
+        return found;
+
+    // A local isn't solved yet, so a path through tables (`entities.Trait`) starts from the one value assigned to the local
+    // that the entry reads, `{ Trait = Trait }`. A local assigned more than one value isn't followed.
+    AstExprIndexName* path = ref.trait->as<AstExprIndexName>();
+    AstExprLocal* root = path ? pathRoot(path)->as<AstExprLocal>() : nullptr;
+    std::optional<TypeId> local = root ? scope->lookup(dfg->getDef(root)) : std::nullopt;
+    const TypeIds* assigned = local ? localTypes.find(*local) : nullptr;
+    if (!assigned || assigned->size() != 1)
+        return std::nullopt;
+
+    return objectsThroughTables(*assigned->begin(), path);
+}
+
 TypeId ConstraintGenerator::resolveTraitRef(const ScopePtr& scope, const AstClassTraitRef& ref)
 {
-    std::optional<TypeFun> traitFun = scope->lookupTraitRef(ref);
+    std::optional<TypeFun> traitFun = lookupTraitRef(scope, ref);
     if (!traitFun)
         return nullptr;
 
@@ -2849,7 +2872,7 @@ void ConstraintGenerator::checkTraitArguments(const ScopePtr& initializerScope, 
 
         // Each argument is the value of the parameter's field, and is checked against its type. A generic trait's field
         // types mention its own generic parameters, which the arguments aren't checked against.
-        std::optional<TypeFun> traitFun = initializerScope->lookupTraitRef(ref);
+        std::optional<TypeFun> traitFun = lookupTraitRef(initializerScope, ref);
         bool isGeneric = traitFun && (!traitFun->typeParams.empty() || !traitFun->typePackParams.empty());
 
         for (size_t i = 0; i < ref.args.size; ++i)
@@ -3971,6 +3994,8 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStat* stat)
         return visit(scope, a);
     else if (auto p = stat->as<AstStatPush>())
         return visit(scope, p);
+    else if (auto a = stat->as<AstStatOkAssign>())
+        return visit(scope, a);
     else if (auto f = stat->as<AstStatFunction>())
         return visit(scope, f);
     else if (auto f = stat->as<AstStatLocalFunction>())
@@ -5015,10 +5040,20 @@ static void bindFreeType(TypeId a, TypeId b)
 
 // Luwu Do Expressions (rfcs/control-flow/do-expressions.md): every value of a statement runs, so after a value that is `x or return`
 // (asLeaveGuard), `x` is truthy, and after `x and return`, falsy.
+// Luwu ok operators: after `x ? return` (asOkLeave), `x` is ok.
 void ConstraintGenerator::applyOrLeaveRefinements(const ScopePtr& scope, const AstArray<AstExpr*>& values)
 {
     for (AstExpr* value : values)
     {
+        if (AstExprOkCoalesce* okLeave = asOkLeave(value))
+        {
+            const RefinementKey* key = dfg->getRefinementKey(okLeave->left);
+            TypeId* okTy = okLeaveTypes.find(okLeave);
+            if (key && okTy)
+                updateRValueRefinements(scope, key->def, *okTy);
+            continue;
+        }
+
         AstExprBinary* guard = asLeaveGuard(value);
         if (!guard)
             continue;
@@ -5207,6 +5242,17 @@ RefinementId ConstraintGenerator::checkIfClauses(const ScopePtr& chainScope, con
     }
 
     return binds ? nullptr : conditions;
+}
+
+// Luwu ok operators: after `x ?= v`, x holds its old value's ok part or v
+ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatOkAssign* assign)
+{
+    TypeId oldTy = check(scope, assign->read).ty;
+    TypeId valueTy = check(scope, assign->value).ty;
+
+    TypeId resultTy = makeUnion({refineOk(scope, assign->location, oldTy, /* ok= */ true), valueTy});
+    visitLValue(scope, assign->var, resultTy);
+    return ControlFlow::None;
 }
 
 ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatIf* ifStatement)
@@ -7231,6 +7277,14 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExpr* expr, std::
         result = check(scope, selfClass->classOf, std::nullopt, forceSingleton);
     else if (auto tryExpr = expr->as<AstExprTry>())
         result = check(scope, tryExpr);
+    else if (auto step = expr->as<AstExprOkStep>())
+        result = check(scope, step);
+    else if (auto test = expr->as<AstExprOkTest>())
+        result = check(scope, test);
+    else if (auto chain = expr->as<AstExprOkChain>())
+        result = check(scope, chain);
+    else if (auto coalesce = expr->as<AstExprOkCoalesce>())
+        result = check(scope, coalesce, expectedType);
     else if (auto err = expr->as<AstExprError>())
     {
         // Open question: Should we traverse into this?
@@ -7457,8 +7511,11 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprIndexName* in
     {
         check(scope, indexName->expr);
 
-        // `obj:[expr].name` is typed through `expr`'s type once it's known
-        if (indexName->dynamicTrait)
+        // `obj:[expr].name` and a path that names no imported trait (`obj:formats.Json:name()`) are typed through the trait
+        // value's type once it's known
+        TypeId trait = indexName->dynamicTrait ? nullptr : resolveTraitRef(scope, qualifierTraitRef(indexName->qualifiedTrait));
+        bool typedByValue = indexName->dynamicTrait || (!trait && indexName->qualifiedTrait->is<AstExprIndexName>());
+        if (typedByValue)
         {
             TypeId traitValue = check(scope, indexName->qualifiedTrait).ty;
             TypeId name = arena->addType(SingletonType{StringSingleton{indexName->index.value}});
@@ -7466,7 +7523,6 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprIndexName* in
             return Inference{member};
         }
 
-        TypeId trait = resolveTraitRef(scope, qualifierTraitRef(indexName->qualifiedTrait));
         const ExternType* traitType = trait ? get<ExternType>(trait) : nullptr;
         if (traitType && traitType->traitInfo)
         {
@@ -7795,10 +7851,34 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprMatch* match,
     ScopePtr matchScope = childScope(match, scope);
     checkMatchSubject(matchScope, match->subject);
 
+    // Luwu ok operators: the arms of `x ? case ...` see only the part of x that isn't ok, and the rest is the match's value
+    std::optional<TypeId> okTy;
+    if (match->okPosition)
+        okTy = narrowOkMatchSubject(matchScope, match);
+
     Inference result = checkMatchArms(matchScope, match, 0, expectedType);
 
     scope->inheritAssignments(matchScope);
+    if (okTy)
+        return Inference{makeUnion(scope, match->location, *okTy, result.ty)};
     return result;
+}
+
+// Luwu ok operators: narrows the subject of `x ? case ...` to the part of x that isn't ok, and gives the part that is
+TypeId ConstraintGenerator::narrowOkMatchSubject(const ScopePtr& scope, AstExprMatch* match)
+{
+    // The parser gives these matches a hidden local for their subject (parseMatchSubject)
+    AstLocal* subject = match->subject.local;
+    if (!subject)
+        return builtinTypes->errorType;
+
+    DefId def = dfg->getDef(subject);
+    std::optional<TypeId> subjectTy = scope->lookup(def);
+    if (!subjectTy)
+        return builtinTypes->errorType;
+
+    updateRValueRefinements(scope, def, refineOk(scope, match->location, *subjectTy, /* ok= */ false));
+    return refineOk(scope, match->location, *subjectTy, /* ok= */ true);
 }
 
 // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the union of `match->arms[index]`'s value and the values of
@@ -7934,7 +8014,17 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTableComprehe
 
     comprehensionContexts.push_back(context);
 
+    // `it` has the table's type while the loop runs; the indexer is filled in once the items are checked
+    TypeId ty = arena->addType(TableType{TableState::Sealed, TypeLevel{}, scope.get()});
     ScopePtr loopScope = childScope(comprehension, scope);
+    if (AstLocal* it = comprehension->it)
+    {
+        loopScope->bindings[it] = Binding{ty, it->location};
+        DefId def = dfg->getDef(it);
+        loopScope->lvalueTypes[def] = ty;
+        updateRValueRefinements(loopScope, def, ty);
+    }
+
     visit(loopScope, comprehension->loop);
 
     ComprehensionContext checked = comprehensionContexts.back();
@@ -7972,7 +8062,6 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTableComprehe
             valueType = makeUnion(scope, item->value->location, valueType, builtinTypes->stringType);
     }
 
-    TypeId ty = arena->addType(TableType{TableState::Sealed, TypeLevel{}, scope.get()});
     TableType* ttv = getMutable<TableType>(ty);
     LUAU_ASSERT(ttv);
 
@@ -8086,6 +8175,79 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTry* tryExpr)
     TypeId resultTy = arena->addType(PendingExpansionType{std::nullopt, result, {valueTy, errorTy}, {}});
     addConstraint(globalScope, tryExpr->location, TypeAliasExpansionConstraint{/* target */ resultTy});
     return Inference{resultTy};
+}
+
+TypeId ConstraintGenerator::refineOk(const ScopePtr& scope, const Location& location, TypeId ty, bool ok)
+{
+    const BuiltinTypeFunctions& functions = *builtinTypes->typeFunctions;
+    if (ok)
+    {
+        TypeId notNone = arena->addType(NegationType{builtinTypes->noneType});
+        TypeId something = createTypeFunctionInstance(functions.refineFunc, {ty, builtinTypes->notNilType, notNone}, {}, scope, location);
+        return createTypeFunctionInstance(functions.okpartFunc, {something}, {}, scope, location);
+    }
+
+    TypeId nothing = arena->addType(UnionType{{builtinTypes->nilType, builtinTypes->noneType}});
+    TypeId empty = createTypeFunctionInstance(functions.refineFunc, {ty, nothing}, {}, scope, location);
+    TypeId notOk = createTypeFunctionInstance(functions.notokpartFunc, {ty}, {}, scope, location);
+    return makeUnion({empty, notOk});
+}
+
+// Luwu ok operators: `x?` is x's ok part, and the chain around it can give the rest
+Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprOkStep* step)
+{
+    TypeId ty = check(scope, step->expr).ty;
+
+    if (!okChainFallbacks.empty())
+        okChainFallbacks.back().push_back(refineOk(scope, step->location, ty, /* ok= */ false));
+
+    return Inference{refineOk(scope, step->location, ty, /* ok= */ true)};
+}
+
+// Luwu ok operators: `x?` is a boolean. When it's true, x is the part that isn't ok, and otherwise its ok part.
+Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprOkTest* test)
+{
+    TypeId ty = check(scope, test->expr).ty;
+
+    TypeId okTy = refineOk(scope, test->location, ty, /* ok= */ true);
+    TypeId notOkTy = refineOk(scope, test->location, ty, /* ok= */ false);
+    RefinementId refinement = refinementArena.proposition(dfg->getRefinementKey(test->expr), notOkTy, okTy);
+    return Inference{builtinTypes->booleanType, refinement};
+}
+
+// Luwu ok operators: a chain is the type of its last step, or what any failed step gives
+Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprOkChain* chain)
+{
+    struct PopFallbacks
+    {
+        std::vector<std::vector<TypeId>>& stack;
+        ~PopFallbacks()
+        {
+            stack.pop_back();
+        }
+    };
+
+    okChainFallbacks.emplace_back();
+    PopFallbacks pop{okChainFallbacks};
+
+    TypeId ty = check(scope, chain->expr).ty;
+
+    std::vector<TypeId> options = std::move(okChainFallbacks.back());
+    options.insert(options.begin(), ty);
+    return Inference{makeUnion(std::move(options))};
+}
+
+// Luwu ok operators: `a ? b` is a's ok part, or b
+Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprOkCoalesce* coalesce, std::optional<TypeId> expectedType)
+{
+    TypeId leftTy = check(scope, coalesce->left).ty;
+    TypeId rightTy = check(scope, coalesce->right, expectedType).ty;
+
+    TypeId okTy = refineOk(scope, coalesce->location, leftTy, /* ok= */ true);
+    if (asLeave(coalesce->right))
+        okLeaveTypes[coalesce] = okTy;
+
+    return Inference{makeUnion({okTy, rightTy})};
 }
 
 Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprInstantiate* explicitTypeInstantiation)
@@ -8789,8 +8951,8 @@ ConstraintGenerator::FunctionSignature ConstraintGenerator::checkFunctionSignatu
         );
     }
 
-    bool hasExplicitSelf;
-    bool hasSelf;
+    bool hasExplicitSelf = false;
+    bool hasSelf = false;
 
     if (FFlag::LuwuClasses)
     {

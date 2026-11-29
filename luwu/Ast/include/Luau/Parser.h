@@ -598,6 +598,7 @@ private:
 
     // prefixexp -> NAME | '(' expr ')'
     AstExpr* parsePrefixExpr();
+    AstExpr* parseParenthesizedValueList(Position start, AstExpr* first);
 
     // primaryexp -> prefixexp { `.' NAME | `[' exp `]' | TypeInstantiation | `:' NAME [TypeInstantiation] funcargs | funcargs }
     AstExpr* parsePrimaryExpr(bool asStatement);
@@ -606,6 +607,25 @@ private:
     bool positionIndexFollows();
     AstExpr* parsePositionIndex(Position start, AstExpr* expr);
     AstExpr* parseMethodCall(Position start, AstExpr* expr);
+    AstExpr* parseQualifiedTraitPath(Position start, AstExpr* object, AstExpr*& trait);
+
+    // Luwu ok operators: `x?.y`, `x?:m()` and `x?[k]` steps, `a ? b` and `x ?= v`
+    bool okQuestionTouchesValue();
+    bool okStepTokenFollows(bool touching);
+    bool okStepFollows();
+    bool spacedOkStepFollows();
+    bool okTestFollows();
+    bool okCoalesceFollows();
+    bool okAssignFollows();
+    AstExpr* parseOkStep(Position start, AstExpr* expr);
+    AstExpr* parseOkTest(Position start, AstExpr* expr);
+    void reportOkFallbackSpacing(const Location& question);
+    AstExpr* parseOkCoalesce(const Location& start, AstExpr* left);
+    // Luwu ok operators: what follows a `?`: a value, a leave (`? return v`, `? break`, `? continue`) or `case` arms
+    bool okLeaveFollows();
+    bool okArmFollows();
+    AstExpr* parseOkRight(const Location& start, AstExpr* left, Position opPosition);
+    AstStat* parseOkAssign(AstExpr* initial);
 
     // asexp -> simpleexp [`::' Type]
     AstExpr* parseAssertionExpr();
@@ -690,6 +710,8 @@ private:
     const PatternAlternative* bindingAlternative(const Pattern& pattern);
     AstExpr* buildMatchPattern(AstExpr* value, AstLocal* subject, const Pattern& pattern, const Location& start);
     AstExprMatchPattern* makeMatchPattern(AstExpr* value, AstLocal* subject, const Pattern& pattern, const Location& start);
+    bool testsWithoutBinding(const Pattern& pattern);
+    AstExprMatchPattern* makeFieldTestPattern(AstExpr* value, AstLocal* subject, const Pattern& pattern, const Location& start);
     AstArray<AstPatternAlternative> patternAlternatives(const Pattern& pattern);
     AstExpr* makePatternCheck(AstExpr* value, const Pattern& pattern, const Location& start);
     AstExpr* makeAlternativeTest(AstExpr* value, const PatternAlternative& alternative, bool negated, const Location& start);
@@ -727,13 +749,13 @@ private:
         PatternBindingsFrame outer
     );
     bool matchExpressionFollows();
-    AstExpr* parseMatchExpr(AstExprTry* tried = nullptr);
+    AstExpr* parseMatchExpr(AstExprTry* tried = nullptr, AstExpr* okSubject = nullptr, std::optional<Position> okPosition = std::nullopt);
     // Luwu try expressions: set while a `match` subject is parsed, so a `try` there leaves the `case` arms to the `match`
     bool inMatchSubject = false;
     AstStat* parseMatchStat(AstExprTry* tried = nullptr);
     bool matchStatementFollows();
     bool matchArmFollows();
-    AstMatchSubject parseMatchSubject(const Location& start, AstExprTry* tried = nullptr);
+    AstMatchSubject parseMatchSubject(const Location& start, AstExprTry* tried = nullptr, AstExpr* okSubject = nullptr);
     AstMatchArm parseMatchArmHead(AstLocal* subject);
     AstExpr* parseMatchArmValue(const char* introducer, bool& isContinue);
     AstStatBlock* parseMatchArmBlock();
@@ -741,6 +763,8 @@ private:
     void recordArmContinues(AstArray<AstMatchArm>& arms, const std::vector<size_t>& continues);
     bool parseCaseHead(AstLocal* subject, std::vector<AstIfClause>& chain);
     bool checkCaseBindingName(const Name& name);
+    AstLocal* hideTestedValue(AstExpr* value, AstStatLocal*& declaration);
+    AstExpr* declareBefore(AstStatLocal* declaration, AstExpr* test, const Location& start);
     AstExpr* parseCasePattern(AstLocal* subject);
     AstExpr* parseCaseAlternative(AstLocal* subject, bool reportMissingIs);
     AstExprCall* makeGlobalCall(AstName library, std::optional<AstName> function, const Location& location, std::initializer_list<AstExpr*> args);
@@ -1028,6 +1052,8 @@ private:
         // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `name is <pattern>` in a pattern after `is`,
         // which tests the bound value
         std::shared_ptr<Pattern> test;
+        // The `_` written in place of the name (`_ is Some(x)`), which binds nothing
+        std::optional<Location> placeholder;
         // `.(a, b)` after `is`, which tests for a bundle of that many values. `..` after the elements (`openEnded`)
         // allows more, and `.. as rest` binds them as a bundle.
         bool bundle = false;
@@ -1135,6 +1161,7 @@ private:
     AstName nameSelf;
     AstName nameSelfClass;
     AstName nameOf;
+    AstName nameIt;
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the globals and functions `is` / `implements`
     // call, and a `match` subject's hidden name
     AstName nameClass;
@@ -1232,6 +1259,9 @@ private:
     // Luwu: the line of the last "Incomplete statement" error. A word still being typed (`n o` on the way to `n or`)
     // splits into several statements on one line, and only the first is reported.
     std::optional<unsigned> incompleteStatementLine;
+
+    // Luwu: where the parentheses around a return statement's first value open, for the error on `return (a, b)`
+    Position returnValueParen = Position::missing();
 
     DenseHashMap<AstName, Location> declaredExportBindings;
     // Luwu Export Values (rfcs/export-values.md): exports declared without a value, reported once the module is parsed

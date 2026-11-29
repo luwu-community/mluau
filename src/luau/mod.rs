@@ -37,6 +37,9 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     // `try` expressions, which give a `collections.result`
     #[cfg(feature = "luwu-classes")]
     "DebugLuwuTryExpressions",
+    // the `?` ok operators (`a ? b`, `x ?= v`, `x?.y`) and `__ok`
+    #[cfg(feature = "luwu-classes")]
+    "DebugLuwuOkOperators",
     // integer literals (`7int`, `255u8`), the `integer` library and the `Error` variants it raises; it needs LuwuClasses
     #[cfg(feature = "luwu-classes")]
     "DebugLuwuIntegers"
