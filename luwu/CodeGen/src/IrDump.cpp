@@ -163,12 +163,33 @@ const char* getCmdName(IrCmd cmd)
         return "SUB_INT64";
     case IrCmd::MUL_INT64:
         return "MUL_INT64";
+    case IrCmd::STORE_INTEGER:
+        return "STORE_INTEGER";
+    case IrCmd::BITAND_INT64:
+        return "BITAND_INT64";
+    case IrCmd::BITOR_INT64:
+        return "BITOR_INT64";
+    case IrCmd::BITXOR_INT64:
+        return "BITXOR_INT64";
+    case IrCmd::BITLSHIFT_INT64:
+        return "BITLSHIFT_INT64";
+    case IrCmd::BITRSHIFT_INT64:
+        return "BITRSHIFT_INT64";
+    case IrCmd::BITROTATE_INT64:
+        return "BITROTATE_INT64";
+
     case IrCmd::DIV_INT64:
         return "DIV_INT64";
     case IrCmd::IDIV_INT64:
         return "IDIV_INT64";
     case IrCmd::CHECK_DIV_INT64:
         return "CHECK_DIV_INT64";
+    case IrCmd::ADD_INT64_CHECKED:
+        return "ADD_INT64_CHECKED";
+    case IrCmd::SUB_INT64_CHECKED:
+        return "SUB_INT64_CHECKED";
+    case IrCmd::MUL_INT64_CHECKED:
+        return "MUL_INT64_CHECKED";
     case IrCmd::MOD_INT64:
         return "MOD_INT64";
     case IrCmd::SEXTI8_INT:
@@ -401,10 +422,18 @@ const char* getCmdName(IrCmd cmd)
         return "LOAD_STORAGE_INT";
     case IrCmd::STORE_STORAGE_INT:
         return "STORE_STORAGE_INT";
+    case IrCmd::STORE_STORAGE_INTEGER:
+        return "STORE_STORAGE_INTEGER";
     case IrCmd::GET_STORAGE_ENTRY_ADDR:
         return "GET_STORAGE_ENTRY_ADDR";
+    case IrCmd::COPY_STORAGE_ENTRY:
+        return "COPY_STORAGE_ENTRY";
+    case IrCmd::STORE_STORAGE_PAYLOAD:
+        return "STORE_STORAGE_PAYLOAD";
     case IrCmd::CHECK_STORAGE_ELEMENT:
         return "CHECK_STORAGE_ELEMENT";
+    case IrCmd::TEXT_PUSH:
+        return "TEXT_PUSH";
     case IrCmd::INVOKE_FAST_METHOD:
         return "INVOKE_FAST_METHOD";
     case IrCmd::CHECK_CLASS_FIELDS_CONSTRUCTIBLE:

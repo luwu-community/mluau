@@ -687,8 +687,15 @@ static void autocompleteProps(
         auto isCompatibleCall = [typeArena, builtinTypes, &module, rootTy, calledWithSelf](const FunctionType* ftv)
         {
             // Strong match with definition is a success
+            // Luwu Declare Statements (rfcs/declare-statements.md): unless a declaration limits the method to some
+            // instantiations of a generic class with a union `self` (`concat(self: Vec<string> | Vec<number>)`) that
+            // the receiver isn't one of. Upstream has no way to annotate `self`.
             if (calledWithSelf == ftv->hasSelf)
-                return true;
+            {
+                std::optional<TypeId> selfTy = calledWithSelf ? first(ftv->argTypes) : std::nullopt;
+                bool limited = selfTy && get<UnionType>(follow(*selfTy));
+                return !limited || checkTypeMatch(module, rootTy, *selfTy, NotNull{module.getModuleScope().get()}, typeArena, builtinTypes);
+            }
 
             // Calls on extern types require strict match between how function is declared and how it's called
             if (get<ExternType>(rootTy))
@@ -3599,6 +3606,29 @@ AutocompleteResult autocomplete_(
     if (AstStatClass* classStat = node->as<AstStatClass>())
     {
         AutocompleteEntryMap ret;
+
+        // Luwu Traits (rfcs/classes/traits.md): inside `inherit(...)`, the words it doesn't have yet
+        for (const AstClassInheritPattern* pattern : classStat->inheritPatterns)
+        {
+            if (!pattern->openParenLocation)
+                continue;
+
+            Position open = pattern->openParenLocation->end;
+            bool afterOpen = open <= position && position.line == open.line;
+            bool beforeClose = !pattern->closeParenLocation || position <= pattern->closeParenLocation->begin;
+            if (!afterOpen || !beforeClose)
+                continue;
+
+            for (AstClassInheritWord word : {AstClassInherit_Own, AstClassInherit_Classes, AstClassInherit_Objects, AstClassInherit_Traits})
+            {
+                bool traitsInClass = word == AstClassInherit_Traits && !classStat->isTrait;
+                if (!(pattern->bits & word) && !traitsInClass)
+                    ret[toString(word)] = {AutocompleteEntryKind::Keyword};
+            }
+
+            return {std::move(ret), ancestry, AutocompleteContext::Keyword};
+        }
+
         ret["public"] = {AutocompleteEntryKind::Keyword};
         ret["private"] = {AutocompleteEntryKind::Keyword};
         ret["function"] = {AutocompleteEntryKind::Keyword};
@@ -3609,13 +3639,14 @@ AutocompleteResult autocomplete_(
         {
             ret["shared"] = {AutocompleteEntryKind::Keyword};
             ret["static"] = {AutocompleteEntryKind::Keyword};
+            ret["inherit"] = {AutocompleteEntryKind::Keyword};
         }
 
         if (classStat->isTrait)
         {
             ret["expect"] = {AutocompleteEntryKind::Keyword};
             ret["final"] = {AutocompleteEntryKind::Keyword};
-            ret["traitonly"] = {AutocompleteEntryKind::Keyword};
+            ret["own"] = {AutocompleteEntryKind::Keyword};
             ret["scoped"] = {AutocompleteEntryKind::Keyword};
         }
 

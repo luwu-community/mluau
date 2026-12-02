@@ -4,6 +4,8 @@
 #include "Luau/Ast.h"
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/BytecodeUtils.h"
+#include "Luau/CollectionMethods.h"
+#include "Luau/IntegerBuiltins.h"
 #include "Luau/Common.h"
 #include "Luau/Parser.h"
 #include "Luau/InsertionOrderedMap.h"
@@ -227,13 +229,8 @@ static bool isTraitConstantField(const AstClassProperty& prop)
 }
 
 // Luwu Traits (rfcs/classes/traits.md): whether a field is one of each object's, rather than one value on the class or
-// trait (`shared`, `static`, `traitonly`), which lives in a static slot like a function. A scoped field and a class's
+// trait (`shared`, `static`, `own`), which lives in a static slot like a function. A scoped field and a class's
 // value for one (`Animal.species = value`) aren't the class's fields either.
-static bool isObjectField(const AstClassProperty& prop)
-{
-    return prop.placement == AstClassMemberPlacement::Default && !prop.scopedLocation && !prop.qualifiedTrait;
-}
-
 // Luwu Traits (rfcs/classes/traits.md): a trait's scoped field that each object has a value of, and whose default isn't a
 // constant. Every object gets a fresh value, like a field default: the trait's `__traitinit` writes it, qualified.
 static bool isComputedScopedObjectField(const AstClassProperty& prop)
@@ -335,6 +332,8 @@ struct Compiler
         AstStatClass* trait;
         AstName name;
         AstExprFunction* function;
+        // a copy of a scoped function, which may share its name with an unscoped one
+        bool scoped = false;
     };
 
     Compiler(BytecodeBuilder& bytecode, const CompileOptions& options, AstNameTable& names)
@@ -977,6 +976,10 @@ struct Compiler
         if (FFlag::LuwuClasses && !expr->self && isKnownClassExpr(expr->func))
             return false;
 
+        // Luwu Integers (rfcs/integers.md): a bit method of an integer returns one value
+        if (FFlag::DebugLuwuIntegers && integerBitMethod(expr))
+            return false;
+
         // handles builtin calls that can't be constant-folded but are known to return one value
         // note: optimizationLevel check is technically redundant but it's important that we never optimize based on builtins in O1
         if (options.optimizationLevel >= 2)
@@ -1207,6 +1210,10 @@ struct Compiler
 
         for (size_t i = 0; i < expr->args.size; ++i)
         {
+            // Luwu Integers (rfcs/integers.md): a cast's mode is loaded by the import native code reads it from
+            bool castMode = bfid == LBF_INTEGER_CAST && i == 1 && opc != LOP_FASTCALL2K;
+            bool modeImported = castMode && compileIntegerModeImport(expr->args.data[i], uint8_t(regs + 1 + i));
+
             if (i > 0 && opc == LOP_FASTCALL2K)
             {
                 int32_t cid = getConstantIndex(expr->args.data[i]);
@@ -1214,6 +1221,10 @@ struct Compiler
                     CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
 
                 args[i] = cid;
+            }
+            else if (modeImported)
+            {
+                args[i] = uint8_t(regs + 1 + i);
             }
             else if (int reg = getExprLocalReg(expr->args.data[i]); reg >= 0)
             {
@@ -4410,78 +4421,6 @@ struct Compiler
         bytecode.emitABC(LOP_RETURN, object, 2, 0);
     }
 
-    // Luwu collections: the `.(key, value)` bundles an `OrderedMap(...)` call builds for its entries, passed as its
-    // arguments or as the items of a list literal. Empty when the call passes anything else.
-    std::vector<AstExprCall*> orderedMapEntryBundles(AstExprCall* expr)
-    {
-        if (!FFlag::DebugLuwuBuiltinClasses || expr->self)
-            return {};
-
-        Builtin builtin = getBuiltin(expr->func, globals, variables);
-        if (!builtin.isMethod("collections", "OrderedMap"))
-            return {};
-
-        std::vector<AstExpr*> entries(expr->args.begin(), expr->args.end());
-        AstExprTable* list = expr->args.size == 1 ? expr->args.data[0]->as<AstExprTable>() : nullptr;
-        if (list)
-        {
-            entries.clear();
-            for (const AstExprTable::Item& item : list->items)
-            {
-                if (item.kind != AstExprTable::Item::Kind::List)
-                    return {};
-                entries.push_back(item.value);
-            }
-        }
-
-        std::vector<AstExprCall*> bundles;
-        for (AstExpr* entry : entries)
-        {
-            if (bundleConstructionSize(entry) != 2)
-                return {};
-            bundles.push_back(entry->as<AstExprCall>());
-        }
-        return bundles;
-    }
-
-    // Luwu collections: `OrderedMap(.(k, v), ...)` and `OrderedMap({ .(k, v), ... })` compile to `OrderedMap()` and a
-    // `set` call per entry, so neither the bundles nor the list are built
-    bool tryCompileOrderedMapFromBundles(AstExprCall* expr, uint8_t target)
-    {
-        if (options.optimizationLevel < 1)
-            return false;
-
-        std::vector<AstExprCall*> bundles = orderedMapEntryBundles(expr);
-        if (bundles.empty())
-            return false;
-
-        RegScope rs(this);
-        uint8_t map = allocReg(expr, 1u);
-        compileExprTemp(expr->func, map);
-        bytecode.emitABC(LOP_CALL, map, 1, 2);
-
-        BytecodeBuilder::StringRef setName = sref(AstName("set"));
-        int32_t setId = bytecode.addConstantString(setName);
-        if (setId < 0)
-            CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
-
-        for (AstExprCall* bundle : bundles)
-        {
-            RegScope entryScope(this);
-            uint8_t regs = allocReg(bundle, 4u);
-            compileExprTempTop(bundle->args.data[0], uint8_t(regs + 2));
-            compileExprTempTop(bundle->args.data[1], uint8_t(regs + 3));
-
-            setDebugLine(bundle);
-            bytecode.emitABC(LOP_NAMECALL, regs, map, uint8_t(BytecodeBuilder::getStringHash(setName)));
-            bytecode.emitAux(setId);
-            bytecode.emitABC(LOP_CALL, regs, 4, 1);
-        }
-
-        bytecode.emitABC(LOP_MOVE, target, map, 0);
-        return true;
-    }
-
     // Luwu String Extensions (rfcs/string-extensions.md): how far isProvenString follows locals to the values that
     // initialized them
     static constexpr int kMaxStringProofDepth = 16;
@@ -4735,6 +4674,180 @@ struct Compiler
         }
     }
 
+    // Luwu collections: the `.(key, value)` bundles an `OrderedMap(...)` call builds for its entries, passed as its
+    // arguments or as the items of a list literal. Empty when the call passes anything else.
+    std::vector<AstExprCall*> orderedMapEntryBundles(AstExprCall* expr)
+    {
+        if (!FFlag::DebugLuwuBuiltinClasses || expr->self)
+            return {};
+
+        Builtin builtin = getBuiltin(expr->func, globals, variables);
+        if (!builtin.isMethod("collections", "OrderedMap"))
+            return {};
+
+        std::vector<AstExpr*> entries(expr->args.begin(), expr->args.end());
+        AstExprTable* list = expr->args.size == 1 ? expr->args.data[0]->as<AstExprTable>() : nullptr;
+        if (list)
+        {
+            entries.clear();
+            for (const AstExprTable::Item& item : list->items)
+            {
+                if (item.kind != AstExprTable::Item::Kind::List)
+                    return {};
+                entries.push_back(item.value);
+            }
+        }
+
+        std::vector<AstExprCall*> bundles;
+        for (AstExpr* entry : entries)
+        {
+            if (bundleConstructionSize(entry) != 2)
+                return {};
+            bundles.push_back(entry->as<AstExprCall>());
+        }
+        return bundles;
+    }
+
+    // Luwu collections: `OrderedMap(.(k, v), ...)` and `OrderedMap({ .(k, v), ... })` compile to `OrderedMap()` and a
+    // `set` call per entry, so neither the bundles nor the list are built
+    bool tryCompileOrderedMapFromBundles(AstExprCall* expr, uint8_t target)
+    {
+        if (options.optimizationLevel < 1)
+            return false;
+
+        std::vector<AstExprCall*> bundles = orderedMapEntryBundles(expr);
+        if (bundles.empty())
+            return false;
+
+        RegScope rs(this);
+        uint8_t map = allocReg(expr, 1u);
+        compileExprTemp(expr->func, map);
+        bytecode.emitABC(LOP_CALL, map, 1, 2);
+
+        BytecodeBuilder::StringRef setName = sref(AstName("set"));
+        int32_t setId = bytecode.addConstantString(setName);
+        if (setId < 0)
+            CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
+
+        for (AstExprCall* bundle : bundles)
+        {
+            RegScope entryScope(this);
+            uint8_t regs = allocReg(bundle, 4u);
+            compileExprTempTop(bundle->args.data[0], uint8_t(regs + 2));
+            compileExprTempTop(bundle->args.data[1], uint8_t(regs + 3));
+
+            setDebugLine(bundle);
+            bytecode.emitABC(LOP_NAMECALL, regs, map, uint8_t(BytecodeBuilder::getStringHash(setName)));
+            bytecode.emitAux(setId);
+            bytecode.emitABC(LOP_CALL, regs, 4, 1);
+        }
+
+        bytecode.emitABC(LOP_MOVE, target, map, 0);
+        return true;
+    }
+
+    // Luwu collections: the builtin to try first for `x:name(...)` when `name` is a `Vec` or `VecDeque` method taking the
+    // call's argument count (Luau/CollectionMethods.h), or -1
+    int collectionMethodBuiltin(AstExprCall* expr)
+    {
+        AstExprIndexName* method = expr->func->as<AstExprIndexName>();
+        if (!FFlag::DebugLuwuBuiltinClasses || !method || method->qualifiedTrait || method->selfQualified)
+            return -1;
+
+        const CollectionMethod* collectionMethod = findCollectionMethod(method->index.value);
+        bool argsFit = collectionMethod && int(expr->args.size) == collectionMethod->params &&
+                       (expr->args.size == 0 || !isExprMultRet(expr->args.data[expr->args.size - 1]));
+        return argsFit ? collectionMethod->bfid : -1;
+    }
+
+    // Luwu Integers (rfcs/integers.md): the builtin to try first for `i:name(...)` when `name` is a bit method of integers
+    // taking the call's argument count (Luau/IntegerBuiltins.h), or -1
+    int integerMethodBuiltin(AstExprCall* expr)
+    {
+        AstExprIndexName* method = expr->func->as<AstExprIndexName>();
+        if (!FFlag::DebugLuwuIntegers || !method || method->qualifiedTrait || method->selfQualified)
+            return -1;
+
+        const IntegerBitBuiltin* bits = findIntegerBitBuiltin(method->index.value);
+        bool argsFit = bits && int(expr->args.size) >= bits->minArgs && int(expr->args.size) <= bits->maxArgs &&
+                       (expr->args.size == 0 || !isExprMultRet(expr->args.data[expr->args.size - 1]));
+        return argsFit ? bits->bfid : -1;
+    }
+
+    // `x:name(...)` as the fastcall of the builtin `bfid`, with the method call as its fallback. The builtin runs only for
+    // the receivers it was made for, so anything else reaches the NAMECALL and runs its own `name`. The fastcall reads its
+    // operands from the registers it names, since the receiver isn't in the call's first argument register until NAMECALL
+    // has run.
+    void compileMethodFastcall(AstExprCall* expr, uint8_t target, uint8_t targetCount, bool targetTop, bool multRet, uint8_t regs, int bfid)
+    {
+        AstExprIndexName* method = expr->func->as<AstExprIndexName>();
+        LUAU_ASSERT(method && expr->args.size <= 2);
+
+        size_t operandCount = expr->args.size + 1;
+        bool secondIsConstant = operandCount == 2 && isConstant(expr->args.data[0]);
+        LuauOpcode opc = fastcallOpcode(operandCount, secondIsConstant);
+
+        uint8_t selfreg = regs;
+        if (int reg = getExprLocalReg(method->expr); reg >= 0)
+            selfreg = uint8_t(reg);
+        else
+            compileExprTempTop(method->expr, regs);
+
+        uint32_t operands[3] = {selfreg, 0, 0};
+        for (size_t i = 0; i < expr->args.size; ++i)
+        {
+            AstExpr* arg = expr->args.data[i];
+
+            if (opc == LOP_FASTCALL2K)
+            {
+                int32_t cid = getConstantIndex(arg);
+                if (cid < 0)
+                    CompileError::raise(expr->location, "Exceeded constant limit; simplify the code to compile");
+                operands[i + 1] = cid;
+            }
+            else if (int reg = getExprLocalReg(arg); reg >= 0)
+            {
+                operands[i + 1] = uint8_t(reg);
+            }
+            else
+            {
+                operands[i + 1] = uint8_t(regs + 2 + i);
+                compileExprTempTop(arg, uint8_t(operands[i + 1]));
+            }
+        }
+
+        if (bytecode.needsDebugRemarks())
+            bytecode.addDebugRemark("builtin method %s/%d", method->index.value, int(operandCount));
+
+        size_t fastcallLabel = bytecode.emitLabel();
+        emitFastcallN(opc, bfid, operands);
+
+        // the fallback: the arguments where CALL expects them after the receiver, then the method lookup
+        for (size_t i = 0; i < expr->args.size; ++i)
+        {
+            uint8_t argReg = uint8_t(regs + 2 + i);
+
+            if (opc == LOP_FASTCALL2K)
+                emitLoadK(argReg, operands[i + 1]);
+            else if (operands[i + 1] != argReg)
+                bytecode.emitABC(LOP_MOVE, argReg, uint8_t(operands[i + 1]), 0);
+        }
+
+        emitNamecall(method, regs, selfreg);
+
+        size_t callLabel = bytecode.emitLabel();
+        if (!bytecode.patchSkipC(fastcallLabel, callLabel))
+            CompileError::raise(expr->func->location, "Exceeded jump distance limit; simplify the code to compile");
+
+        bytecode.emitABC(LOP_CALL, regs, uint8_t(operandCount + 1), multRet ? 0 : uint8_t(targetCount + 1));
+
+        if (!targetTop)
+        {
+            for (size_t i = 0; i < targetCount; ++i)
+                bytecode.emitABC(LOP_MOVE, uint8_t(target + i), uint8_t(regs + i), 0);
+        }
+    }
+
     void compileExprCall(AstExprCall* expr, uint8_t target, uint8_t targetCount, bool targetTop = false, bool multRet = false)
     {
         LUAU_ASSERT(targetCount < 255);
@@ -4908,6 +5021,15 @@ struct Compiler
                 return compileStringMethodFastcall(expr, target, targetCount, targetTop, multRet, regs, methodBfid);
         }
 
+        // Luwu collections: a method call that may be on a `Vec` or `VecDeque` tries its builtin first
+        if (options.optimizationLevel >= 1 && expr->self)
+        {
+            if (int methodBfid = collectionMethodBuiltin(expr); methodBfid >= 0)
+                return compileMethodFastcall(expr, target, targetCount, targetTop, multRet, regs, methodBfid);
+            if (int methodBfid = integerMethodBuiltin(expr); methodBfid >= 0)
+                return compileMethodFastcall(expr, target, targetCount, targetTop, multRet, regs, methodBfid);
+        }
+
         if (bfid >= 0 && bytecode.needsDebugRemarks())
         {
             Builtin builtin = getBuiltin(expr->func, globals, variables);
@@ -5009,7 +5131,9 @@ struct Compiler
             }
 
             // Luwu Traits (rfcs/classes/traits.md): the trait of `obj:Trait:name(...)` goes in the function's register
-            if (fi->qualifiedTrait)
+            if (fi->selfQualified)
+                bytecode.emitABC(LOP_MOVE, regs, selfreg, 0);
+            else if (fi->qualifiedTrait)
                 compileExprTemp(fi->qualifiedTrait, regs);
         }
         else if (bfid < 0)
@@ -5919,10 +6043,79 @@ struct Compiler
     //   name clashes behave exactly as they do for a trait from another module.
     // - Copies every function with a body, including defaults the class overrides: an override can still call the trait's
     //   version with `Trait.method(self)`, and that runs the trait's code through this copy. Skips `expect` functions
-    //   (no body), and `traitonly` functions (a factory's `__create` and the `__implemented` hook among them), which belong
+    //   (no body), and `own` functions (a factory's `__create` and the `__implemented` hook among them), which belong
     //   to the trait, not the class.
     // - Also copies each trait's `__traitinit`, which construction runs for every object (LOP_INITTRAITS), so the trait's
     //   fields are computed natively too.
+    // Luwu Traits (rfcs/classes/traits.md): whether a trait has a member that the traits needing it get a copy of, or have to
+    // define as their own (`expect trait to implement own`)
+    static bool hasMembersForTraits(AstStatClass* trait)
+    {
+        for (const AstClassMember& member : trait->members)
+        {
+            const AstClassProperty* prop = member.get_if<AstClassProperty>();
+            const AstClassMethod* method = member.get_if<AstClassMethod>();
+            uint8_t bits = prop ? classPlacementBits(*prop) : classPlacementBits(*method);
+            AstClassExpectTarget target = prop ? prop->expectTarget : method->expectTarget;
+
+            bool ownExpectation = target == AstClassExpectTarget::Trait && bits == AstClassInherit_Own;
+            if ((bits & AstClassInherit_Traits) || ownExpectation)
+                return true;
+        }
+
+        return false;
+    }
+
+    // Luwu Traits (rfcs/classes/traits.md): where each trait that needs others gets its copies of their `inherit(traits)`
+    // members (LBC_NEWCLASSMEMBER_RESOLVETRAITCOPIES): right after the last statement among its own and those of the
+    // same-file traits it needs, directly or through others, once they all exist. A trait needing one from another
+    // module, through an expression the compiler can't follow, is resolved there too, since that module's traits exist by
+    // then. Traits whose needs have nothing to copy are left to resolve when first read.
+    void planTraitCopyResolution(AstStatBlock* root)
+    {
+        DenseHashMap<AstStatClass*, size_t> position{nullptr};
+        for (size_t i = 0; i < root->body.size; ++i)
+            if (AstStatClass* decl = root->body.data[i]->as<AstStatClass>())
+                position[decl] = i;
+
+        for (size_t i = 0; i < root->body.size; ++i)
+        {
+            AstStatClass* trait = root->body.data[i]->as<AstStatClass>();
+            if (!trait || !trait->isTrait || trait->needs.size == 0)
+                continue;
+
+            std::vector<AstStatClass*> closure{trait};
+            DenseHashSet<AstStatClass*> seen{nullptr};
+            seen.insert(trait);
+            bool reachesElsewhere = false;
+            bool anyCopies = false;
+            AstStatClass* last = trait;
+
+            for (size_t c = 0; c < closure.size(); ++c)
+            {
+                for (const AstClassTraitRef& ref : closure[c]->needs)
+                {
+                    AstStatClass* needed = sameFileTrait(ref.trait);
+                    reachesElsewhere |= !needed;
+
+                    if (!needed || seen.contains(needed))
+                        continue;
+
+                    seen.insert(needed);
+                    closure.push_back(needed);
+                    anyCopies |= hasMembersForTraits(needed);
+
+                    const size_t* at = position.find(needed);
+                    if (at && *at > *position.find(last))
+                        last = needed;
+                }
+            }
+
+            if (anyCopies || reachesElsewhere)
+                traitCopyResolution[last].push_back(trait);
+        }
+    }
+
     void buildTraitFunctionCopies(AstStatBlock* root, Allocator& allocator, std::vector<AstExprFunction*>& functionsToCompile)
     {
         for (AstStat* stat : root->body)
@@ -5949,12 +6142,14 @@ struct Compiler
                 {
                     const AstClassMethod* method = member.get_if<AstClassMethod>();
 
-                    bool traitOnly = method && (classFunctionPlacementFlags(*method) & LBC_CLASSMEMBER_TRAITONLY) != 0;
-                    if (!method || method->expectLocation || traitOnly)
+                    // a version of a needed trait's scoped member (`function Json.detect`) is copied by the VM, which
+                    // picks which trait's version a class gets
+                    bool traitOnly = method && LBC_CLASSMEMBER_ISTRAITONLY(classFunctionPlacementFlags(trait, *method));
+                    if (!method || method->expectLocation || traitOnly || method->qualifiedTrait)
                         continue;
 
                     AstExprFunction* copy = copyTraitFunction(decl, method->function, method->nameLocation, allocator, functionsToCompile);
-                    copies.push_back({trait, method->functionName, copy});
+                    copies.push_back({trait, method->functionName, copy, method->scopedLocation.has_value()});
                 }
 
                 // the trait's initializer too, which construction runs (LOP_INITTRAITS)
@@ -5970,35 +6165,47 @@ struct Compiler
         }
     }
 
-    // Luwu Traits (rfcs/classes/traits.md): the placement bits of a class's or trait's function (effectivePlacement)
-    static uint16_t classFunctionPlacementFlags(const AstClassMethod& method)
+    // Luwu Traits (rfcs/classes/traits.md): the LBC_CLASSMEMBER_* pattern bits of a placement's AstClassInheritWord bits. In a
+    // class, `own` and `classes` both mean the class value.
+    static uint16_t placementFlags(const AstStatClass* decl, uint8_t bits)
     {
-        // a scoped function is placed like any other, in the trait's slot of the class
-        uint16_t scoped = method.scopedLocation ? LBC_CLASSMEMBER_SCOPED : 0;
+        uint16_t flags = 0;
+        if (bits & AstClassInherit_Own)
+            flags |= LBC_CLASSMEMBER_OWN;
+        if (bits & AstClassInherit_Classes)
+            flags |= LBC_CLASSMEMBER_CLASSES;
+        if (bits & AstClassInherit_Objects)
+            flags |= LBC_CLASSMEMBER_OBJECTS;
+        if (bits & AstClassInherit_Traits)
+            flags |= LBC_CLASSMEMBER_TRAITS;
 
-        switch (effectivePlacement(method))
-        {
-        case AstClassMemberPlacement::Static:
-            return scoped | LBC_CLASSMEMBER_STATIC;
-        case AstClassMemberPlacement::TraitOnly:
-            return LBC_CLASSMEMBER_STATIC | LBC_CLASSMEMBER_TRAITONLY;
-        case AstClassMemberPlacement::Shared:
-        case AstClassMemberPlacement::Default:
-            break;
-        }
+        if (!decl->isTrait && (flags & LBC_CLASSMEMBER_ONVALUE) != 0)
+            flags |= LBC_CLASSMEMBER_ONVALUE;
 
-        return scoped;
+        return flags;
     }
 
-    // Luwu Traits (rfcs/classes/traits.md): who may provide an expected member
-    static uint16_t expectTargetFlags(AstClassExpectTarget target)
+    // Luwu Traits (rfcs/classes/traits.md): the placement bits of a class's or trait's function
+    static uint16_t classFunctionPlacementFlags(const AstStatClass* decl, const AstClassMethod& method)
+    {
+        uint16_t flags = placementFlags(decl, classPlacementBits(method));
+
+        // a scoped function is placed like any other, in the trait's slot of the class
+        if (method.scopedLocation && effectivePlacement(method) != AstClassMemberPlacement::TraitOnly)
+            flags |= LBC_CLASSMEMBER_SCOPED;
+
+        return flags;
+    }
+
+    // Luwu Traits (rfcs/classes/traits.md): who may provide an expected member, a LuauClassExpectTarget or 0 for anyone
+    static uint8_t expectTargetOf(AstClassExpectTarget target)
     {
         switch (target)
         {
         case AstClassExpectTarget::Class:
-            return LBC_CLASSMEMBER_EXPECTCLASS;
+            return LBC_EXPECTTARGET_CLASS;
         case AstClassExpectTarget::Trait:
-            return LBC_CLASSMEMBER_EXPECTTRAIT;
+            return LBC_EXPECTTARGET_TRAIT;
         case AstClassExpectTarget::Any:
             break;
         }
@@ -6009,15 +6216,9 @@ struct Compiler
     // Luwu Traits (rfcs/classes/traits.md): the bits of a field on the class value
     static uint16_t classFieldFlags(AstStatClass* decl, const AstClassProperty& prop)
     {
-        uint16_t flags = LBC_CLASSMEMBER_CLASSFIELD;
-        if (prop.placement == AstClassMemberPlacement::Static || prop.placement == AstClassMemberPlacement::TraitOnly)
-            flags |= LBC_CLASSMEMBER_STATIC;
-        if (prop.placement == AstClassMemberPlacement::TraitOnly)
-            flags |= LBC_CLASSMEMBER_TRAITONLY;
+        uint16_t flags = LBC_CLASSMEMBER_FIELD | placementFlags(decl, classPlacementBits(prop));
         if (prop.scopedLocation)
             flags |= LBC_CLASSMEMBER_SCOPED;
-        if (prop.scopedLocation && prop.placement == AstClassMemberPlacement::Default)
-            flags |= LBC_CLASSMEMBER_SCOPEDOBJECTFIELD;
         if (prop.visibility == AstClassMemberVisibility::Private)
             flags |= LBC_CLASSMEMBER_PRIVATE;
         if (prop.isConst)
@@ -6025,10 +6226,29 @@ struct Compiler
         if (prop.defaultValue)
             flags |= LBC_CLASSMEMBER_HASDEFAULT;
         if (prop.expectLocation)
-            flags |= LBC_CLASSMEMBER_EXPECTED | expectTargetFlags(prop.expectTarget);
+            flags |= LBC_CLASSMEMBER_EXPECTED;
         if (decl->isTrait && prop.finalLocation)
             flags |= LBC_CLASSMEMBER_FINAL | LBC_CLASSMEMBER_CONST;
         return flags;
+    }
+
+    // Luwu Traits (rfcs/classes/traits.md): resolves the traits whose last needed trait `decl` is (planTraitCopyResolution)
+    void compileTraitCopyResolution(AstStatClass* decl)
+    {
+        const std::vector<AstStatClass*>* traits = traitCopyResolution.find(decl);
+        if (!traits)
+            return;
+
+        for (AstStatClass* trait : *traits)
+        {
+            AstLocal* const* binding = classLocals.find(trait->name->name);
+            LUAU_ASSERT(binding);
+            int reg = getLocalReg(*binding);
+            LUAU_ASSERT(reg >= 0);
+
+            bytecode.emitABC(LOP_NEWCLASSMEMBER, uint8_t(reg), LBC_NEWCLASSMEMBER_RESOLVETRAITCOPIES, uint8_t(reg));
+            bytecode.emitAux(0);
+        }
     }
 
     void compileClassDeclaration(AstStatClass* decl)
@@ -6092,23 +6312,53 @@ struct Compiler
         // N registers.
         auto temp = allocReg(decl, 1u);
 
-        // Luwu Traits (rfcs/classes/traits.md): the members read through the class value only (LBC_CLASSMEMBER_STATIC) take
-        // the last static slots, so they are collected here and added to the shape after every other member
+        // Luwu Traits (rfcs/classes/traits.md): the members read through the class value only (LBC_CLASSMEMBER_ISCLASSONLY)
+        // take the last static slots, so they are collected here and added to the shape after every other member
         std::vector<int32_t> staticOnlyNames;
         std::vector<uint16_t> staticOnlyFlags;
 
-        auto addStaticSlot = [&](int32_t nameCid, uint16_t flags)
+        // Luwu Traits (rfcs/classes/traits.md): the expected members that name who may provide them (`expect class to
+        // override`), each by the list it went in and its index there. Their indices in the shape are only known once
+        // every list is complete.
+        enum class ShapeList
         {
-            if (flags & LBC_CLASSMEMBER_STATIC)
-            {
-                staticOnlyNames.push_back(nameCid);
-                staticOnlyFlags.push_back(flags);
-            }
-            else
-            {
-                shape.methodNames.push_back(nameCid);
-                shape.methodFlags.push_back(flags);
-            }
+            Properties,
+            Methods,
+            StaticOnly,
+        };
+
+        struct ExpectTargetAt
+        {
+            ShapeList list;
+            size_t index;
+            uint8_t target;
+        };
+
+        std::vector<ExpectTargetAt> expectTargets;
+
+        // The fields on the class value whose values are computed once the class is complete, in declaration order.
+        // A value like `static empty = Box(0)` constructs the class, so it needs `__init`, the constructor and the
+        // implemented traits. `trait` is set for a class's value of a trait's scoped field (`static Animal.kind = v`).
+        struct StaticFieldValue
+        {
+            const AstClassProperty* prop;
+            int32_t nameCid;
+            AstExpr* trait = nullptr;
+        };
+
+        std::vector<StaticFieldValue> staticFieldValues;
+
+        auto addStaticSlot = [&](int32_t nameCid, uint16_t flags, uint8_t expectTarget)
+        {
+            bool classOnly = LBC_CLASSMEMBER_ISCLASSONLY(flags);
+            std::vector<int32_t>& names = classOnly ? staticOnlyNames : shape.methodNames;
+            std::vector<uint16_t>& flagList = classOnly ? staticOnlyFlags : shape.methodFlags;
+
+            if (expectTarget != 0)
+                expectTargets.push_back({classOnly ? ShapeList::StaticOnly : ShapeList::Methods, names.size(), expectTarget});
+
+            names.push_back(nameCid);
+            flagList.push_back(flags);
         };
 
         for (const auto& member : decl->members)
@@ -6131,12 +6381,18 @@ struct Compiler
                         // object starts with when that's a constant, and `__traitinit` computes the others.
                         if (!isObjectField(prop))
                         {
-                            addStaticSlot(propNameCid, classFieldFlags(decl, prop));
+                            addStaticSlot(propNameCid, classFieldFlags(decl, prop), prop.expectLocation ? expectTargetOf(prop.expectTarget) : 0);
 
                             if (prop.defaultValue && !prop.expectLocation && !isComputedScopedObjectField(prop))
                             {
+                                if (!prop.scopedLocation)
+                                {
+                                    staticFieldValues.push_back({&prop, propNameCid});
+                                    return;
+                                }
+
                                 compileExprTemp(prop.defaultValue, temp);
-                                bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_FIELD, temp);
+                                bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_SCOPEDFIELD, temp);
                                 bytecode.emitAux(propNameCid);
                             }
                             return;
@@ -6144,7 +6400,7 @@ struct Compiler
 
                         shape.propertyNames.emplace_back(propNameCid);
 
-                        uint16_t flags = 0;
+                        uint16_t flags = LBC_CLASSMEMBER_FIELD | placementFlags(decl, classPlacementBits(prop));
                         if (prop.visibility == AstClassMemberVisibility::Private)
                             flags |= LBC_CLASSMEMBER_PRIVATE;
                         if (prop.isConst)
@@ -6152,7 +6408,12 @@ struct Compiler
                         if (prop.defaultValue || primaryConstructorParam(decl, prop.name))
                             flags |= LBC_CLASSMEMBER_HASDEFAULT;
                         if (prop.expectLocation)
-                            flags |= LBC_CLASSMEMBER_EXPECTED | expectTargetFlags(prop.expectTarget);
+                        {
+                            flags |= LBC_CLASSMEMBER_EXPECTED;
+
+                            if (uint8_t target = expectTargetOf(prop.expectTarget))
+                                expectTargets.push_back({ShapeList::Properties, shape.propertyNames.size() - 1, target});
+                        }
                         // Luwu Traits (rfcs/classes/traits.md): a final field is const, and only the trait's own initializer writes it
                         if (decl->isTrait && prop.finalLocation)
                             flags |= LBC_CLASSMEMBER_FINAL | LBC_CLASSMEMBER_CONST;
@@ -6163,6 +6424,17 @@ struct Compiler
                         int32_t defaultCid = -1;
 
                         bool constantDefault = decl->isTrait ? isTraitConstantField(prop) : podConstDefaults && prop.defaultValue;
+
+                        // Luwu Traits (rfcs/classes/traits.md): a needing trait's copy of a field of each object is its
+                        // default, which only a constant gives without running construction
+                        bool copiedForTraits = (flags & LBC_CLASSMEMBER_TRAITS) && !prop.expectLocation;
+                        if (copiedForTraits && !constantDefault)
+                            CompileError::raise(
+                                prop.nameLocation,
+                                "'%s' needs a constant default: the traits that need '%s' get a copy of it",
+                                prop.name.value,
+                                decl->name->name.value
+                            );
 
                         if (constantDefault)
                         {
@@ -6188,12 +6460,12 @@ struct Compiler
                             int methodNameCid = bytecode.addConstantString(sref(method.functionName));
                             checkConstant(methodNameCid, method.nameLocation);
 
-                            uint16_t flags = LBC_CLASSMEMBER_EXPECTED | expectTargetFlags(method.expectTarget) | classFunctionPlacementFlags(method);
+                            uint16_t flags = LBC_CLASSMEMBER_EXPECTED | classFunctionPlacementFlags(decl, method);
                             if (method.visibility == AstClassMemberVisibility::Private)
                                 flags |= LBC_CLASSMEMBER_PRIVATE;
                             if (method.isOptional)
                                 flags |= LBC_CLASSMEMBER_OPTIONAL;
-                            addStaticSlot(methodNameCid, flags);
+                            addStaticSlot(methodNameCid, flags, expectTargetOf(method.expectTarget));
                             return;
                         }
 
@@ -6205,7 +6477,9 @@ struct Compiler
                             int nameCid = bytecode.addConstantString(sref(method.functionName));
                             checkConstant(nameCid, method.nameLocation);
 
-                            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_VALUEMETAMETHOD, temp);
+                            bool isPrivate = method.visibility == AstClassMemberVisibility::Private;
+                            uint8_t form = isPrivate ? LBC_NEWCLASSMEMBER_PRIVATEVALUEMETAMETHOD : LBC_NEWCLASSMEMBER_VALUEMETAMETHOD;
+                            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, form, temp);
                             bytecode.emitAux(nameCid);
                             return;
                         }
@@ -6223,7 +6497,7 @@ struct Compiler
                         int methodNameCid = bytecode.addConstantString(sref(method.functionName));
                         checkConstant(methodNameCid, method.function->location);
 
-                        uint16_t flags = classFunctionPlacementFlags(method);
+                        uint16_t flags = classFunctionPlacementFlags(decl, method);
                         if (method.visibility == AstClassMemberVisibility::Private)
                             flags |= LBC_CLASSMEMBER_PRIVATE;
                         if (method.finalLocation)
@@ -6234,9 +6508,10 @@ struct Compiler
                             flags |= LBC_CLASSMEMBER_TAKESSELF;
                         if (decl->isTrait && classMethodOf(method.function))
                             flags |= LBC_CLASSMEMBER_TAKESCLASS;
-                        addStaticSlot(methodNameCid, flags);
+                        addStaticSlot(methodNameCid, flags, 0);
 
-                        bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, 0, temp);
+                        uint8_t form = method.scopedLocation ? LBC_NEWCLASSMEMBER_SCOPED : 0;
+                        bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, form, temp);
                         bytecode.emitAux(methodNameCid);
                     }
                 },
@@ -6274,7 +6549,7 @@ struct Compiler
 
                 // the parameter gives its field a value (LBC_CLASSMEMBER_HASDEFAULT), through the synthesized
                 // `__init` rather than a default in the class shape
-                uint16_t flags = LBC_CLASSMEMBER_HASDEFAULT;
+                uint16_t flags = LBC_CLASSMEMBER_FIELD | LBC_CLASSMEMBER_OBJECTS | LBC_CLASSMEMBER_HASDEFAULT;
                 if (qualifiers.visibility == AstClassMemberVisibility::Private)
                     flags |= LBC_CLASSMEMBER_PRIVATE;
                 if (qualifiers.isConst)
@@ -6310,7 +6585,7 @@ struct Compiler
             checkConstant(propNameCid, prop->nameLocation);
             shape.propertyNames.emplace_back(propNameCid);
 
-            uint16_t flags = LBC_CLASSMEMBER_SCOPEDOBJECTFIELD | LBC_CLASSMEMBER_HASDEFAULT;
+            uint16_t flags = LBC_CLASSMEMBER_SCOPED | LBC_CLASSMEMBER_FIELD | LBC_CLASSMEMBER_OBJECTS | LBC_CLASSMEMBER_HASDEFAULT;
             int32_t defaultCid = -1;
 
             if (podConstDefaults)
@@ -6412,14 +6687,16 @@ struct Compiler
                 int nameCid = bytecode.addConstantString(sref(copy.name));
                 checkConstant(nameCid, copy.function->location);
 
-                bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_TRAITCOPY, copyRegs);
+                uint8_t form = copy.scoped ? LBC_NEWCLASSMEMBER_SCOPEDTRAITCOPY : LBC_NEWCLASSMEMBER_TRAITCOPY;
+                bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, form, copyRegs);
                 bytecode.emitAux(nameCid);
             }
         }
 
         // Luwu Traits (rfcs/classes/traits.md): the class's qualified implementations, `function Json.name`, and its values of
         // scoped fields, each with its trait. A per-object value is computed by the class's constructors, so the class
-        // statement only says which slot holds it; a value on the class (`shared Animal.kind = v`) is computed here, once.
+        // statement only says which slot holds it. A trait's value on the class (`shared Animal.kind = v`) is computed here,
+        // once, and a class's with its other fields on the class value.
         {
             RegScope rsQualified(this);
             uint8_t qualifiedRegs = allocReg(decl, 2u);
@@ -6456,8 +6733,14 @@ struct Compiler
                 }
                 else
                 {
-                    compileExprTemp(prop->defaultValue, qualifiedRegs);
-                    bool isStatic = prop->placement == AstClassMemberPlacement::Static;
+                    // A class's value is computed with its other fields on the class value, once it implements its traits.
+                    // Until then a placeholder says the class gives the field a value.
+                    if (decl->isTrait)
+                        compileExprTemp(prop->defaultValue, qualifiedRegs);
+                    else
+                        bytecode.emitABC(LOP_LOADB, qualifiedRegs, 1, 0);
+
+                    bool isStatic = classMemberPlacementIn(decl->isTrait, prop->placement) == AstClassMemberPlacement::Static;
                     form = isStatic ? LBC_NEWCLASSMEMBER_QUALIFIEDSTATIC : LBC_NEWCLASSMEMBER_QUALIFIEDSHARED;
                 }
 
@@ -6466,6 +6749,9 @@ struct Compiler
                 AstName name = method ? method->functionName : prop->name;
                 int nameCid = bytecode.addConstantString(sref(name));
                 checkConstant(nameCid, method ? method->nameLocation : prop->nameLocation);
+
+                if (form != LBC_NEWCLASSMEMBER_QUALIFIEDFIELD && form != LBC_NEWCLASSMEMBER_QUALIFIED && !decl->isTrait)
+                    staticFieldValues.push_back({prop, nameCid, trait});
 
                 bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, form, qualifiedRegs);
                 bytecode.emitAux(nameCid);
@@ -6492,6 +6778,52 @@ struct Compiler
 
             bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_IMPLEMENTS, traitRegs);
             bytecode.emitAux(uint32_t(count));
+        }
+
+        std::stable_sort(
+            staticFieldValues.begin(),
+            staticFieldValues.end(),
+            [](const StaticFieldValue& a, const StaticFieldValue& b)
+            {
+                return a.prop->nameLocation.begin < b.prop->nameLocation.begin;
+            }
+        );
+
+        for (const StaticFieldValue& field : staticFieldValues)
+        {
+            if (field.trait)
+            {
+                RegScope rsValue(this);
+                uint8_t valueRegs = allocReg(decl, 2u);
+                compileExprTemp(field.prop->defaultValue, valueRegs);
+                compileExprTemp(field.trait, uint8_t(valueRegs + 1));
+                bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_QUALIFIEDVALUE, valueRegs);
+                bytecode.emitAux(field.nameCid);
+                continue;
+            }
+
+            compileExprTemp(field.prop->defaultValue, temp);
+            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_FIELD, temp);
+            bytecode.emitAux(field.nameCid);
+        }
+
+        // Luwu Traits (rfcs/classes/traits.md): the traits' `__implemented` hooks run last, once the fields on the class
+        // value have their values
+        if (decl->implements.size > 0)
+        {
+            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_IMPLEMENTED, dest);
+            bytecode.emitAux(0);
+        }
+
+        for (const ExpectTargetAt& at : expectTargets)
+        {
+            size_t index = at.index;
+            if (at.list != ShapeList::Properties)
+                index += shape.propertyNames.size();
+            if (at.list == ShapeList::StaticOnly)
+                index += shape.methodNames.size();
+
+            shape.expectTargets.emplace_back(uint32_t(index), at.target);
         }
 
         shape.methodNames.insert(shape.methodNames.end(), staticOnlyNames.begin(), staticOnlyNames.end());
@@ -7033,6 +7365,13 @@ struct Compiler
                 return;
             }
 
+            // Luwu Integers (rfcs/integers.md): a mode of the `integer` library matches its integers, which `typeof` names
+            if (std::optional<IntegerMode> mode = integerModeNamedBy(alternative.operand))
+            {
+                compileTypeofJump(pattern, value, integerModeSuffix(*mode), alternative.location, notFlag, rs, jumps);
+                return;
+            }
+
             uint8_t operand = compileExprAuto(alternative.operand, rs);
 
             // A name the compiler can't resolve may hold a class or any other value
@@ -7072,8 +7411,13 @@ struct Compiler
             }
 
             // `class` and `trait`: the name `type()` gives (or `typeof()`, for a builtin class)
-            const char* function = alternative.tagIsTypeof ? "typeof" : "type";
-            uint8_t name = compileLibraryCall(names.getOrAdd(function), std::nullopt, value, nullptr, pattern, rs);
+            if (alternative.tagIsTypeof)
+            {
+                compileTypeofJump(pattern, value, alternative.tag.value, alternative.location, notFlag, rs, jumps);
+                return;
+            }
+
+            uint8_t name = compileLibraryCall(names.getOrAdd("type"), std::nullopt, value, nullptr, pattern, rs);
             int32_t cid = bytecode.addConstantString(sref(alternative.tag));
             if (cid < 0)
                 CompileError::raise(alternative.location, "Exceeded constant limit; simplify the code to compile");
@@ -7110,6 +7454,28 @@ struct Compiler
             return;
         }
         }
+    }
+
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): a jump taken when `typeof(value)` is `name` (or isn't,
+    // with `notFlag`)
+    void compileTypeofJump(
+        AstExprMatchPattern* pattern,
+        uint8_t value,
+        const char* name,
+        const Location& location,
+        uint32_t notFlag,
+        RegScope& rs,
+        std::vector<size_t>& jumps
+    )
+    {
+        uint8_t result = compileLibraryCall(names.getOrAdd("typeof"), std::nullopt, value, nullptr, pattern, rs);
+        int32_t cid = bytecode.addConstantString(sref(names.getOrAdd(name)));
+        if (cid < 0)
+            CompileError::raise(location, "Exceeded constant limit; simplify the code to compile");
+
+        jumps.push_back(bytecode.emitLabel());
+        bytecode.emitAD(LOP_JUMPXEQKS, result, 0);
+        bytecode.emitAux(uint32_t(cid) | notFlag);
     }
 
     // Luwu: the JUMPXEQK* that compares a register with the constant `operand` folds to, and its aux constant
@@ -7207,7 +7573,7 @@ struct Compiler
 
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `library.function(value, argument)`, or
     // `library(value)` with no function, on the global `library` even where a local shadows it, for the code at `site`.
-    // Gives the register holding its first result.
+    // Gives the register holding its first result. A builtin (`typeof`, `type`) gets the fastcall a written call would.
     uint8_t compileLibraryCall(
         AstName library,
         std::optional<AstName> function,
@@ -7219,22 +7585,40 @@ struct Compiler
     {
         unsigned argumentCount = argument ? 2 : 1;
         uint8_t base = allocReg(site, 1 + argumentCount);
+        uint8_t argumentReg = uint8_t(base + 2);
         const Location& location = site->location;
 
         AstExprGlobal global(location, library);
-        if (function)
+        AstExprIndexName member(location, &global, function.value_or(AstName()), location, location.begin, '.');
+        AstExpr* callee = function ? static_cast<AstExpr*>(&member) : &global;
+
+        int bfid = -1;
+        if (options.optimizationLevel >= 1)
+            bfid = getBuiltinFunctionId(getBuiltin(callee, globals, variables), options);
+
+        // the fastcall reads the argument, so it's computed first
+        if (argument)
+            compileExprTemp(argument, argumentReg);
+
+        size_t fastcallLabel = 0;
+        if (bfid >= 0)
         {
-            AstExprIndexName callee(location, &global, *function, location, location.begin, '.');
-            compileExprTemp(&callee, base);
-        }
-        else
-        {
-            compileExprTemp(&global, base);
+            fastcallLabel = bytecode.emitLabel();
+            bytecode.emitABC(argument ? LOP_FASTCALL2 : LOP_FASTCALL1, uint8_t(bfid), value, 0);
+            if (argument)
+                bytecode.emitAux(argumentReg);
         }
 
+        // the call the fastcall falls back to, which it skips when it succeeds
         bytecode.emitABC(LOP_MOVE, uint8_t(base + 1), value, 0);
-        if (argument)
-            compileExprTemp(argument, uint8_t(base + 2));
+        compileExprTemp(callee, base);
+
+        if (bfid >= 0)
+        {
+            size_t callLabel = bytecode.emitLabel();
+            if (!bytecode.patchSkipC(fastcallLabel, callLabel))
+                CompileError::raise(location, "Exceeded jump distance limit; simplify the code to compile");
+        }
 
         bytecode.emitABC(LOP_CALL, base, uint8_t(argumentCount + 1), 2);
         return base;
@@ -7287,6 +7671,9 @@ struct Compiler
         // one, and whether the local was proven a string before it
         bool stringProof = false;
         bool previousString = false;
+        // Luwu Integers (rfcs/integers.md): an `assert(type(x) == "integer")` proof, which displaced `previousInteger`
+        bool integer = false;
+        bool previousInteger = false;
     };
 
     void noteAssertProof(AstStat* stat, const AstArray<AstStat*>& body, size_t index, std::vector<AssertProof>& proofs)
@@ -7304,6 +7691,15 @@ struct Compiler
             proofs.push_back({stringLocal, nullptr, /* stringProof= */ true, isStringProvenLocal(stringLocal)});
             stringProvenLocals[stringLocal] = true;
         }
+        else if (matchAssertIntegerProof(stat, body, index, local))
+        {
+            AssertProof proof;
+            proof.local = local;
+            proof.integer = true;
+            proof.previousInteger = isIntegerProvenLocal(local);
+            proofs.push_back(proof);
+            integerProvenLocals[local] = true;
+        }
     }
 
     void restoreAssertProofs(std::vector<AssertProof>& proofs)
@@ -7315,6 +7711,8 @@ struct Compiler
 
             if (proof.stringProof)
                 stringProvenLocals[proof.local] = proof.previousString;
+            else if (proof.integer)
+                integerProvenLocals[proof.local] = proof.previousInteger;
             else
                 isinstanceProvenLocals[proof.local] = proof.previous;
         }
@@ -7590,6 +7988,348 @@ struct Compiler
             return nullptr;
 
         return decl;
+    }
+
+    bool isIntegerProvenLocal(AstLocal* local)
+    {
+        const bool* proven = integerProvenLocals.find(local);
+        return proven && *proven;
+    }
+
+    static bool isIntegerArithmetic(AstExprBinary::Op op)
+    {
+        switch (op)
+        {
+        case AstExprBinary::Add:
+        case AstExprBinary::Sub:
+        case AstExprBinary::Mul:
+        case AstExprBinary::Div:
+        case AstExprBinary::FloorDiv:
+        case AstExprBinary::Mod:
+        case AstExprBinary::Pow:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Luwu Integers (rfcs/integers.md): whether `node` gives one integer whenever it gives a value. Integer constants do,
+    // and so do locals that hold integers, arithmetic on two integers, `integer.cast` and every bit function of `integer`
+    // but `btest`. Arithmetic that mixes an integer with anything else raises. Like builtin folding, this assumes the
+    // libraries aren't replaced, so only O2 uses it.
+    bool isIntegerExpr(AstExpr* node)
+    {
+        while (AstExprGroup* group = node->as<AstExprGroup>())
+            node = group->expr;
+
+        if (isConstantInteger(node))
+            return true;
+
+        if (AstExprLocal* le = node->as<AstExprLocal>())
+        {
+            const bool* holds = integerLocals.find(le->local);
+            return (holds && *holds) || (!le->upvalue && isIntegerProvenLocal(le->local));
+        }
+
+        if (AstExprUnary* unary = node->as<AstExprUnary>())
+            return unary->op == AstExprUnary::Op::Minus && isIntegerExpr(unary->expr);
+
+        if (AstExprBinary* binary = node->as<AstExprBinary>())
+            return isIntegerArithmetic(binary->op) && isIntegerExpr(binary->left) && isIntegerExpr(binary->right);
+
+        AstExprCall* call = node->as<AstExprCall>();
+        if (!call)
+            return false;
+
+        if (call->self)
+        {
+            const IntegerBitBuiltin* bits = integerBitMethod(call);
+            return bits && bits->bfid != LBF_INTEGER_BTEST;
+        }
+
+        const int* bfid = builtins.find(call);
+        if (!bfid)
+            return false;
+
+        bool bitFunction = *bfid >= LBF_INTEGER_BAND && *bfid <= LBF_INTEGER_BSWAP && *bfid != LBF_INTEGER_BTEST;
+        return bitFunction || *bfid == LBF_INTEGER_CAST;
+    }
+
+    // Luwu Integers (rfcs/integers.md): the bit method `call` runs when its receiver is an integer, or null. An integer's
+    // methods are the `integer` library's functions, which return one value.
+    const IntegerBitBuiltin* integerBitMethod(AstExprCall* call)
+    {
+        AstExprIndexName* method = call->func->as<AstExprIndexName>();
+        if (!call->self || !method || method->qualifiedTrait || method->selfQualified)
+            return nullptr;
+
+        const IntegerBitBuiltin* bits = findIntegerBitBuiltin(method->index.value);
+        return bits && isIntegerExpr(method->expr) ? bits : nullptr;
+    }
+
+    // Luwu Integers (rfcs/integers.md): a write to a local. `value` is null for a write this analysis can't follow: a target
+    // past the last value, `function x() end`, or a local inside a target that isn't a plain local or an index.
+    struct IntegerWrite
+    {
+        AstLocal* local = nullptr;
+        AstExpr* value = nullptr;
+        // the operator of `x op= value`
+        AstExprBinary::Op op = AstExprBinary::Add;
+        bool compound = false;
+    };
+
+    struct IntegerWriteVisitor : AssignmentVisitor
+    {
+        std::vector<IntegerWrite>& writes;
+
+        explicit IntegerWriteVisitor(std::vector<IntegerWrite>& writes)
+            : writes(writes)
+        {
+        }
+
+        struct TargetLocals : AstVisitor
+        {
+            std::vector<IntegerWrite>& writes;
+
+            explicit TargetLocals(std::vector<IntegerWrite>& writes)
+                : writes(writes)
+            {
+            }
+
+            bool visit(AstExprLocal* node) override
+            {
+                writes.push_back({node->local});
+                return false;
+            }
+        };
+
+        void assign(AstExpr* var) override
+        {
+            if (AstExprLocal* le = var->as<AstExprLocal>())
+            {
+                writes.push_back({le->local});
+                return;
+            }
+
+            if (!var->is<AstExprIndexName>() && !var->is<AstExprIndexExpr>() && !var->is<AstExprGlobal>())
+            {
+                TargetLocals targetLocals(writes);
+                var->visit(&targetLocals);
+            }
+
+            var->visit(this);
+        }
+
+        bool visit(AstStatAssign* node) override
+        {
+            for (size_t i = 0; i < node->vars.size; ++i)
+            {
+                AstExprLocal* le = node->vars.data[i]->as<AstExprLocal>();
+                if (le && i < node->values.size)
+                    writes.push_back({le->local, node->values.data[i]});
+                else
+                    assign(node->vars.data[i]);
+            }
+
+            for (AstExpr* value : node->values)
+                value->visit(this);
+
+            return false;
+        }
+
+        bool visit(AstStatCompoundAssign* node) override
+        {
+            if (AstExprLocal* le = node->var->as<AstExprLocal>())
+                writes.push_back({le->local, node->value, node->op, true});
+            else
+                assign(node->var);
+
+            node->value->visit(this);
+            return false;
+        }
+    };
+
+    bool isIntegerWrite(const IntegerWrite& write)
+    {
+        bool arithmetic = !write.compound || isIntegerArithmetic(write.op);
+        return write.value && arithmetic && isIntegerExpr(write.value);
+    }
+
+    // Luwu Integers (rfcs/integers.md): finds the locals that hold an integer from their declaration on. Every local
+    // declared with a value starts out as one. Then a local drops out when its initial value or a write to it might not
+    // be an integer, until a pass drops none. Each local left only ever gets integers computed from integers.
+    void findIntegerLocals(AstNode* root)
+    {
+        std::vector<IntegerWrite> writes;
+        IntegerWriteVisitor visitor(writes);
+        root->visit(&visitor);
+
+        for (auto& [local, variable] : variables)
+        {
+            if (variable.init)
+                integerLocals[local] = true;
+        }
+
+        for (const IntegerWrite& write : writes)
+        {
+            if (!write.value)
+                integerLocals[write.local] = false;
+        }
+
+        // A chain of locals each set from the previous one takes a pass per link, so a long one gives up instead
+        const int kMaxPasses = 16;
+        bool dropped = true;
+        for (int pass = 0; dropped; ++pass)
+        {
+            if (pass == kMaxPasses)
+            {
+                integerLocals.clear();
+                return;
+            }
+
+            dropped = false;
+            for (auto& [local, holds] : integerLocals)
+            {
+                if (holds && !isIntegerExpr(variables.find(local)->init))
+                {
+                    holds = false;
+                    dropped = true;
+                }
+            }
+
+            for (const IntegerWrite& write : writes)
+            {
+                bool* holds = integerLocals.find(write.local);
+                if (holds && *holds && !isIntegerWrite(write))
+                {
+                    *holds = false;
+                    dropped = true;
+                }
+            }
+        }
+    }
+
+    // Luwu Integers (rfcs/integers.md): the value `expr` checks is an integer when `expr` is `type(value) == "integer"` with
+    // the builtin `type`, or null
+    AstExpr* integerTestedValue(AstExpr* expr)
+    {
+        if (AstExprMatchPattern* pattern = expr->as<AstExprMatchPattern>())
+            return integerPatternValue(pattern);
+
+        AstExprBinary* compare = expr->as<AstExprBinary>();
+        if (!compare || compare->op != AstExprBinary::CompareEq)
+            return nullptr;
+
+        AstExprCall* call = compare->left->as<AstExprCall>();
+        AstExprConstantString* name = compare->right->as<AstExprConstantString>();
+        if (!call)
+        {
+            call = compare->right->as<AstExprCall>();
+            name = compare->left->as<AstExprConstantString>();
+        }
+
+        const int* bfid = call ? builtins.find(call) : nullptr;
+        if (!bfid || *bfid != LBF_TYPE || call->args.size != 1 || !name)
+            return nullptr;
+
+        if (std::string_view(name->value.data, name->value.size) != "integer")
+            return nullptr;
+
+        return call->args.data[0];
+    }
+
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the value `value is integer` or `value is integer.u8`
+    // checks is an integer. Every alternative must be one of these, and the pattern must bind nothing.
+    AstExpr* integerPatternValue(AstExprMatchPattern* pattern)
+    {
+        if (pattern->negated || pattern->implements || !pattern->value || pattern->subject || pattern->alternatives.size == 0)
+            return nullptr;
+
+        for (const AstPatternAlternative& alternative : pattern->alternatives)
+        {
+            bool tag = alternative.kind == AstPatternAlternative::Tag && !alternative.tagIsTypeof && alternative.tag == "integer";
+            bool mode = alternative.kind == AstPatternAlternative::Class && integerModeNamedBy(alternative.operand);
+            if (alternative.fields || (!tag && !mode))
+                return nullptr;
+        }
+
+        return pattern->value;
+    }
+
+    // Luwu Integers (rfcs/integers.md): the local `expr` proves holds an integer (integerTestedValue) when it's a local of
+    // this frame, or null
+    AstLocal* matchIntegerTypeTest(AstExpr* expr)
+    {
+        if (!FFlag::DebugLuwuIntegers || options.optimizationLevel < 2 || !currentFunction)
+            return nullptr;
+
+        while (AstExprGroup* group = expr->as<AstExprGroup>())
+            expr = group->expr;
+
+        AstExpr* value = integerTestedValue(expr);
+        if (!value)
+            return nullptr;
+
+        while (AstExprGroup* group = value->as<AstExprGroup>())
+            value = group->expr;
+
+        // a write from a nested function can run at any point, so no region proves anything about the local
+        AstExprLocal* le = value->as<AstExprLocal>();
+        if (!isFrameLocal(le))
+            return nullptr;
+
+        if (Variable* v = variables.find(le->local); v && v->writtenByNestedFunction)
+            return nullptr;
+
+        return le->local;
+    }
+
+    // Luwu Integers (rfcs/integers.md): whether every write to `local` in `statements` gives an integer when `local` holds
+    // one as they start. Unlike a class proof, a write that keeps the local an integer leaves the proof standing, so
+    // `x = x:bxor(x:lshift(13))` in a loop doesn't end it.
+    bool writesKeepInteger(AstStat* const* statements, size_t count, AstLocal* local)
+    {
+        std::vector<IntegerWrite> writes;
+        IntegerWriteVisitor visitor(writes);
+        for (size_t i = 0; i < count; ++i)
+            statements[i]->visit(&visitor);
+
+        bool previous = isIntegerProvenLocal(local);
+        integerProvenLocals[local] = true;
+
+        bool keeps = true;
+        for (const IntegerWrite& write : writes)
+        {
+            if (write.local == local && !isIntegerWrite(write))
+            {
+                keeps = false;
+                break;
+            }
+        }
+
+        integerProvenLocals[local] = previous;
+        return keeps;
+    }
+
+    // Luwu Integers (rfcs/integers.md): `if type(x) == "integer" then` proves `x` for its then-branch
+    AstLocal* matchIntegerProvenLocal(AstExpr* condition, AstStat* thenBody)
+    {
+        AstLocal* local = matchIntegerTypeTest(condition);
+        return local && writesKeepInteger(&thenBody, 1, local) ? local : nullptr;
+    }
+
+    // Luwu Integers (rfcs/integers.md): `assert(type(x) == "integer")` with the builtin `assert` proves `x` for the rest of
+    // the block
+    bool matchAssertIntegerProof(AstStat* stat, const AstArray<AstStat*>& body, size_t index, AstLocal*& local)
+    {
+        AstStatExpr* statExpr = stat->as<AstStatExpr>();
+        AstExprCall* call = statExpr ? statExpr->expr->as<AstExprCall>() : nullptr;
+        const int* bfid = call ? builtins.find(call) : nullptr;
+        if (!bfid || *bfid != LBF_ASSERT || call->args.size == 0)
+            return false;
+
+        local = matchIntegerTypeTest(call->args.data[0]);
+        return local && writesKeepInteger(body.data + index + 1, body.size - index - 1, local);
     }
 
     size_t compileCompareJump(AstExprBinary* expr, bool not_ = false)
@@ -8007,14 +8747,13 @@ struct Compiler
         return jumpLabel;
     }
 
-    // Luwu ok operators: `x?` as a boolean, true when x isn't ok
+    // Luwu ok operators: `x?` as a boolean, true when x is ok
     void compileExprOkTest(AstExprOkTest* expr, uint8_t target)
     {
         RegScope rs(this);
         uint8_t reg = allocReg(expr, 1u);
         compileExprTemp(expr->expr, reg);
-        bytecode.emitABC(LOP_OKTEST, reg, reg, 0);
-        bytecode.emitABC(LOP_NOT, target, reg, 0);
+        bytecode.emitABC(LOP_OKTEST, target, reg, 0);
     }
 
     // Luwu ok operators: `x?` in a chain. compileExprOkChain moves a failed step's value into the chain's target at the
@@ -9790,6 +10529,67 @@ struct Compiler
         return options.optimizationLevel >= 1 && getGlobalState(globals, expr->name) != Global::Written;
     }
 
+    // Luwu Integers (rfcs/integers.md): the mode `expr` names when it's one of the `integer` library's modes: `integer.u8`,
+    // or an unwritten local holding it (`const .{u8} = integer`)
+    std::optional<IntegerMode> integerModeNamedBy(AstExpr* expr)
+    {
+        if (!FFlag::DebugLuwuIntegers)
+            return std::nullopt;
+
+        AstExprIndexName* field = initialValueOf(expr)->as<AstExprIndexName>();
+        if (!field)
+            return std::nullopt;
+
+        AstExprGlobal* library = initialValueOf(field->expr)->as<AstExprGlobal>();
+        if (!library || library->name != "integer" || !canImportChain(library))
+            return std::nullopt;
+
+        if (field->index == "dynamic")
+            return IntegerMode_Dynamic;
+
+        for (int mode = IntegerMode_I8; mode <= IntegerMode_U64; mode++)
+        {
+            if (field->index == integerModeSuffix(IntegerMode(mode)))
+                return IntegerMode(mode);
+        }
+        return std::nullopt;
+    }
+
+    // Luwu Integers (rfcs/integers.md): what `expr` holds when it's a local nothing writes, followed through such locals
+    AstExpr* initialValueOf(AstExpr* expr)
+    {
+        // a local's initializer can't name the local itself, but a bound keeps a malformed chain from looping
+        constexpr int kMaxLocals = 16;
+        for (int i = 0; i < kMaxLocals; ++i)
+        {
+            while (AstExprGroup* group = expr->as<AstExprGroup>())
+                expr = group->expr;
+
+            AstExprLocal* local = expr->as<AstExprLocal>();
+            const Variable* variable = local ? variables.find(local->local) : nullptr;
+            if (!variable || variable->written || !variable->init)
+                return expr;
+
+            expr = variable->init;
+        }
+        return expr;
+    }
+
+    // Luwu Integers (rfcs/integers.md): compiles the mode `expr` names as `integer.<mode>` into `target` and returns true,
+    // when it names one. Native code reads the mode from that import (translateBuiltinIntegerCast).
+    bool compileIntegerModeImport(AstExpr* expr, uint8_t target)
+    {
+        std::optional<IntegerMode> mode = integerModeNamedBy(expr);
+        if (!mode)
+            return false;
+
+        const char* field = *mode == IntegerMode_Dynamic ? "dynamic" : integerModeSuffix(*mode);
+        AstExprGlobal library(expr->location, names.getOrAdd("integer"));
+        AstExprIndexName import(expr->location, &library, names.getOrAdd(field), expr->location, expr->location.begin, '.');
+        compileExprTempTop(&import, target);
+        return true;
+    }
+
     bool canImportChain(AstExprGlobal* expr)
     {
         return options.optimizationLevel >= 1 && getGlobalState(globals, expr->name) == Global::Default;
@@ -9800,7 +10600,8 @@ struct Compiler
     {
         RegScope rs(this);
         uint8_t receiver = compileExprAuto(expr->expr, rs);
-        uint8_t trait = compileExprAuto(expr->qualifiedTrait, rs);
+        // `Trait:Self.name` reads the receiver's own version
+        uint8_t trait = expr->selfQualified ? receiver : compileExprAuto(expr->qualifiedTrait, rs);
 
         int32_t cid = bytecode.addConstantString(sref(expr->index));
         if (cid < 0)
@@ -10679,7 +11480,7 @@ struct Compiler
         {
             LValue result = {LValue::Kind_Qualified};
             result.reg = compileExprAuto(expr->expr, rs);
-            result.index = compileExprAuto(expr->qualifiedTrait, rs);
+            result.index = expr->selfQualified ? result.reg : compileExprAuto(expr->qualifiedTrait, rs);
             result.name = sref(expr->index);
             result.location = node->location;
 
@@ -10960,6 +11761,13 @@ struct Compiler
             stringProvenLocals[stringLocal] = true;
         }
 
+        // Luwu Integers (rfcs/integers.md): the then-branch of `if type(x) == "integer"` knows `x` holds an integer, so
+        // bit methods called on it return one value (isExprMultRet)
+        AstLocal* integerLocal = matchIntegerProvenLocal(stat->condition, stat->thenbody);
+        bool previousInteger = integerLocal && isIntegerProvenLocal(integerLocal);
+        if (integerLocal)
+            integerProvenLocals[integerLocal] = true;
+
         compileProvenBranch(
             stat->condition,
             stat->thenbody,
@@ -10971,6 +11779,9 @@ struct Compiler
 
         if (stringLocal)
             stringProvenLocals[stringLocal] = previousString;
+
+        if (integerLocal)
+            integerProvenLocals[integerLocal] = previousInteger;
 
         if (stat->elsebody && elseJump.size() > 0)
         {
@@ -12271,7 +13082,7 @@ struct Compiler
     {
         // LOP_PUSH encodes the value count + 1 in a byte, with 0 meaning multret
         if (stat->values.size >= 255)
-            CompileError::raise(stat->location, "Exceeded push value count limit; simplify the code to compile");
+            CompileError::raise(stat->location, "A push can take at most 254 values; push the rest in another statement");
 
         RegScope rs(this);
 
@@ -12619,6 +13430,7 @@ struct Compiler
         else if (FFlag::LuwuClasses && node->is<AstStatClass>())
         {
             compileClassDeclaration(node->as<AstStatClass>());
+            compileTraitCopyResolution(node->as<AstStatClass>());
         }
         else
         {
@@ -14365,6 +15177,9 @@ struct Compiler
 
     // Luwu Traits (rfcs/classes/traits.md): every trait declared so far, by name, while buildTraitFunctionCopies runs
     DenseHashMap<AstName, AstStatClass*> traitByName{AstName()};
+    // Luwu Traits (rfcs/classes/traits.md): the traits to resolve right after each class or trait statement
+    // (planTraitCopyResolution)
+    DenseHashMap<AstStatClass*, std::vector<AstStatClass*>> traitCopyResolution{nullptr};
     // Luwu Traits (rfcs/classes/traits.md): each class's copies of its same-file traits' functions
     DenseHashMap<AstStatClass*, std::vector<TraitFunctionCopy>> classTraitCopies{nullptr};
 
@@ -14418,6 +15233,11 @@ struct Compiler
     // (see stringMethodAsFunctionCall), and the arena those calls are built in
     DenseHashMap<AstExprCall*, AstExprCall*> stringMethodCalls{nullptr};
     Allocator synthesizedNodes;
+    // Luwu Integers (rfcs/integers.md): locals that the enclosing `if type(x) == "integer"` branch or a preceding `assert`
+    // proves to hold integers (see matchIntegerTypeTest). False means "not proven".
+    DenseHashMap<AstLocal*, bool> integerProvenLocals{nullptr};
+    // Luwu Integers (rfcs/integers.md): locals that hold an integer from their declaration on (findIntegerLocals)
+    DenseHashMap<AstLocal*, bool> integerLocals{nullptr};
     // Classes that declare at least one private member. Their methods inline into outside code only when
     // classInlinedBodyKeepsPrivateAccess holds (see tryResolveMethodCall).
     DenseHashSet<AstStatClass*> classesWithPrivateMembers{nullptr};
@@ -14706,7 +15526,10 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
 
     // Luwu Traits (rfcs/classes/traits.md): needs classLocals, from trackValues
     if (FFlag::LuwuClasses)
+    {
         compiler.buildTraitFunctionCopies(root, classSynthesisAllocator, functions);
+        compiler.planTraitCopyResolution(root);
+    }
 
     // this visitor tracks calls to getfenv/setfenv and disables some optimizations when they are found
     if (options.optimizationLevel >= 1 && (names.get("getfenv").value || names.get("setfenv").value))
@@ -14782,6 +15605,10 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
     {
         Compiler::CallSiteVisitor callSiteVisitor(&compiler);
         root->visit(&callSiteVisitor);
+
+        // Luwu Integers (rfcs/integers.md): needs `variables`, `builtins` and `constants`
+        if (FFlag::DebugLuwuIntegers)
+            compiler.findIntegerLocals(root);
     }
 
     if (const char* const* ptr = options.userdataTypes)

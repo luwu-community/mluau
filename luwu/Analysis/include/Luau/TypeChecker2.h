@@ -292,10 +292,14 @@ private:
     // Luwu Traits (rfcs/classes/traits.md): the first parameter an override requires that the overridden function lacks
     std::optional<std::string> requiredExtraParameter(TypeId override, TypeId overridden);
     // Luwu Traits (rfcs/classes/traits.md): a trait function as a class has it, with the class for `Self`
-    TypeId traitFunctionFor(const ExternType* traitType, TypeId classTy, const Name& name, TypeId function);
+    TypeId traitFunctionFor(const ExternType* traitType, TypeId classTy, const Name& name, TypeId function, bool scoped = false);
+    // Luwu Traits (rfcs/classes/traits.md): a class's or trait's `function Trait.name` has to work as the trait's scoped
+    // function `name`, as an override does
+    void checkQualifiedFunction(AstStatClass* stat, const AstClassMethod& method);
     std::optional<TypeId> selfFieldFor(const ExternType* traitType, TypeId classTy, const Name& name);
     // Luwu Traits (rfcs/classes/traits.md): the class's fields against the types of the fields its traits expect
     void checkTraitFieldExpectations(AstStatClass* stat);
+    void checkForwardedExpectations(AstStatClass* stat, const ExternType* listed, const Location& location);
     // Luwu Traits (rfcs/classes/traits.md): the class's constructor against the trait's expected `__init`
     void checkTraitConstructorExpectation(AstStatClass* stat, const ExternType* classType, const ExternType* traitType);
     void checkTraitArguments(AstStatClass* stat);
@@ -381,6 +385,8 @@ private:
     void visit(AstExprTable* expr);
     void visit(AstExprUnary* expr);
     TypeId visit(AstExprBinary* expr, AstNode* overrideKey = nullptr);
+    // Luwu Integers (rfcs/integers.md): reports an integer next to a number (`n < 0`) with how to fix it, when it is one
+    bool reportIntegerNumberMix(AstExprBinary* expr, TypeId leftType, TypeId rightType);
     // Luwu Classes (rfcs/classes): `type(x) == "table"` where `x` is an object, a class or a trait value, whose `type`
     // is always "object", "class" or "trait"
     void checkLuwuNominalTypeComparison(AstExprBinary* expr);

@@ -5,6 +5,7 @@
 LUAU_FASTFLAG(DebugLuwuIntegers)
 LUAU_FASTFLAG(LuauIntegerType2)
 LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
+LUAU_FASTFLAG(LuwuUnicodeText)
 LUAU_FASTFLAG(LuwuClasses)
 LUAU_FASTFLAG(LuwuTraits)
 LUAU_FASTFLAG(LuwuBufferIsFrozen)
@@ -17,6 +18,7 @@ LUAU_FASTFLAG(DebugLuwuBufferComparison)
 LUAU_FASTFLAG(LuwuNonePrimitive)
 LUAU_FASTFLAG(DebugLuwuTryExpressions)
 LUAU_FASTFLAG(LuwuGenericNominals)
+LUAU_FASTFLAG(DebugLuwuSerialization)
 
 namespace Luau
 {
@@ -240,7 +242,7 @@ declare debug: {
 
 )BUILTIN_SRC";
 
-static constexpr const char* kBuiltinDefinitionUtf8Src = R"BUILTIN_SRC(
+static constexpr const char* kBuiltinDefinitionUtf8SrcCore = R"BUILTIN_SRC(
 
 declare utf8: {
     char: @checked (...number) -> string,
@@ -249,6 +251,18 @@ declare utf8: {
     codepoint: @checked (str: string, i: number?, j: number?) -> ...number,
     len: @checked (s: string, i: number?, j: number?) -> (number?, number?),
     offset: @checked (s: string, n: number?, i: number?) -> number,
+)BUILTIN_SRC";
+
+// Luwu Unicode text handling: grapheme clusters, normalization and codepoint slicing.
+static constexpr const char* kBuiltinDefinitionUtf8SrcUnicode = R"BUILTIN_SRC(
+    graphemes: @checked (s: string) -> () -> (number, string),
+    normalize: @checked (s: string, form: ("nfc" | "nfd" | "nfkc" | "nfkd")?) -> string,
+    sub: @checked (s: string, i: number, j: number?) -> string,
+    reverse: @checked (s: string) -> string,
+    unicodeversion: string,
+)BUILTIN_SRC";
+
+static constexpr const char* kBuiltinDefinitionUtf8SrcClose = R"BUILTIN_SRC(
 }
 
 )BUILTIN_SRC";
@@ -363,9 +377,9 @@ declare vector: {
 // parameter is the mode's name. Bare `integer.Mode` is any mode, since its parameter is covariant (isIntegerModeClass).
 static const char* const kBuiltinDefinitionIntegerSrc = R"BUILTIN_SRC(
 class type Mode<T = "int" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64">
-    public const min: integer<T>?
-    public const max: integer<T>?
-    public function __call(self, from: unknown): integer<T>
+    public const min: integer<T>
+    public const max: integer<T>
+    public function __call(self, from: unknown): integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown> | Error.CannotBeParsed | Error.UnexpectedFloat | Error.InvalidArgument
     public function __tostring(self): string
 end
 
@@ -392,7 +406,7 @@ declare integer: {
     u64: Mode<"u64">,
     suffixes: unknown,
 
-    cast: <T>(from: unknown, to: Mode<T>?) -> integer<T>,
+    cast: <T>(from: unknown, to: Mode<T>?) -> integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown> | Error.CannotBeParsed | Error.UnexpectedFloat | Error.InvalidArgument,
     tonumber: @checked (i: integer) -> Result<number, number>,
     mode: <T>(i: integer<T>) -> Mode<T>,
     isbig: @checked (i: int) -> boolean,
@@ -400,40 +414,40 @@ declare integer: {
     min: <T>(first: integer<T>, ...integer<T>) -> integer<T>,
     max: <T>(first: integer<T>, ...integer<T>) -> integer<T>,
     clamp: <T>(i: integer<T>, min: integer<T>, max: integer<T>) -> integer<T>,
-    abs: <T>(i: integer<T>) -> integer<T>,
+    abs: <T>(i: integer<T>) -> integer<T> ! Error.Overflow<unknown>,
     signum: <T>(i: integer<T>) -> integer<T>,
 
     sadd: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
     ssub: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
     smul: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
-    cadd: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
-    csub: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
-    cmul: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
-    cdiv: <T>(a: integer<T>, b: integer<T>) -> integer<T>,
+    cadd: <T>(a: integer<T>, b: integer<T>) -> integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown>,
+    csub: <T>(a: integer<T>, b: integer<T>) -> integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown>,
+    cmul: <T>(a: integer<T>, b: integer<T>) -> integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown>,
+    cdiv: <T>(a: integer<T>, b: integer<T>) -> integer<T> ! Error.Overflow<unknown> | Error.DivisionByZero,
 
-    pow: <T>(i: integer<T>, exp: integer) -> integer<T>,
-    spow: <T>(i: integer<T>, exp: integer) -> integer<T>,
-    cpow: <T>(i: integer<T>, exp: integer) -> integer<T>,
-    sqrt: <T>(i: integer<T>) -> integer<T>,
-    log2: <T>(i: integer<T>) -> integer<T>,
-    log10: <T>(i: integer<T>) -> integer<T>,
+    pow: <T>(i: integer<T>, exp: integer) -> integer<T> ! Error.InvalidArgument,
+    spow: <T>(i: integer<T>, exp: integer) -> integer<T> ! Error.InvalidArgument,
+    cpow: <T>(i: integer<T>, exp: integer) -> integer<T> ! Error.Overflow<unknown> | Error.Underflow<unknown> | Error.InvalidArgument,
+    sqrt: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
+    log2: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
+    log10: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
 
     band: <T>(first: integer<T>, ...integer<T>) -> integer<T>,
     bor: <T>(first: integer<T>, ...integer<T>) -> integer<T>,
     bxor: <T>(first: integer<T>, ...integer<T>) -> integer<T>,
     bnot: <T>(i: integer<T>) -> integer<T>,
 
-    lshift: <T>(i: integer<T>, by: integer) -> integer<T>,
-    rshift: <T>(i: integer<T>, by: integer) -> integer<T>,
-    lrotate: <T>(i: integer<T>, by: integer) -> integer<T>,
-    rrotate: <T>(i: integer<T>, by: integer) -> integer<T>,
+    lshift: <T>(i: integer<T>, by: integer) -> integer<T> ! Error.InvalidArgument,
+    rshift: <T>(i: integer<T>, by: integer) -> integer<T> ! Error.InvalidArgument,
+    lrotate: <T>(i: integer<T>, by: integer) -> integer<T> ! Error.InvalidArgument,
+    rrotate: <T>(i: integer<T>, by: integer) -> integer<T> ! Error.InvalidArgument,
 
-    countlz: <T>(i: integer<T>) -> integer<T>,
-    countrz: <T>(i: integer<T>) -> integer<T>,
-    popcount: <T>(i: integer<T>) -> integer<T>,
+    countlz: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
+    countrz: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
+    popcount: <T>(i: integer<T>) -> integer<T> ! Error.InvalidArgument,
 
-    extract: <T>(i: integer<T>, field: integer, width: integer?) -> integer<T>,
-    replace: <T>(i: integer<T>, value: integer<T>, field: integer, width: integer?) -> integer<T>,
+    extract: <T>(i: integer<T>, field: integer, width: integer?) -> integer<T> ! Error.InvalidArgument,
+    replace: <T>(i: integer<T>, value: integer<T>, field: integer, width: integer?) -> integer<T> ! Error.InvalidArgument,
     btest: <T>(first: integer<T>, ...integer<T>) -> boolean,
     bswap: <T>(i: integer<T>) -> integer<T>,
 }
@@ -489,7 +503,8 @@ static const char* kBuiltinDefinitionClassSrcClose = R"CLASS_SRC(
 )CLASS_SRC";
 
 // Luwu Traits (rfcs/classes/traits.md): a trait's value is a `trait`. `class.isinstance` never matches one, so it
-// doesn't take one either.
+// doesn't take one either. The library's closing brace is separate, so that the builtin module (getClassDefinitionSource)
+// can add `Opaque`.
 static const char* kBuiltinDefinitionClassTraitsSrc = R"CLASS_SRC(
 declare class: {
     isinstance: @checked (o: unknown, c: class) -> boolean,
@@ -499,10 +514,20 @@ declare class: {
     fields: @checked (o: class | object | trait) -> ({ [string]: unknown }, boolean),
 )CLASS_SRC";
 
-// Luwu class reflection (rfcs/classes): the class library with `class.member`, and `class.fields` listing ClassMembers
-// (lclasslib.cpp). ClassMember is only a type: the VM makes them, and its constructor is private.
-static const char* kBuiltinDefinitionClassReflectionSrc = R"CLASS_SRC(
-class type ClassMember<T>(
+static const char* kBuiltinDefinitionClassTraitsEnd = "}\n";
+
+// Luwu opaque values: the trait the VM builds in luaopen_class, which the `class` module exports
+static const char* kBuiltinDefinitionOpaqueSrc = R"CLASS_SRC(
+trait type Opaque
+    private final __opaque: true
+end
+)CLASS_SRC";
+
+// Luwu class reflection (rfcs/classes): `class.Member`, which `class.member` gives and `class.fields` lists (lclasslib.cpp).
+// The VM makes them, and its constructor is private. It's an export of the `class` module, and a global type only where the
+// library can't be a module (classLibraryIsModule).
+static const char* kBuiltinDefinitionClassMemberSrc = R"CLASS_SRC(
+class type Member<T>(
     public const name: string,
     public const value: Option<T>,
     public const isconst: boolean,
@@ -513,14 +538,19 @@ class type ClassMember<T>(
     public function get(self, object: unknown): T
     public function __tostring(self): string
 end
+)CLASS_SRC";
 
+// Luwu class reflection (rfcs/classes): the class library with `class.member`. Its closing brace is
+// kBuiltinDefinitionClassTraitsEnd, like the library without reflection.
+static const char* kBuiltinDefinitionClassReflectionSrc = R"CLASS_SRC(
 declare class: {
     isinstance: @checked (o: unknown, c: class) -> boolean,
     implements: @checked (o: unknown, t: trait) -> boolean,
     of: @checked (o: unknown) -> class?,
     name: @checked (o: class | object | trait) -> string,
-    member: @checked (o: class | object, name: string) -> ClassMember<unknown>,
-    fields: @checked (o: class | object) -> { ClassMember<unknown> },
+    member: @checked (o: class | object, name: string) -> Member<unknown>,
+    fields: @checked (o: class | object) -> { Member<unknown> },
+    Member: class<Member>,
 )CLASS_SRC";
 
 // Luwu collections: the `collections` library's classes. The VM builds them in C++ (lcollectionslib.cpp); these are
@@ -545,31 +575,67 @@ class type OrderedMap<K, V>
     public function __iter(self): ((OrderedMap<K, V>, K?) -> (K?, V), OrderedMap<K, V>, nil)
 end
 
+class type Groups<T>
+    public function __init(self, container: Vec<T> | VecDeque<T>, size: number, fill: boolean?)
+    public function __iter(self): ((Groups<T>, number?) -> (number?, ...T), Groups<T>, nil)
+end
+
 class type Vec<T>
+    public const type: unknown
     public function __init(self, ...: T)
     public function push(self, value: T, ...: T)
-    public function extend(self, items: {T})
+    public function extend(self, items: Vec<T>)
     public function pop(self): T?
+    public function front(self): T?
+    public function back(self): T?
     public function at(self, position: number): T
     public function get(self, position: number): T?
     public function set(self, position: number, value: T)
-    public function insert(self, position: number, value: T)
-    public function remove(self, position: number): T
+    public function insert(self, position: number, value: T, ...: T)
+    public function remove(self, first: number, last: number?): T
     public function clear(self)
+    public function shrink(self)
+    public function concat(self: Vec<string> | Vec<number>, separator: string?, first: number?, last: number?): string
+    public function buffer(self: Vec<string> | Vec<number>, first: number?, last: number?): buffer
+    public function sub(self, first: number, last: number?): Vec<T>
+    public function find(self, value: T | Vec<T>, init: number?): number?
+    public function drain(self, first: number?, last: number?): Vec<T>
+    public function sort(self, comesbefore: ((T, T) -> boolean)?)
+    public function groups(self, size: number, fill: boolean?): Groups<T>
+    public function sum(self: Vec<number> | Vec<vector>, first: number?, last: number?): T
+    public function min(self: Vec<number> | Vec<vector>, first: number?, last: number?): T
+    public function max(self: Vec<number> | Vec<vector>, first: number?, last: number?): T
+    public function count(self, value: T | Vec<T>, first: number?, last: number?): number
+    public function contains(self, value: T | Vec<T>): boolean
+    public function startswith(self, items: Vec<T>): boolean
+    public function endswith(self, items: Vec<T>): boolean
+    public function equals(self, items: Vec<T>): boolean
+    public function fill(self, value: T, first: number?, last: number?)
+    public function resize(self, size: number, fill: T?)
+    public function clone(self): Vec<T>
+    public function table(self): {T}
+    public function unpack(self, first: number?, last: number?): ...T
+    public function dedupe(self)
+    public function swap(self, a: number, b: number)
+    public function swapremove(self, position: number): T
+    public function splice(self, items: Vec<T>, first: number, last: number?)
+    public function absorb(self, items: {T} | Vec<T>, position: number?)
+    public static function of<U>(type: unknown, ...: U): Vec<U>
+    public static function presized<U>(size: number, initial: U?, type: unknown?): Vec<U>
+    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): Vec<U>
     public function __len(self): number
     public function __iter(self): ((Vec<T>, number?) -> (number?, T), Vec<T>, nil)
     public function __tostring(self): string
-    -- Luwu Integers (rfcs/integers.md): a string or a buffer gives a Vec of its bytes as `u8` integers
-    public function from<U>(items: {U} | string | buffer): Vec<U>
     public function tostring(self): string
 end
 
 class type VecDeque<T>
+    public const type: unknown
     public function __init(self, ...: T)
     public function pushfront(self, value: T, ...: T)
     public function pushback(self, value: T, ...: T)
-    public function extend(self, items: {T})
-    public function prepend(self, items: {T})
+    public function extend(self, items: VecDeque<T>)
+    public function prepend(self, items: VecDeque<T>)
     public function popfront(self): T?
     public function popback(self): T?
     public function front(self): T?
@@ -578,11 +644,40 @@ class type VecDeque<T>
     public function get(self, position: number): T?
     public function set(self, position: number, value: T)
     public function clear(self)
+    public function shrink(self)
+    public function concat(self: VecDeque<string> | VecDeque<number>, separator: string?, first: number?, last: number?): string
+    public function buffer(self: VecDeque<string> | VecDeque<number>, first: number?, last: number?): buffer
+    public function sub(self, first: number, last: number?): VecDeque<T>
+    public function find(self, value: T | VecDeque<T>, init: number?): number?
+    public function insert(self, position: number, value: T, ...: T)
+    public function remove(self, first: number, last: number?): T
+    public function drain(self, first: number?, last: number?): VecDeque<T>
+    public function sort(self, comesbefore: ((T, T) -> boolean)?)
+    public function groups(self, size: number, fill: boolean?): Groups<T>
+    public function sum(self: VecDeque<number> | VecDeque<vector>, first: number?, last: number?): T
+    public function min(self: VecDeque<number> | VecDeque<vector>, first: number?, last: number?): T
+    public function max(self: VecDeque<number> | VecDeque<vector>, first: number?, last: number?): T
+    public function count(self, value: T | VecDeque<T>, first: number?, last: number?): number
+    public function contains(self, value: T | VecDeque<T>): boolean
+    public function startswith(self, items: VecDeque<T>): boolean
+    public function endswith(self, items: VecDeque<T>): boolean
+    public function equals(self, items: VecDeque<T>): boolean
+    public function fill(self, value: T, first: number?, last: number?)
+    public function resize(self, size: number, fill: T?)
+    public function clone(self): VecDeque<T>
+    public function table(self): {T}
+    public function unpack(self, first: number?, last: number?): ...T
+    public function dedupe(self)
+    public function swap(self, a: number, b: number)
+    public function swapremove(self, position: number): T
+    public function splice(self, items: VecDeque<T>, first: number, last: number?)
+    public function absorb(self, items: {T} | VecDeque<T>, position: number?)
+    public static function of<U>(type: unknown, ...: U): VecDeque<U>
+    public static function presized<U>(size: number, initial: U?, type: unknown?): VecDeque<U>
+    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): VecDeque<U>
     public function __len(self): number
     public function __iter(self): ((VecDeque<T>, number?) -> (number?, T), VecDeque<T>, nil)
     public function __tostring(self): string
-    -- Luwu Integers (rfcs/integers.md): a string or a buffer gives a VecDeque of its bytes as `u8` integers
-    public function from<U>(items: {U} | string | buffer): VecDeque<U>
     public function tostring(self): string
 end
 
@@ -590,6 +685,26 @@ declare collections: {
     OrderedMap: class<OrderedMap>,
     Vec: class<Vec>,
     VecDeque: class<VecDeque>,
+    Groups: class<Groups>,
+}
+
+declare extern type PrimitiveType with
+end
+
+declare types: {
+    read boolean: PrimitiveType,
+    read lightuserdata: PrimitiveType,
+    read number: PrimitiveType,
+    read vector: PrimitiveType,
+    read string: PrimitiveType,
+    read table: PrimitiveType,
+    read ["function"]: PrimitiveType,
+    read userdata: PrimitiveType,
+    read thread: PrimitiveType,
+    read buffer: PrimitiveType,
+    read ["class"]: PrimitiveType,
+    read option: PrimitiveType,
+    read result: PrimitiveType,
 }
 )BUILTIN_SRC";
 
@@ -623,7 +738,7 @@ class type Err<E>(
     public function expect(self, message: string?): never
     public function err(self): E
     -- Luwu ok operators: an `Err` isn't ok
-    public const __ok: false
+    private const __ok: false
     public function __eq(self, other: Err<E>): boolean
     public function __tostring(self): string
 end
@@ -646,137 +761,163 @@ declare function todo(message: string?): never
 // of its own whose types are `Error.NotIndexable` and the others. The Conformance test
 // `BuiltinClassDeclarationsMatchTheVm` checks them against the VM's classes.
 static const char* const kBuiltinDefinitionErrorSrc = R"BUILTIN_SRC(
+-- what an error is about: the function, the argument (a name, a position or both as `.(name, position)`), its value
+-- and a label that follows the value in messages, like "bytes"
+class type Context<T = unknown>
+    public const functionname: string?
+    public const argument: (bundle.Bundle2<string, number> | string | number)?
+    public const value: T?
+    public const label: string?
+end
+
 class type Runtime(public const kind: string, public const message: string)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type NotIndexable(public const name: string?, public const kind: string?, public const indexed: unknown, public const index: unknown)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type InvalidKey(public const indexed: unknown, public const key: unknown)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type NotCallable(public const name: string?, public const kind: string?, public const called: unknown)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type InvalidOperation(public const operator: string, public const left: unknown, public const right: unknown)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type MissingMember(public const object: unknown, public const name: string)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type ReadOnly(public const target: unknown, public const name: string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type DivisionByZero
+class type DivisionByZero<T = unknown>(public const context = Context<T>?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type NotYieldable
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type StackOverflow
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type InvalidArgument<T = nil>(public const value = T, public const message = string?, public const position = number?, public const functionname = string?)
+class type InvalidArgument<T = unknown>(public const context = Context<T>?, public const expected = string?, public const reason = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type UnexpectedType(public const expected: string, public const value: unknown, public const position: number?, public const functionname: string?)
+class type UnexpectedType<T = unknown>(public const context = Context<T>?, public const expected = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 class type AssertionFailed(public const message: string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type Overflow<T, Info = nil>(public const value: T, public const info = Info)
+class type Overflow<T, Info = nil>(public const context = Context<T>?, public const info = Info)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type Underflow<T, Info = nil>(public const value: T, public const info = Info)
+class type Underflow<T, Info = nil>(public const context = Context<T>?, public const info = Info)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type CannotBeParsed(public const text: unknown, public const message: string?)
+class type CannotBeParsed<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type UnexpectedFloat(public const value: unknown)
+class type UnexpectedFloat<T = number>(public const context = Context<T>?, public const expected = string?)
     public function __tostring(self): string
-    public const __ok: false
+end
+
+class type NaN<T = number>(public const context = Context<T>?, public const expected = string?)
+    public function __tostring(self): string
+end
+
+class type Infinite<T = number>(public const context = Context<T>?, public const expected = string?)
+    public function __tostring(self): string
+end
+
+class type Negative<T = number>(public const context = Context<T>?, public const expected = string?)
+    public function __tostring(self): string
+end
+
+class type Positive<T = number>(public const context = Context<T>?, public const expected = string?)
+    public function __tostring(self): string
+    private const __ok: false
 end
 
 class type Unreachable(public const message: string, public const invariants: unknown)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type Unimplemented(public const message: string?)
+class type Unimplemented<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type Unsupported(public const message: string?)
+class type Unsupported<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type NotFound<T = nil>(public const what = T, public const message = string?)
+class type NotFound<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type AlreadyExists<T = nil>(public const what = T, public const message = string?)
+class type AlreadyExists<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type PermissionDenied<T = nil>(public const what = T, public const message = string?)
+class type PermissionDenied<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type OutOfRange<T>(public const value: T, public const min = T?, public const max = T?)
+class type OutOfRange<T>(public const context = Context<T>?, public const min = T?, public const max = T?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type InvalidState(public const message: string?)
+class type InvalidState<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
-class type TimedOut(public const message: string?)
+class type TimedOut<T = unknown>(public const context = Context<T>?, public const message = string?)
     public function __tostring(self): string
-    public const __ok: false
+    private const __ok: false
 end
 
 declare Error: {
+    read Context: class<Context>,
     read Runtime: class<Runtime>,
     read NotIndexable: class<NotIndexable>,
     read InvalidKey: class<InvalidKey>,
@@ -794,6 +935,10 @@ declare Error: {
     read Underflow: class<Underflow>,
     read CannotBeParsed: class<CannotBeParsed>,
     read UnexpectedFloat: class<UnexpectedFloat>,
+    read NaN: class<NaN>,
+    read Infinite: class<Infinite>,
+    read Negative: class<Negative>,
+    read Positive: class<Positive>,
     read Unreachable: class<Unreachable>,
     read Unimplemented: class<Unimplemented>,
     read Unsupported: class<Unsupported>,
@@ -807,7 +952,7 @@ declare Error: {
 )BUILTIN_SRC";
 
 
-std::string getBuiltinDefinitionSource()
+std::string getBuiltinDefinitionSource(bool classLibraryModule)
 {
     std::string result = kBuiltinDefinitionBaseSrc;
 
@@ -827,7 +972,10 @@ std::string getBuiltinDefinitionSource()
     result += tableSrc;
 
     result += kBuiltinDefinitionDebugSrc;
-    result += kBuiltinDefinitionUtf8Src;
+    result += kBuiltinDefinitionUtf8SrcCore;
+    if (FFlag::LuwuUnicodeText)
+        result += kBuiltinDefinitionUtf8SrcUnicode;
+    result += kBuiltinDefinitionUtf8SrcClose;
     result += kBuiltinDefinitionBufferSrcCore;
     if (FFlag::LuwuBufferIsFrozen)
         result += kBuiltinDefinitionBufferSrcIsFrozen;
@@ -867,25 +1015,155 @@ std::string getBuiltinDefinitionSource()
     bool classes = FFlag::LuwuClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass;
     if (classes && !classReflectionEnabled())
     {
-        result += FFlag::LuwuTraits ? kBuiltinDefinitionClassTraitsSrc : kBuiltinDefinitionClassSrc;
-        if (luauClassCompat())
-            result += kBuiltinDefinitionClassSrcClassof;
-        result += kBuiltinDefinitionClassSrcClose;
+        // with traits, the library is a builtin module (getClassDefinitionSource)
+        if (!classLibraryModule)
+        {
+            result += FFlag::LuwuTraits ? kBuiltinDefinitionClassTraitsSrc : kBuiltinDefinitionClassSrc;
+            if (luauClassCompat())
+                result += kBuiltinDefinitionClassSrcClassof;
+            result += kBuiltinDefinitionClassSrcClose;
+        }
     }
 
     if (resultLibraryEnabled())
         result += kBuiltinDefinitionResultSrc;
 
-    // Luwu class reflection (rfcs/classes): `ClassMember` holds an `Option`, so the class library comes after it
-    if (classes && classReflectionEnabled())
+    // Luwu class reflection (rfcs/classes): `Member` holds an `Option`, so it and the class library come after it
+    if (classes && classReflectionEnabled() && !classLibraryModule)
     {
-        result += kBuiltinDefinitionClassReflectionSrc;
+        result += std::string(kBuiltinDefinitionClassMemberSrc) + kBuiltinDefinitionClassReflectionSrc;
         if (luauClassCompat())
             result += kBuiltinDefinitionClassSrcClassof;
-        result += kBuiltinDefinitionClassSrcClose;
+        result += kBuiltinDefinitionClassTraitsEnd;
     }
 
     return result;
+}
+
+// Luwu Serialization (rfcs/serialization.md): the `serialization` library (Serialization/src/Serialization.cpp). Its traits
+// are native ones the library builds, and their types are the module's exports.
+static const char* kBuiltinDefinitionSerializationSrc = R"BUILTIN_SRC(
+export type JsonWrite = {
+    --- One entry per line, indented four spaces
+    pretty: boolean?,
+    --- Objects' keys in byte order instead of the table's
+    sorted: boolean?,
+}
+
+--- How a format writes a class's fields
+export type FieldConfig = {
+    --- Field names mapped to the keys written instead
+    rename: { [string]: string }?,
+    --- Fields that aren't written
+    skip: { string }?,
+    --- The tag the class is written with and recognized by when decoding, or `true` for the class's name
+    tag: (string | true)?,
+}
+
+export type JsonRead = {
+    --- The classes the decode builds from the maps they recognize
+    classes: { read class }?,
+}
+
+trait type Codec
+end
+
+--- Nested text formats, whose engine walks the text inside out and hands a cursor to each class's `detect` and
+--- `deserialize`
+trait type TreeParser needs Codec
+end
+
+--- A view of a decoded value, which the objects inside it are built in already. A `detect` or `deserialize` function
+--- reads through it while its decode runs.
+class type Cursor
+    --- "map", "array", "string", "number", "boolean", "null" or "object"
+    public function kind(self): string
+    --- The current value as decoded
+    public function value(self): unknown
+    public function string(self): string
+    public function number(self): number
+    public function boolean(self): boolean
+    --- The keys of the current map; inside the loop the current value is each key's value
+    public function map(self): () -> string?
+    --- The indices of the current array; inside the loop the current value is each item
+    public function array(self): () -> number?
+    --- The current value as an object of `cls`, built through its `deserialize` when it isn't one yet
+    public function object(self, cls: class): unknown
+    --- Raises `Error.CannotBeParsed` at the value being recognized
+    public function fail(self, message: string): never
+end
+
+--- What a class's `serialize` writes its value with. Each call writes one value, which `map` or `array` and `close` hold
+--- several of.
+trait type Writer
+    --- Any value: a plain value, a table, or an object through its class's `serialize`
+    expect function value(self, value: unknown)
+    --- Opens a map, whose entries `key` or `entry` write
+    expect function map(self)
+    --- Opens an array, whose items `value` writes
+    expect function array(self)
+    --- The next key of the open map
+    expect function key(self, key: string | number)
+    --- `key(key)` then `value(value)`
+    expect function entry(self, key: string | number, value: unknown)
+    --- Closes the innermost open map or array
+    expect function close(self)
+end
+
+$JSON_FORMATS
+declare serialization: {
+    Codec: trait<Codec>,
+    TreeParser: trait<TreeParser>,
+    Cursor: class<Cursor>,
+    Json: trait<Json>,
+    Jsonc: trait<Jsonc>,
+    Writer: trait<Writer>,
+    array: <T>(t: { T }?) -> { T },
+}
+)BUILTIN_SRC";
+
+// Luwu Serialization (rfcs/serialization.md): `Json` and `Jsonc`, which share a codec. $NAME is the trait, and $READS says
+// what its decode reads.
+static const char* kBuiltinDefinitionJsonFormatSrc = R"BUILTIN_SRC(
+trait type $NAME needs TreeParser
+    --- The JSON text of `value`. An empty table is an object unless `serialization.array` marked it.
+    own function encode(value: unknown, options: JsonWrite?): string
+    --- $READS `null` is `none`, and an empty array remembers it's an array.
+    own function decode(text: string | buffer, options: JsonRead?): unknown
+    --- How an object is written. The default writes its fields, private ones included, as an object.
+    scoped function serialize(self, options: JsonWrite, out: Writer)
+    --- How an object is built from the value `input` is at. The default calls the primary constructor with the map's values.
+    scoped function deserialize(Self, options: JsonRead?, input: Cursor): Self
+    --- The object the text holds at its top
+    scoped function decode(Self, text: string | buffer, options: JsonRead?): Self
+    --- Whether the value `input` is at is one of the class's objects, for a class without a tag
+    scoped static function detect(input: Cursor): boolean
+    --- How the default `serialize` writes the class's fields. Called once per class.
+    scoped static function config(): FieldConfig
+end
+)BUILTIN_SRC";
+
+// `text` with each `$key` replaced by `value`
+static std::string replaceAll(std::string text, const std::string& key, const std::string& value)
+{
+    for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + value.size()))
+        text.replace(at, key.size(), value);
+    return text;
+}
+
+std::string getSerializationDefinitionSource()
+{
+    std::string json = replaceAll(replaceAll(kBuiltinDefinitionJsonFormatSrc, "$NAME", "Json"), "$READS", "The value JSON text holds. Comments and trailing commas are errors; `Jsonc` reads them.");
+    std::string jsonc = replaceAll(replaceAll(kBuiltinDefinitionJsonFormatSrc, "$NAME", "Jsonc"), "$READS", "The value JSONC text holds: JSON with comments and trailing commas.");
+    return replaceAll(kBuiltinDefinitionSerializationSrc, "$JSON_FORMATS", json + jsonc);
+}
+
+bool serializationLibraryEnabled(SolverMode solver)
+{
+    // LuwuGenericNominals types `Self` in its traits' class methods
+    bool flags = FFlag::LuwuClasses && FFlag::LuwuTraits && FFlag::LuwuGenericNominals && FFlag::LuwuDeclareStatements &&
+                 FFlag::DebugLuwuSerialization;
+    return flags && solver == SolverMode::New;
 }
 
 bool classReflectionEnabled()
@@ -1009,21 +1287,42 @@ bool integerLibraryEnabled()
 
 std::string getIntegerDefinitionSource()
 {
-    // `integer.tonumber` gives a `Result`, which only the try expressions' result library declares
+    // `integer.tonumber` gives a `Result` and the error hints name `Error` variants, which only the try expressions'
+    // result library declares
     std::string source = kBuiltinDefinitionIntegerSrc;
-    if (!resultLibraryEnabled())
+    if (resultLibraryEnabled())
+        return source;
+
+    const std::string result = "Result<number, number>";
+    size_t at = source.find(result);
+    LUAU_ASSERT(at != std::string::npos);
+    source.replace(at, result.size(), "unknown");
+
+    // a hint runs to the end of its line, or to the `,` ending a table field
+    const std::string hint = " ! Error.";
+    for (size_t start = source.find(hint); start != std::string::npos; start = source.find(hint, start))
     {
-        const std::string result = "Result<number, number>";
-        size_t at = source.find(result);
-        LUAU_ASSERT(at != std::string::npos);
-        source.replace(at, result.size(), "unknown");
+        size_t end = source.find('\n', start);
+        LUAU_ASSERT(end != std::string::npos);
+        if (source[end - 1] == ',')
+            end--;
+        source.erase(start, end - start);
     }
     return source;
 }
 
 std::string getErrorDefinitionSource()
 {
-    return kBuiltinDefinitionErrorSrc;
+    // `Error.Context`'s argument can be `.(name, position)` only when the `bundle` library is there to name its type
+    std::string source = kBuiltinDefinitionErrorSrc;
+    if (!bundleLibraryEnabled())
+    {
+        const std::string bundleArgument = "bundle.Bundle2<string, number> | ";
+        size_t at = source.find(bundleArgument);
+        LUAU_ASSERT(at != std::string::npos);
+        source.erase(at, bundleArgument.size());
+    }
+    return source;
 }
 
 std::string getBundleDefinitionSource()
@@ -1033,13 +1332,84 @@ std::string getBundleDefinitionSource()
 
 bool collectionsLibraryEnabled()
 {
-    return FFlag::LuwuClasses && FFlag::DebugLuwuBuiltinClasses && FFlag::LuwuDeclareStatements;
+    return FFlag::LuwuClasses && FFlag::LuwuTraits && FFlag::DebugLuwuBuiltinClasses && FFlag::LuwuDeclareStatements;
 }
 
 bool bundleLibraryEnabled()
 {
     return FFlag::LuwuClasses && FFlag::DebugLuwuBundles && FFlag::LuwuDeclareStatements;
 }
+
+bool classLibraryIsModule(SolverMode solver)
+{
+    bool flags = FFlag::LuwuClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass && FFlag::LuwuTraits && FFlag::LuwuDeclareStatements;
+    return flags && solver == SolverMode::New;
+}
+
+std::string getClassDefinitionSource()
+{
+    std::string source = kBuiltinDefinitionOpaqueSrc;
+    if (classReflectionEnabled())
+        source += std::string(kBuiltinDefinitionClassMemberSrc) + kBuiltinDefinitionClassReflectionSrc;
+    else
+        source += kBuiltinDefinitionClassTraitsSrc;
+
+    if (luauClassCompat())
+        source += kBuiltinDefinitionClassSrcClassof;
+    return source + "    Opaque: trait<Opaque>,\n" + kBuiltinDefinitionClassTraitsEnd;
+}
+
+// Luwu Text: `collections.Text`, mutable UTF-8 text whose positions count grapheme clusters
+static const char* const kBuiltinDefinitionTextSrc = R"BUILTIN_SRC(
+class type Text
+    public function __init(self, ...: string | Text | number)
+    public function push(self, ...: string | Text | number): Text
+    public function insert(self, position: number, ...: string | Text | number): Text
+    public function remove(self, first: number, last: number?): string
+    public function replace(self, old: string | Text, new: string | Text, max: number?): number
+    public function clear(self): Text
+    public function shrink(self): Text
+    public function len(self): number
+    public function sub(self, first: number?, last: number?): Text
+    public function at(self, position: number): string
+    public function codepoint(self, first: number?, last: number?): ...number
+    public function find(self, needle: string | Text, init: number?): (number?, number?)
+    public function contains(self, needle: string | Text): boolean
+    public function startswith(self, prefix: string | Text): boolean
+    public function endswith(self, suffix: string | Text): boolean
+    public function equals(self, other: string | Text): boolean
+    public function split(self, separator: (string | Text)?): {Text}
+    public function uppercase(self, locale: string?): Text
+    public function lowercase(self, locale: string?): Text
+    public function casefold(self, locale: string?): string
+    public function normalize(self, form: ("nfc" | "nfd" | "nfkc" | "nfkd")?): Text
+    public function reverse(self): Text
+    public function graphemes(self): () -> (number?, string)
+    public function names(self, first: number?, last: number?): () -> (number?, Text)
+    public function bytes(self): Vec<integer<"u8">>
+    public function clone(self): Text
+    public function pop(self): string?
+    public function front(self): string?
+    public function back(self): string?
+    public function get(self, position: number): string?
+    public function set(self, position: number, value: string | Text | number): Text
+    public function splice(self, value: string | Text | number, first: number, last: number?): Text
+    public function drain(self, first: number?, last: number?): Text
+    public function count(self, needle: string | Text, first: number?, last: number?): number
+    public function extend(self, ...: string | Text | number): Text
+    public function buffer(self, first: number?, last: number?): buffer
+    public function unpack(self, first: number?, last: number?): ...string
+    public function tostring(self): string
+    public function __len(self): number
+    public function __iter(self): ((Text, number?) -> (number?, string), Text, nil)
+    public function __tostring(self): string
+    public function __concat(self, other: string | Text | number): Text
+    public function __rconcat(self, other: string | Text | number): Text
+    public static function from(bytes: string | buffer | Vec<integer<"u8">>): Text
+    public static function presized(bytes: number): Text
+end
+
+)BUILTIN_SRC";
 
 std::string getCollectionsDefinitionSource()
 {
@@ -1051,6 +1421,60 @@ std::string getCollectionsDefinitionSource()
         size_t at = source.find(bundleInit);
         LUAU_ASSERT(at != std::string::npos);
         source.replace(at, bundleInit.size(), "public function __init(self)");
+    }
+
+    // Luwu Integers (rfcs/integers.md): `concat` takes containers of integers too, and `buffer`, `sum`, `min` and `max`
+    // containers of sized ones (an `int` can be a bigint, so its slots aren't raw). The `integer` type is there only with
+    // the library. A container's type parameter is invariant, so each mode is listed.
+    if (integerLibraryEnabled())
+    {
+        for (const char* container : {"Vec", "VecDeque"})
+        {
+            // `from` gives a string's or a buffer's bytes as `u8` integers. Since class declarations can't overload
+            // methods, `from` is a static field whose intersection type holds both signatures.
+            std::string from = std::string("public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): ") + container + "<U>";
+            std::string overloads = std::string("public static from: ((items: string | buffer) -> ") + container +
+                                    "<integer<\"u8\">>) & (<U>(items: {U} | Vec<U> | VecDeque<U>) -> " + container + "<U>)";
+            size_t at = source.find(from);
+            LUAU_ASSERT(at != std::string::npos);
+            source.replace(at, from.size(), overloads);
+
+            // `extend` and a VecDeque's `prepend` take a buffer's bytes too, on a container of `u8` integers
+            for (const char* method : {"extend", "prepend"})
+            {
+                std::string takes = std::string("public function ") + method + "(self, items: " + container + "<T>)";
+                size_t found = source.find(takes);
+                if (found == std::string::npos)
+                    continue;
+                source.replace(found, takes.size(), std::string("public function ") + method + "(self, items: " + container + "<T> | buffer)");
+            }
+
+            for (const char* method : {"concat", "buffer", "sum", "min", "max"})
+            {
+                bool takesStrings = strcmp(method, "concat") == 0 || strcmp(method, "buffer") == 0;
+                std::string self = std::string(method) + "(self: ";
+                if (takesStrings)
+                    self += std::string(container) + "<string> | ";
+                self += std::string(container) + "<number>";
+                std::string withIntegers = self;
+                for (int mode = strcmp(method, "concat") == 0 ? 0 : 1; mode < kIntegerModeCount; mode++)
+                    withIntegers += std::string(" | ") + container + "<integer<\"" + integerModeSuffix(IntegerMode(mode)) + "\">>";
+
+                size_t at = source.find(self);
+                LUAU_ASSERT(at != std::string::npos);
+                source.replace(at, self.size(), withIntegers);
+            }
+        }
+    }
+
+    // Luwu Text needs `u8` integers for its bytes and the Unicode text functions for its case and grapheme methods
+    if (integerLibraryEnabled() && FFlag::LuwuUnicodeText)
+    {
+        const std::string library = "declare collections: {\n";
+        size_t at = source.find(library);
+        LUAU_ASSERT(at != std::string::npos);
+        source.insert(at + library.size(), "    Text: class<Text>,\n");
+        source.insert(at, kBuiltinDefinitionTextSrc);
     }
     return source;
 }

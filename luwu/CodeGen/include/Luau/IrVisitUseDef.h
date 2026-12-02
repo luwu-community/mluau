@@ -36,6 +36,9 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
     case IrCmd::STORE_SPLIT_TVALUE:
         visitor.maybeDef(OP_A(inst)); // Argument can also be a pointer value
         break;
+    case IrCmd::STORE_INTEGER:
+        visitor.def(OP_A(inst));
+        break;
     case IrCmd::CMP_ANY:
         visitor.use(OP_A(inst));
         visitor.use(OP_B(inst));
@@ -78,6 +81,9 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         visitor.def(OP_A(inst));
         break;
     case IrCmd::GET_CACHED_IMPORT:
+        visitor.def(OP_A(inst));
+        break;
+    case IrCmd::COPY_STORAGE_ENTRY:
         visitor.def(OP_A(inst));
         break;
     case IrCmd::CONCAT:
@@ -154,6 +160,10 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
 
         // While ADJUST_STACK_TO_REG would semantically define the result range, we need to define it immediately
         visitor.defRange(vmRegOp(OP_B(inst)), function.intOp(OP_G(inst)));
+        break;
+    case IrCmd::TEXT_PUSH:
+        // Luwu Text: the pieces are read
+        visitor.useRange(vmRegOp(OP_B(inst)), function.intOp(OP_C(inst)));
         break;
     case IrCmd::INVOKE_FAST_METHOD:
         // Luwu collections: the arguments are read. So are the two registers before them, which may hold the receiver:

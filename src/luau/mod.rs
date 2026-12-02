@@ -20,6 +20,12 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "LuwuManagedReferences2",
     "LuwuPcallMulti",
     "LuwuStringExtensions",
+    // string.lowercase/uppercase/casefold/encoding/transcode/textlen/textsub and utf8.graphemes/normalize/sub/reverse
+    "DebugLuwuUnicodeText",
+    // names in .luwu files may use Unicode letters (XID_Start/XID_Continue), normalized to NFC
+    "DebugLuwuUnicodeIdentifiers",
+    // strings longer than 16 bytes hash 16 bytes at a time; each VM reads it once when it's created
+    "LuwuFastStringHash",
     // string.format and interpolated strings compile to a fastcall (LBF_STRING_FORMAT)
     "LuwuStringFormatFastcall",
     // the @[inline(reason)] attribute: parsed, and honored by the compiler
@@ -42,7 +48,10 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "DebugLuwuOkOperators",
     // integer literals (`7int`, `255u8`), the `integer` library and the `Error` variants it raises; it needs LuwuClasses
     #[cfg(feature = "luwu-classes")]
-    "DebugLuwuIntegers"
+    "DebugLuwuIntegers",
+    // the `serialization` library; it also needs LuwuClasses and LuwuTraits, and stays closed without them
+    #[cfg(feature = "luwu-classes")]
+    "DebugLuwuSerialization"
 ];
 
 pub static RESTRICTED_FFLAGS: &[&str] = &[
@@ -196,6 +205,17 @@ impl Lua {
             let state = lua.state();
             protect_lua!(state, 0, 0, |state| {
                 ffi::luaL_requiref(state, ffi::LUA_LUWONLIBNAME, ffi::luaopen_luwon, 1)
+            })?;
+        }
+
+        // The `serialization` library (DebugLuwuSerialization, enabled above). luwu's `luaopen_require` opens it, and
+        // mluau builds its own `require` instead.
+        #[cfg(feature = "luwu-classes")]
+        {
+            let lua = self.lock();
+            let state = lua.state();
+            protect_lua!(state, 0, 0, |state| {
+                ffi::lua_pop(state, ffi::luaopen_serialization(state));
             })?;
         }
 

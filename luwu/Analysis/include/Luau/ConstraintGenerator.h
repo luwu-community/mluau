@@ -97,9 +97,17 @@ struct ClassDeclRecord
     // member may share its name with an object field
     DenseHashMap<AstName, TypeId> staticMemberTypes{AstName{""}};
 
+    // Luwu Traits (rfcs/classes/traits.md): the types of a trait's scoped members, which may share their names with
+    // unscoped ones
+    DenseHashMap<AstName, TypeId> scopedMemberTypes{AstName{""}};
+
     // Luwu Traits (rfcs/classes/traits.md): the types of the class or trait value's own metamethods (`function
     // __tostring(Self)`), which are in the value's metatable rather than members
     DenseHashMap<AstName, TypeId> valueMetamethodTypes{AstName{""}};
+
+    // Luwu Declare Statements (rfcs/declare-statements.md): a declaration (`class type`, `declare class`), whose methods
+    // may annotate `self`
+    bool declared = false;
 };
 
 struct ConstraintGenerator
@@ -220,6 +228,11 @@ struct ConstraintGenerator
     // visited, and the declaration's visit binds its placeholder to the declared type.
     DenseHashMap<AstName, TypeId> hoistedDeclarations{AstName{}};
 
+    // Luwu exhaustive fallthrough: each statement that can end a function's body by running none of its branches. An
+    // `if` without an `else` maps to the `if` that starts its `elseif` chain. Only these record their skip path's types
+    // (Module::skipPathTypes).
+    DenseHashMap<const AstStat*, const AstStatIf*> tailBranches{nullptr};
+
     NotNull<const DataFlowGraph> dfg;
     RefinementArena refinementArena;
 
@@ -263,6 +276,9 @@ struct ConstraintGenerator
     DenseHashMap<AstExpr*, Inference> inferredExprCache{nullptr};
 
     DenseHashMap<AstLocal*, std::unique_ptr<ClassDeclRecord>> classDeclRecords{nullptr};
+    // Luwu Traits (rfcs/classes/traits.md): a trait's class methods only the traits needing it get (`inherit(traits)` without
+    // `classes`), whose `Self` is `trait<Trait>` (TraitInfo::implementorTrait)
+    DenseHashSet<AstExprFunction*> forTraitsOnlyFunctions{nullptr};
     // Luwu Destructuring (rfcs/destructuring.md): locals bindImportedTypes gave an imported type
     DenseHashSet<const AstLocal*> importedTypeLocals{nullptr};
 
@@ -620,6 +636,14 @@ private:
     Inference check(const ScopePtr& scope, AstExprGlobal* global);
     Inference checkIndexName(const ScopePtr& scope, const RefinementKey* key, AstExpr* indexee, const std::string& index, Location indexLocation);
     Inference check(const ScopePtr& scope, AstExprIndexName* indexName);
+    TypeId qualifiedMemberFor(
+        const ScopePtr& scope,
+        AstExprIndexName* indexName,
+        TypeId trait,
+        TypeId member,
+        TypeId receiver,
+        bool scoped
+    );
     Inference check(const ScopePtr& scope, AstExprIndexExpr* indexExpr);
     Inference check(const ScopePtr& scope, AstExprFunction* func, std::optional<TypeId> expectedType, bool generalize);
     Inference check(const ScopePtr& scope, AstExprUnary* unary);
@@ -786,6 +810,10 @@ private:
         TypeId placeholder;
     };
     std::optional<PendingLiteral> pendingLiteral;
+
+    // Luwu exhaustive fallthrough: records in Module::skipPathTypes the types that `tested` have in `skipScope`, the
+    // scope where `statement` runs none of its branches
+    void recordSkipPathTypes(const ScopePtr& skipScope, const AstStat* statement, const std::vector<DefId>& tested);
 
     // Specializations of 'resolveType' below
     TypeId resolveReferenceType(const ScopePtr& scope, AstType* ty, AstTypeReference* ref, bool inTypeArguments, bool replaceErrorWithFresh);

@@ -537,13 +537,17 @@ TypeFunctionReductionResult<TypeId> numericBinopTypeFunction(
     if (normLhsTy->isExactlyNumber() && normRhsTy->isExactlyNumber())
         return {ctx->builtins->numberType, Reduction::MaybeOk, {}, {}};
 
-    // Luwu Integers (rfcs/integers.md): arithmetic on integers of one mode gives that mode. Upstream's integers have no
-    // operators. Two modes, an integer and a number, and `^` raise at runtime: TypeChecker2 reports those, so they give the
-    // integer operand's type here.
+    // Luwu Integers (rfcs/integers.md): arithmetic on integers of one mode gives that mode, and `^` gives the base's.
+    // Upstream's integers have no operators. Two modes and an integer with a number raise at runtime: TypeChecker2
+    // reports those, so they give the integer operand's type here.
     TypeId lhsInteger = collapseIntegerUnion(ctx->builtins, *ctx->arena, lhsTy);
     TypeId rhsInteger = collapseIntegerUnion(ctx->builtins, *ctx->arena, rhsTy);
     if (FFlag::DebugLuwuIntegers && isIntegerArithmetic(lhsInteger, rhsInteger))
-        return {integerArithmeticResult(ctx->builtins, *ctx->arena, lhsInteger, rhsInteger), Reduction::MaybeOk, {}, {}};
+    {
+        bool power = metamethod == "__pow";
+        TypeId result = integerArithmeticResult(ctx->builtins, *ctx->arena, lhsInteger, rhsInteger, power);
+        return {result, Reduction::MaybeOk, {}, {}};
+    }
 
     if (auto result = tryDistributeTypeFunctionApp(numericBinopTypeFunction, instance, typeParams, packParams, ctx, metamethod))
         return *result;
@@ -552,30 +556,23 @@ TypeFunctionReductionResult<TypeId> numericBinopTypeFunction(
     // the necessary state to do that, even if we intend to just eat the errors.
     ErrorVec dummy;
 
-    std::optional<TypeId> mmType = findMetatableEntry(ctx->builtins, dummy, lhsTy, metamethod, location);
-    bool reversed = false;
-    if (!mmType)
-    {
-        mmType = findMetatableEntry(ctx->builtins, dummy, rhsTy, metamethod, location);
-        reversed = true;
-    }
-
-    if (!mmType)
+    std::optional<BinaryOperatorFunction> op = findBinaryOperatorFunction(ctx->builtins, dummy, lhsTy, rhsTy, metamethod, location, location);
+    if (!op)
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    mmType = follow(*mmType);
-    if (isPending(*mmType, ctx->solver))
-        return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
+    TypeId mmType = follow(op->fn);
+    if (isPending(mmType, ctx->solver))
+        return {std::nullopt, Reduction::MaybeOk, {mmType}, {}};
 
     TypePackId argPack = ctx->arena->addTypePack({lhsTy, rhsTy});
 
-    if (reversed)
+    if (op->swapped)
     {
         TypePack* p = getMutable<TypePack>(argPack);
         std::swap(p->head.front(), p->head.back());
     }
 
-    std::optional<TypePackId> retPack = solveFunctionCall(ctx, location, *mmType, argPack);
+    std::optional<TypePackId> retPack = solveFunctionCall(ctx, location, mmType, argPack);
     if (!retPack.has_value())
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
@@ -750,29 +747,22 @@ TypeFunctionReductionResult<TypeId> concatTypeFunction(
     // the necessary state to do that, even if we intend to just eat the errors.
     ErrorVec dummy;
 
-    std::optional<TypeId> mmType = findMetatableEntry(ctx->builtins, dummy, lhsTy, "__concat", Location{});
-    bool reversed = false;
-    if (!mmType)
-    {
-        mmType = findMetatableEntry(ctx->builtins, dummy, rhsTy, "__concat", Location{});
-        reversed = true;
-    }
-
-    if (!mmType)
+    std::optional<BinaryOperatorFunction> op = findBinaryOperatorFunction(ctx->builtins, dummy, lhsTy, rhsTy, "__concat", Location{}, Location{});
+    if (!op)
         return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-    mmType = follow(*mmType);
-    if (isPending(*mmType, ctx->solver))
-        return {std::nullopt, Reduction::MaybeOk, {*mmType}, {}};
+    TypeId mmType = follow(op->fn);
+    if (isPending(mmType, ctx->solver))
+        return {std::nullopt, Reduction::MaybeOk, {mmType}, {}};
 
     std::vector<TypeId> inferredArgs;
-    if (!reversed)
+    if (!op->swapped)
         inferredArgs = {lhsTy, rhsTy};
     else
         inferredArgs = {rhsTy, lhsTy};
 
     std::optional<TypePackId> retPack = solveFunctionCall(
-        ctx, ctx->constraint ? ctx->constraint->location : Location{}, *mmType, ctx->arena->addTypePack(std::move(inferredArgs))
+        ctx, ctx->constraint ? ctx->constraint->location : Location{}, mmType, ctx->arena->addTypePack(std::move(inferredArgs))
     );
     if (!retPack)
         return {std::nullopt, Reduction::Erroneous, {}, {}};
@@ -3234,6 +3224,14 @@ static std::optional<std::vector<TypeId>> errorHintsOf(TypeId fnTy, NotNull<Type
         part = follow(part);
         if (isPending(part, ctx->solver))
             return std::nullopt;
+
+        // a callable object raises what its `__call` does
+        if (!get<FunctionType>(part))
+        {
+            ErrorVec ignored;
+            if (std::optional<TypeId> call = findMetatableEntry(ctx->builtins, ignored, part, "__call", Location{}))
+                part = follow(*call);
+        }
 
         const FunctionType* function = get<FunctionType>(part);
         bool partClosed = function && function->errorHint && function->errorHintClosed;

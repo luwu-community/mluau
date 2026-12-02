@@ -198,18 +198,29 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_INT64:
+    case IrCmd::STORE_INTEGER:
     case IrCmd::STORE_VECTOR:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
     case IrCmd::CHECK_DIV_INT64:
         return IrValueKind::None;
     case IrCmd::LOAD_INT64:
+    case IrCmd::BITAND_INT64:
+    case IrCmd::BITOR_INT64:
+    case IrCmd::BITXOR_INT64:
+    case IrCmd::BITLSHIFT_INT64:
+    case IrCmd::BITRSHIFT_INT64:
+    case IrCmd::BITROTATE_INT64:
+
     case IrCmd::ADD_INT64:
     case IrCmd::SUB_INT64:
     case IrCmd::MUL_INT64:
     case IrCmd::DIV_INT64:
     case IrCmd::IDIV_INT64:
     case IrCmd::MOD_INT64:
+    case IrCmd::ADD_INT64_CHECKED:
+    case IrCmd::SUB_INT64_CHECKED:
+    case IrCmd::MUL_INT64_CHECKED:
         return IrValueKind::Int64;
     case IrCmd::ADD_INT:
     case IrCmd::SUB_INT:
@@ -354,7 +365,11 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_OBJECT_CLASS:
     case IrCmd::CHECK_STORAGE:
     case IrCmd::CHECK_STORAGE_ELEMENT:
+    case IrCmd::TEXT_PUSH:
     case IrCmd::STORE_STORAGE_INT:
+    case IrCmd::STORE_STORAGE_PAYLOAD:
+    case IrCmd::STORE_STORAGE_INTEGER:
+    case IrCmd::COPY_STORAGE_ENTRY:
     case IrCmd::CHECK_CLASS_FIELDS_CONSTRUCTIBLE:
     case IrCmd::CHECK_CLASS_ALLOCATABLE:
     case IrCmd::CHECK_BUFFER_LEN:
@@ -835,6 +850,22 @@ static void substituteWithTruncatedUint(IrFunction& function, IrBlock& block, Ir
         replace(function, block, function.getInstIndex(inst), IrInst{IrCmd::TRUNCATE_UINT, {op}});
     else
         substitute(function, inst, op);
+}
+
+// Luwu Integers (rfcs/integers.md): an int64 operation's folded result, wrapped to the mode `modeOp` names when it has one.
+// nullopt when the mode is only known at runtime, or when it's u64 and `isDivision` (the fold is signed), which leaves
+// the operation unfolded.
+static std::optional<int64_t> foldedInteger(IrFunction& function, IrOp modeOp, int64_t value, bool isDivision)
+{
+    if (modeOp.kind == IrOpKind::None)
+        return value;
+    if (modeOp.kind != IrOpKind::Constant)
+        return std::nullopt;
+
+    IntegerMode mode = IntegerMode(function.intOp(modeOp));
+    if (isDivision && mode == IntegerMode_U64)
+        return std::nullopt;
+    return wrapIntegerToMode(value, mode);
 }
 
 void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint32_t index)
@@ -1328,7 +1359,8 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
         {
             int64_t lhs = function.int64Op(OP_A(inst));
             int64_t rhs = function.int64Op(OP_B(inst));
-            substitute(function, inst, build.constInt64(int64_t(uint64_t(lhs) + uint64_t(rhs))));
+            if (std::optional<int64_t> folded = foldedInteger(function, OP_C(inst), int64_t(uint64_t(lhs) + uint64_t(rhs)), false))
+                substitute(function, inst, build.constInt64(*folded));
         }
         break;
     case IrCmd::SUB_INT64:
@@ -1336,7 +1368,8 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
         {
             int64_t lhs = function.int64Op(OP_A(inst));
             int64_t rhs = function.int64Op(OP_B(inst));
-            substitute(function, inst, build.constInt64(int64_t(uint64_t(lhs) - uint64_t(rhs))));
+            if (std::optional<int64_t> folded = foldedInteger(function, OP_C(inst), int64_t(uint64_t(lhs) - uint64_t(rhs)), false))
+                substitute(function, inst, build.constInt64(*folded));
         }
         break;
     case IrCmd::MUL_INT64:
@@ -1344,7 +1377,8 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
         {
             int64_t lhs = function.int64Op(OP_A(inst));
             int64_t rhs = function.int64Op(OP_B(inst));
-            substitute(function, inst, build.constInt64(int64_t(uint64_t(lhs) * uint64_t(rhs))));
+            if (std::optional<int64_t> folded = foldedInteger(function, OP_C(inst), int64_t(uint64_t(lhs) * uint64_t(rhs)), false))
+                substitute(function, inst, build.constInt64(*folded));
         }
         break;
     case IrCmd::DIV_INT64:
@@ -1353,7 +1387,10 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
             int64_t lhs = function.int64Op(OP_A(inst));
             int64_t rhs = function.int64Op(OP_B(inst));
             if (rhs != 0 && !(lhs == INT64_MIN && rhs == -1))
-                substitute(function, inst, build.constInt64(lhs / rhs));
+            {
+                if (std::optional<int64_t> folded = foldedInteger(function, OP_C(inst), lhs / rhs, true))
+                    substitute(function, inst, build.constInt64(*folded));
+            }
         }
         break;
     case IrCmd::IDIV_INT64:
@@ -1367,7 +1404,8 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
                 // Floored division: adjust if signs differ and there's a remainder
                 if ((lhs ^ rhs) < 0 && q * rhs != lhs)
                     q -= 1;
-                substitute(function, inst, build.constInt64(q));
+                if (std::optional<int64_t> folded = foldedInteger(function, OP_C(inst), q, true))
+                    substitute(function, inst, build.constInt64(*folded));
             }
         }
         break;

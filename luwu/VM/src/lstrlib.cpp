@@ -6,6 +6,7 @@
 #include "linteger.h"
 #include "lstring.h"
 #include "lnumutils.h"
+#include "lunicode.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 
 LUAU_FASTFLAG(LuwuStringExtensions)
+LUAU_FASTFLAG(LuwuUnicodeText)
 
 // macro to `unsign' a character
 #define uchar(c) ((unsigned char)(c))
@@ -1256,6 +1258,45 @@ static bool optlimit(lua_State* L, int arg, double minimum, const char* belowMin
     return true;
 }
 
+// Luwu: the pieces string.split has found, as spans of the string. Upstream makes each piece as it finds it, with
+// lua_pushlstring and lua_settable. Luwu collects the spans first and makes every piece with one lua_createstringarray
+// call, which looks the strings up in batches. The spans are in a userdata at stack index `slot`, so an error frees them.
+struct SplitSpans
+{
+    int slot;
+    int count;
+    int capacity;
+    const char** starts;
+    size_t* lens;
+};
+
+// Luwu: a new block for `spans` with room for `capacity` spans, holding the ones it has
+static void growsplitspans(lua_State* L, SplitSpans& spans, int capacity)
+{
+    char* block = static_cast<char*>(lua_newuserdata(L, size_t(capacity) * (sizeof(const char*) + sizeof(size_t))));
+    const char** starts = reinterpret_cast<const char**>(block);
+    size_t* lens = reinterpret_cast<size_t*>(block + size_t(capacity) * sizeof(const char*));
+    if (spans.count > 0)
+    {
+        memcpy(starts, spans.starts, size_t(spans.count) * sizeof(const char*));
+        memcpy(lens, spans.lens, size_t(spans.count) * sizeof(size_t));
+    }
+    lua_replace(L, spans.slot);
+
+    spans.starts = starts;
+    spans.lens = lens;
+    spans.capacity = capacity;
+}
+
+static void addsplitspan(lua_State* L, SplitSpans& spans, const char* start, size_t len)
+{
+    if (spans.count == spans.capacity)
+        growsplitspans(L, spans, spans.capacity * 2);
+    spans.starts[spans.count] = start;
+    spans.lens[spans.count] = len;
+    spans.count++;
+}
+
 static int str_split(lua_State* L)
 {
     size_t haystackLen;
@@ -1272,9 +1313,13 @@ static int str_split(lua_State* L)
     const char* begin = haystack;
     const char* end = haystack + haystackLen;
     const char* spanStart = begin;
-    int numMatches = 0;
 
-    lua_createtable(L, 0, 0);
+    // Luwu: collect the pieces as spans first (see SplitSpans)
+    const int kInitialSpans = 32;
+    lua_settop(L, 2);
+    lua_pushnil(L);
+    SplitSpans spans = {lua_gettop(L), 0, 0, NULL, NULL};
+    growsplitspans(L, spans, kInitialSpans);
 
     if (needleLen == 0)
         begin++;
@@ -1290,15 +1335,13 @@ static int str_split(lua_State* L)
         // exception.
         if (memcmp(iter, needle, needleLen) == 0)
         {
-            if (limited && numMatches + 1 == maxPieces)
+            if (limited && spans.count + 1 == maxPieces)
             {
                 stoppedEarly = true;
                 break;
             }
 
-            lua_pushinteger(L, ++numMatches);
-            lua_pushlstring(L, spanStart, iter - spanStart);
-            lua_settable(L, -3);
+            addsplitspan(L, spans, spanStart, iter - spanStart);
 
             spanStart = iter + needleLen;
             if (needleLen > 0)
@@ -1307,12 +1350,9 @@ static int str_split(lua_State* L)
     }
 
     if (needleLen > 0 || stoppedEarly)
-    {
-        lua_pushinteger(L, ++numMatches);
-        lua_pushlstring(L, spanStart, end - spanStart);
-        lua_settable(L, -3);
-    }
+        addsplitspan(L, spans, spanStart, end - spanStart);
 
+    lua_createstringarray(L, spans.starts, spans.lens, spans.count);
     return 1;
 }
 
@@ -1536,6 +1576,205 @@ static int str_replace(lua_State* L)
     luaL_pushresult(&b);
     return 1;
 }
+
+// Luwu Unicode text handling: full Unicode case mapping. Bytes that aren't valid UTF-8 are copied unchanged.
+typedef void (*CaseFunction)(std::string& out, const char* data, size_t size, Luau::Unicode::CaseLocale locale);
+
+// In ASCII text and the default locale, every case function changes A to Z (or a to z for uppercase) and nothing
+// else. Text with nothing to change is returned as it is instead of making a new string.
+static int mapasciicase(lua_State* L, const char* text, size_t length, bool upper)
+{
+    char first = upper ? 'a' : 'A';
+    size_t unchanged = 0;
+    while (unchanged < length && unsigned(text[unchanged] - first) >= 26)
+        unchanged++;
+
+    if (unchanged == length)
+    {
+        lua_settop(L, 1);
+        return 1;
+    }
+
+    luaL_Strbuf b;
+    char* out = luaL_buffinitsize(L, &b, length);
+    memcpy(out, text, unchanged);
+    for (size_t i = unchanged; i < length; i++)
+    {
+        char ch = text[i];
+        bool changes = unsigned(ch - first) < 26;
+        out[i] = changes ? char(ch ^ 0x20) : ch;
+    }
+    luaL_pushresultsize(&b, length);
+    luaU_markascii(L);
+    return 1;
+}
+
+static int mapcase(lua_State* L, CaseFunction map, bool upper)
+{
+    size_t length;
+    bool ascii;
+    const char* text = luaU_checktext(L, 1, &length, &ascii);
+    Luau::Unicode::CaseLocale locale = luaU_optcaselocale(L, 2);
+    if (ascii && locale == Luau::Unicode::CaseLocale::Default)
+        return mapasciicase(L, text, length, upper);
+
+    std::string result;
+    map(result, text, length, locale);
+    luaU_pushstdstring(L, result);
+    return 1;
+}
+
+static int str_lowercase(lua_State* L)
+{
+    return mapcase(L, Luau::Unicode::lowercase, /* upper */ false);
+}
+
+static int str_uppercase(lua_State* L)
+{
+    return mapcase(L, Luau::Unicode::uppercase, /* upper */ true);
+}
+
+static int str_casefold(lua_State* L)
+{
+    return mapcase(L, Luau::Unicode::casefold, /* upper */ false);
+}
+
+// The names string.encoding returns and string.transcode takes, in the order of Luau::Unicode::Encoding.
+static const char* const encodingnames[] = {"utf8", "utf16le", "utf16be", "utf32le", "utf32be", "unknown", NULL};
+
+// The Unicode encodings string.transcode converts between, which leave out "unknown".
+static const char* const transcodenames[] = {"utf8", "utf16le", "utf16be", "utf32le", "utf32be", NULL};
+
+static int str_encoding(lua_State* L)
+{
+    size_t length;
+    const char* text = luaL_checklstring(L, 1, &length);
+    Luau::Unicode::DetectedEncoding detected = Luau::Unicode::detectEncoding(text, length);
+    lua_pushstring(L, encodingnames[int(detected.encoding)]);
+    lua_pushboolean(L, detected.bomSize != 0);
+    return 2;
+}
+
+static int str_transcode(lua_State* L)
+{
+    size_t length;
+    const char* text = luaL_checklstring(L, 1, &length);
+    Luau::Unicode::Encoding to = Luau::Unicode::Encoding(luaL_checkoption(L, 2, NULL, transcodenames));
+
+    // Without a source encoding, text that's in no Unicode encoding is read as UTF-8, so transcode(s, "utf8") replaces
+    // its invalid sequences with U+FFFD.
+    Luau::Unicode::Encoding from = Luau::Unicode::Encoding::Utf8;
+    if (!lua_isnoneornil(L, 3))
+    {
+        from = Luau::Unicode::Encoding(luaL_checkoption(L, 3, NULL, transcodenames));
+    }
+    else
+    {
+        Luau::Unicode::Encoding detected = Luau::Unicode::detectEncoding(text, length).encoding;
+        if (detected != Luau::Unicode::Encoding::Unknown)
+            from = detected;
+    }
+
+    std::string result;
+    Luau::Unicode::transcode(result, text, length, from, to);
+    luaU_pushstdstring(L, result);
+    return 1;
+}
+
+static int countgraphemes(const char* text, size_t length)
+{
+    int count = 0;
+    for (size_t pos = 0; pos < length; count++)
+        pos = Luau::Unicode::nextGraphemeBoundary(text, length, pos);
+    return count;
+}
+
+// In ASCII text, every byte is a grapheme cluster except that "\r\n" is one.
+static int countasciigraphemes(const char* text, size_t length)
+{
+    int count = int(length);
+    const char* end = text + length;
+    const char* cr = (const char*)memchr(text, '\r', length);
+    while (cr)
+    {
+        if (cr + 1 < end && cr[1] == '\n')
+            count--;
+        cr = (const char*)memchr(cr + 1, '\r', end - (cr + 1));
+    }
+    return count;
+}
+
+static int str_textlen(lua_State* L)
+{
+    size_t length;
+    bool ascii;
+    const char* text = luaU_checkutf8(L, 1, &length, &ascii);
+    lua_pushinteger(L, ascii ? countasciigraphemes(text, length) : countgraphemes(text, length));
+    return 1;
+}
+
+// Like string.sub, counting extended grapheme clusters instead of bytes.
+static int str_textsub(lua_State* L)
+{
+    size_t length;
+    bool ascii;
+    const char* text = luaU_checkutf8(L, 1, &length, &ascii);
+    int first = luaL_checkinteger(L, 2);
+    int last = luaL_optinteger(L, 3, -1);
+
+    // ASCII without a carriage return has one grapheme cluster per byte
+    bool bytes = ascii && memchr(text, '\r', length) == NULL;
+
+    // negative positions count from the end, which needs the length first
+    if (first < 0 || last < 0)
+    {
+        int count = bytes ? int(length) : countgraphemes(text, length);
+        first = posrelat(first, count);
+        last = posrelat(last, count);
+    }
+    if (first < 1)
+        first = 1;
+    if (first > last)
+    {
+        lua_pushliteral(L, "");
+        return 1;
+    }
+
+    if (bytes)
+    {
+        luaU_pushbytesub(L, text, length, first, last);
+        return 1;
+    }
+
+    size_t start = length;
+    size_t end = length;
+    size_t pos = 0;
+    for (int index = 1; pos < length; index++)
+    {
+        if (index == first)
+            start = pos;
+        pos = Luau::Unicode::nextGraphemeBoundary(text, length, pos);
+        if (index == last)
+        {
+            end = pos;
+            break;
+        }
+    }
+
+    lua_pushlstring(L, text + start, end - start);
+    return 1;
+}
+
+static const luaL_Reg strlibunicode[] = {
+    {"lowercase", str_lowercase},
+    {"uppercase", str_uppercase},
+    {"casefold", str_casefold},
+    {"encoding", str_encoding},
+    {"transcode", str_transcode},
+    {"textlen", str_textlen},
+    {"textsub", str_textsub},
+    {NULL, NULL},
+};
 
 static const luaL_Reg strlibextensions[] = {
     {"trim", str_trim},
@@ -2109,6 +2348,8 @@ int luaopen_string(lua_State* L)
     luaL_register(L, LUA_STRLIBNAME, strlib);
     if (FFlag::LuwuStringExtensions)
         luaL_register(L, NULL, strlibextensions);
+    if (FFlag::LuwuUnicodeText)
+        luaL_register(L, NULL, strlibunicode);
     createmetatable(L);
 
     return 1;

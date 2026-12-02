@@ -97,6 +97,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_INT64:
+    case IrCmd::STORE_INTEGER:
     case IrCmd::STORE_VECTOR:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
@@ -119,6 +120,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::DO_LEN:
     case IrCmd::GET_TABLE:
     case IrCmd::GET_CACHED_IMPORT:
+    case IrCmd::COPY_STORAGE_ENTRY:
         invalidateRestoreOp(OP_A(inst), /*skipValueInvalidation*/ false);
         break;
     case IrCmd::CONCAT:
@@ -174,6 +176,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
         // Make sure all VmReg referencing instructions are handled explicitly (only register reads here)
     case IrCmd::FALLBACK_NEWCLASSMEMBER:
     case IrCmd::FALLBACK_PRESIZETABLE:
+    case IrCmd::TEXT_PUSH:
     case IrCmd::LOAD_TAG:
     case IrCmd::LOAD_EXTRA:
     case IrCmd::LOAD_POINTER:
@@ -241,8 +244,8 @@ void IrValueLocationTracking::afterInstLowering(IrInst& inst, uint32_t instIdx)
 {
     switch (inst.cmd)
     {
+    // LOAD_EXTRA isn't restored from its register: an Int value restores from the TValue's value, not from `extra`
     case IrCmd::LOAD_TAG:
-    case IrCmd::LOAD_EXTRA:
     case IrCmd::LOAD_POINTER:
     case IrCmd::LOAD_DOUBLE:
     case IrCmd::LOAD_INT:

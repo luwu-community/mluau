@@ -49,6 +49,18 @@ struct MagicClassFields final : MagicFunction
 // the same reason as MagicClassFields.
 // Luwu class reflection (rfcs/classes): types `class.member(x, "name")` as `ClassMember<T>`, with `T` the member's type,
 // and reports a name the class doesn't have
+// Luwu Text: `s:text()` gives the `collections.Text` class of the module that calls it
+struct MagicStringText final : MagicFunction
+{
+    std::optional<WithPredicate<TypePackId>> handleOldSolver(
+        struct TypeChecker&,
+        const std::shared_ptr<struct Scope>&,
+        const class AstExprCall&,
+        WithPredicate<TypePackId>
+    ) override;
+    bool infer(const MagicFunctionCallContext& context) override;
+};
+
 struct MagicClassMember final : MagicFunction
 {
     std::optional<WithPredicate<TypePackId>> handleOldSolver(
@@ -182,7 +194,9 @@ void attachMagicFunction(TypeId ty, std::shared_ptr<MagicFunction> magic);
 Property makeProperty(TypeId ty, std::optional<std::string> documentationSymbol = std::nullopt);
 void assignPropDocumentationSymbols(TableType::Props& props, const std::string& baseName);
 
-std::string getBuiltinDefinitionSource();
+// Luwu Traits (rfcs/classes/traits.md): `classLibraryModule` leaves out the `class` library, which getClassDefinitionSource
+// declares as a builtin module instead
+std::string getBuiltinDefinitionSource(bool classLibraryModule = false);
 
 // Luwu try expressions: whether Analysis has the `Ok`, `Err`, `Some` and `None` globals: the flags the VM opens them
 // with (luaL_openlibs), LuwuDeclareStatements, which parses their declarations, and LuwuGenericNominals, which types
@@ -194,11 +208,24 @@ bool classReflectionEnabled();
 // Luwu structured runtime errors: the declarations of `Error` and its variant classes, a builtin module of their own.
 // Analysis has them with the result library.
 std::string getErrorDefinitionSource();
+// Luwu Serialization (rfcs/serialization.md): whether Analysis has the `serialization` library: the flags its traits need
+// (LuwuGenericNominals types `Self`),
+// DebugLuwuSerialization, which opens it with luaopen_require, and LuwuDeclareStatements, which parses its declarations.
+// Only the new solver types it: the old one can't type `Self` in its traits' class methods.
+bool serializationLibraryEnabled(SolverMode solver);
+// Luwu Serialization (rfcs/serialization.md): the `serialization` library's declarations, a builtin module of its own
+std::string getSerializationDefinitionSource();
 // Luwu collections: whether Analysis has the `collections` library: the flags the VM opens it with
 // (luaL_openlibs), and LuwuDeclareStatements, which parses its declarations
 bool collectionsLibraryEnabled();
 // Luwu collections: the library's declarations, a definition file of its own (see registerBuiltinGlobals)
 std::string getCollectionsDefinitionSource();
+
+// Luwu Traits (rfcs/classes/traits.md): whether the `class` library's declarations can be a builtin module that declares
+// its trait `Opaque`: LuwuDeclareStatements parses `trait type`, and only the new solver checks it
+bool classLibraryIsModule(SolverMode solver);
+// Luwu Traits (rfcs/classes/traits.md): those declarations, with `Opaque` as an export of the module
+std::string getClassDefinitionSource();
 // Luwu builtin classes: whether `typeof` gives `name` for an object of a builtin class ("bundle", "vec", ...)
 bool isBuiltinClassTypeofName(const std::string& name);
 // Luwu builtin classes: the class type whose objects `typeof` names `name`, and `.(...unknown)` for "bundle". nullopt

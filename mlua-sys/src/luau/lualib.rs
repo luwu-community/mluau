@@ -50,6 +50,9 @@ unsafe extern "C-unwind" {
     // Luwu object notation: lives in luwu's Config library, next to the parser it reads `.luwon` text with
     #[cfg(feature = "luwu-classes")]
     pub fn luaopen_luwon(L: *mut lua_State) -> c_int;
+    // Luwu serialization: in luwu's Serialization library, which sets the `serialization` global itself
+    #[cfg(feature = "luwu-classes")]
+    pub fn luaopen_serialization(L: *mut lua_State) -> c_int;
 
     // open all builtin libraries
     pub fn luaL_openlibs(L: *mut lua_State);

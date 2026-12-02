@@ -68,6 +68,8 @@ mod buffer;
 mod chunk;
 #[cfg(any(feature = "luwu-classes", doc))]
 mod class;
+#[cfg(any(feature = "luwu-classes", doc))]
+mod native;
 #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
 mod collections;
 mod conversion;
@@ -130,6 +132,9 @@ pub use crate::{
 #[cfg(any(feature = "luwu-classes", doc))]
 #[cfg_attr(docsrs, doc(cfg(feature = "luwu-classes")))]
 pub use crate::class::{Class, Object};
+#[cfg(any(feature = "luwu-classes", doc))]
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu-classes")))]
+pub use crate::native::{NativeClass, NativeClassBuilder, NativeRef, NativeRefMut, NativeTraitBuilder};
 
 #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "luwu-classes", feature = "none-primitive"))))]

@@ -79,6 +79,19 @@ LUAU_FASTFLAGVARIABLE(DebugLuwuOkOperators)
 // API can still change. Needs LuwuClasses.
 LUAU_FASTFLAGVARIABLE(DebugLuwuBundles)
 
+// Luwu Unicode text handling: string.lowercase, uppercase, casefold, encoding, transcode, textsub and textlen, and
+// utf8.graphemes, normalize, sub and reverse. In progress, and off means the libraries are exactly upstream's.
+LUAU_FASTFLAGVARIABLE(LuwuUnicodeText)
+
+// Luwu Unicode Identifiers (rfcs/unicode-identifiers.md): names in .luwu files may use XID_Start and XID_Continue
+// characters and are normalized to NFC. In progress; off, a non-ASCII name is a syntax error as upstream.
+LUAU_FASTFLAGVARIABLE(LuwuUnicodeIdentifiers)
+
+// Luwu: hashes strings longer than 16 bytes with Luau::fastStringHash (Luau/StringHash.h) instead of upstream's hash, in
+// the VM and in the slot hints the compiler writes into bytecode. A VM reads it once when it's created. Turning it off
+// brings back upstream's hash, and with it upstream's `pairs` order for long string keys.
+LUAU_FASTFLAGVARIABLE(LuwuFastStringHash)
+
 // Luwu: the `@[inline(reason)]` attribute. The compiler weighs a marked function by a third of its size at its call sites,
 // and a call it still can't inline is a compile error at the call. In progress, so a Debug flag.
 LUAU_FASTFLAGVARIABLE(DebugLuwuEncourageInline)
@@ -86,3 +99,7 @@ LUAU_FASTFLAGVARIABLE(DebugLuwuEncourageInline)
 // Luwu: string.format and interpolated strings compile to a fastcall (LBF_STRING_FORMAT). While it is on, the compiler
 // emits WIP bytecode (version 200), which a VM without the builtin can't run.
 LUAU_FASTFLAGVARIABLE(LuwuStringFormatFastcall)
+
+// Luwu Serialization (rfcs/serialization.md): the `serialization` library (`Codec`, `serialization.Json`) and its
+// builtin definitions. A prototype whose API can still change. Needs LuwuClasses and LuwuTraits.
+LUAU_FASTFLAGVARIABLE(DebugLuwuSerialization)

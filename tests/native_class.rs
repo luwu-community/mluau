@@ -1,0 +1,256 @@
+#![cfg(feature = "luwu-classes")]
+
+use std::cell::RefCell;
+use std::ffi::CStr;
+use std::rc::Rc;
+
+use mluau::{Class, Language, Lua, NativeClass, NativeClassBuilder, Object, Result};
+
+fn run<R: mluau::FromLuaMulti>(lua: &Lua, source: &str) -> Result<R> {
+    lua.load(source).set_language(Language::Luwu).eval()
+}
+
+thread_local! {
+    static DROPPED: RefCell<Vec<f64>> = RefCell::new(Vec::new());
+}
+
+struct Duration {
+    seconds: f64,
+}
+
+impl Drop for Duration {
+    fn drop(&mut self) {
+        DROPPED.with(|dropped| dropped.borrow_mut().push(self.seconds));
+    }
+}
+
+impl NativeClass for Duration {
+    const NAMESPACE: &'static CStr = c"@std/time";
+    const NAME: &'static CStr = c"Duration";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class
+            .field("label")
+            .default("unnamed", "duration")
+            .constructor(|_, seconds: f64| Ok(Duration { seconds }))
+            .method("seconds", |_, this, ()| Ok(this.seconds))
+            .method_mut("add", |_, this, more: f64| {
+                this.seconds += more;
+                Ok(this.seconds)
+            })
+            .function("zero", |_, ()| Ok(0))
+            .meta_method("__tostring", |_, this, ()| Ok(format!("{}s", this.seconds)));
+    }
+}
+
+#[test]
+fn native_class_constructs_and_runs_rust_methods() -> Result<()> {
+    let lua = Lua::new();
+    let class = lua.register_native_class::<Duration>()?;
+    lua.globals().set("Duration", class)?;
+
+    let (seconds, total, zero, text, kind, label): (f64, f64, i64, String, String, String) = run(
+        &lua,
+        r#"
+        local d = Duration(1.5)
+        local seconds = d:seconds()
+        return seconds, d:add(2), Duration.zero(), tostring(d), typeof(d), d.label
+        "#,
+    )?;
+    assert_eq!(seconds, 1.5);
+    assert_eq!(total, 3.5);
+    assert_eq!(zero, 0);
+    assert_eq!(text, "3.5s");
+    assert_eq!(kind, "@std/time.Duration");
+    assert_eq!(label, "duration");
+    Ok(())
+}
+
+#[test]
+fn native_objects_borrow_their_rust_value() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("Duration", lua.register_native_class::<Duration>()?)?;
+
+    let d: Object = run(&lua, "return Duration(4)")?;
+    assert!(d.is_native::<Duration>());
+    assert_eq!(d.borrow_native::<Duration>()?.seconds, 4.0);
+
+    d.borrow_native_mut::<Duration>()?.seconds = 10.0;
+    let shared = d.borrow_native::<Duration>()?;
+    assert!(d.borrow_native_mut::<Duration>().is_err());
+    drop(shared);
+
+    let seconds: f64 = lua.load("local d = ... return d:seconds()").call(d)?;
+    assert_eq!(seconds, 10.0);
+    Ok(())
+}
+
+#[test]
+fn native_objects_drop_their_rust_value() -> Result<()> {
+    DROPPED.with(|dropped| dropped.borrow_mut().clear());
+    {
+        let lua = Lua::new();
+        lua.globals().set("Duration", lua.register_native_class::<Duration>()?)?;
+        run::<()>(&lua, "local _ = Duration(7)")?;
+        lua.gc_collect()?;
+        lua.gc_collect()?;
+        assert_eq!(DROPPED.with(|dropped| dropped.borrow().clone()), vec![7.0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_classes_refuse_another_value_as_self() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("Duration", lua.register_native_class::<Duration>()?)?;
+
+    let result: Result<f64> = run(&lua, "return Duration(1).seconds({})");
+    assert!(result.is_err());
+    Ok(())
+}
+
+struct Gadget;
+
+impl NativeClass for Gadget {
+    const NAMESPACE: &'static CStr = c"@test/gadgets";
+    const NAME: &'static CStr = c"Gadget";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class
+            .constructor(|_, ()| Ok(Gadget))
+            .method("title", |_, _, ()| Ok("gadget"));
+    }
+}
+
+fn described_trait(lua: &Lua, implemented: Rc<RefCell<Vec<String>>>) -> Result<Class> {
+    lua.create_native_trait("@test/traits", "Described", |described| {
+        described
+            .field("name", "nameless")
+            .expected_method("title")
+            .method("describe", |_, this: Object, ()| {
+                let name: String = this.get("name")?;
+                let title: String = this.get::<mluau::Function>("title")?.call(this.clone())?;
+                Ok(format!("{name} the {title}"))
+            })
+            .class_method("make", |lua, class: Class, ()| class_name(lua, class))
+            .on_implemented(move |lua, class: Class| {
+                implemented.borrow_mut().push(class_name(lua, class)?);
+                Ok(())
+            });
+    })
+}
+
+fn class_name(lua: &Lua, class: Class) -> Result<String> {
+    lua.globals().get::<mluau::Table>("class")?.get::<mluau::Function>("name")?.call(class)
+}
+
+#[test]
+fn native_traits_give_luwu_classes_rust_methods() -> Result<()> {
+    let lua = Lua::new();
+    let implemented = Rc::new(RefCell::new(Vec::new()));
+    lua.globals().set("Described", described_trait(&lua, implemented.clone())?)?;
+
+    let (lamp, overridden, is, made): (String, String, bool, String) = run(
+        &lua,
+        r#"
+        class Lamp implements Described
+            public function title(self)
+                return "lamp"
+            end
+        end
+
+        class Desk implements Described
+            public name = "desk"
+
+            public function title(self)
+                return "table"
+            end
+
+            public function describe(self)
+                return "a " .. Described.describe(self)
+            end
+        end
+
+        local lamp = Lamp()
+        return lamp:describe(), Desk():describe(), class.implements(lamp, Described), Desk:make()
+        "#,
+    )?;
+    assert_eq!(lamp, "nameless the lamp");
+    assert_eq!(overridden, "a desk the table");
+    assert!(is);
+    assert_eq!(made, "Desk");
+    assert_eq!(*implemented.borrow(), vec!["Lamp".to_string(), "Desk".to_string()]);
+
+    let missing: Result<()> = run(&lua, "class Empty implements Described end");
+    assert!(missing.is_err());
+    Ok(())
+}
+
+struct DescribedGadget;
+
+thread_local! {
+    static DESCRIBED: RefCell<Option<Class>> = const { RefCell::new(None) };
+}
+
+impl NativeClass for DescribedGadget {
+    const NAMESPACE: &'static CStr = c"@test/gadgets";
+    const NAME: &'static CStr = c"DescribedGadget";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        let described = DESCRIBED.with(|described| described.borrow().clone()).expect("set before registering");
+        class
+            .constructor(|_, ()| Ok(DescribedGadget))
+            .method("title", |_, _, ()| Ok("gadget"))
+            .qualified(&described, "describe", |_, _, ()| Ok("the qualified gadget"))
+            .implements(&described);
+    }
+}
+
+#[test]
+fn native_classes_implement_native_traits() -> Result<()> {
+    let lua = Lua::new();
+    let described = described_trait(&lua, Rc::new(RefCell::new(Vec::new())))?;
+    lua.globals().set("Described", described.clone())?;
+    DESCRIBED.with(|slot| *slot.borrow_mut() = Some(described.clone()));
+    lua.globals().set("Gadget", lua.register_native_class::<Gadget>()?)?;
+    lua.globals().set("DescribedGadget", lua.register_native_class::<DescribedGadget>()?)?;
+
+    let (plain, qualified): (String, String) = run(
+        &lua,
+        "local g = DescribedGadget() return g:describe(), g:Described:describe()",
+    )?;
+    assert_eq!(plain, "nameless the gadget");
+    assert_eq!(qualified, "the qualified gadget");
+
+    let g: Object = run(&lua, "return DescribedGadget()")?;
+    let via_rust: String = g.qualified(&described, "describe")?.call(g.clone())?;
+    assert_eq!(via_rust, "the qualified gadget");
+    Ok(())
+}
+
+#[test]
+fn native_traits_need_other_traits() -> Result<()> {
+    let lua = Lua::new();
+    let described = described_trait(&lua, Rc::new(RefCell::new(Vec::new())))?;
+    let labeled = lua.create_native_trait("@test/traits", "Labeled", |labeled| {
+        labeled.needs(vec![described.clone()]);
+    })?;
+    lua.globals().set("Described", described)?;
+    lua.globals().set("Labeled", labeled)?;
+
+    let (text, is): (String, bool) = run(
+        &lua,
+        r#"
+        class Sign implements Labeled
+            public function title(self)
+                return "sign"
+            end
+        end
+        local sign = Sign()
+        return sign:describe(), class.implements(sign, Described)
+        "#,
+    )?;
+    assert_eq!(text, "nameless the sign");
+    assert!(is);
+    Ok(())
+}

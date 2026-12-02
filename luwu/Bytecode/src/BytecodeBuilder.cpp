@@ -2,6 +2,7 @@
 #include "Luau/BytecodeBuilder.h"
 
 #include "Luau/BytecodeUtils.h"
+#include "Luau/StringHash.h"
 #include "Luau/StringUtils.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@ LUAU_FASTFLAG(DebugLuwuTryExpressions)
 LUAU_FASTFLAG(LuwuStringFormatFastcall)
 LUAU_FASTFLAG(DebugLuwuOkOperators)
 LUAU_FASTFLAG(LuauEmitCallFeedback)
+LUAU_FASTFLAG(LuwuFastStringHash)
 
 namespace Luau
 {
@@ -1194,6 +1196,8 @@ void BytecodeBuilder::writeClassShape(std::string& ss, const ClassShape& cs) con
         shapeFlags |= LBC_CLASSSHAPE_TRAIT;
     if (cs.implementsTraits)
         shapeFlags |= LBC_CLASSSHAPE_IMPLEMENTS;
+    if (!cs.expectTargets.empty())
+        shapeFlags |= LBC_CLASSSHAPE_EXPECTTARGETS;
     writeVarInt(ss, shapeFlags);
     // Each member's name and flags byte are written together (properties first, then methods,
     // matching offset order) so the reader can fill in offsetToMember/memberFlags in one pass.
@@ -1214,6 +1218,16 @@ void BytecodeBuilder::writeClassShape(std::string& ss, const ClassShape& cs) con
     {
         writeVarInt(ss, cs.methodNames[i]);
         writeVarInt(ss, cs.methodFlags[i]);
+    }
+
+    if (!cs.expectTargets.empty())
+    {
+        writeVarInt(ss, uint32_t(cs.expectTargets.size()));
+        for (const auto& [member, target] : cs.expectTargets)
+        {
+            writeVarInt(ss, member);
+            writeByte(ss, target);
+        }
     }
 }
 
@@ -1371,6 +1385,11 @@ uint32_t BytecodeBuilder::getStringHash(StringRef key)
     // it doesn't really matter on long identifiers.
     const char* str = key.data;
     size_t len = key.length;
+
+    // Luwu: under LuwuFastStringHash the VM hashes strings with Luau::fastStringHash, whose code both include. The hashes
+    // the compiler writes are slot hints the VM checks, so bytecode compiled under either setting runs under both.
+    if (FFlag::LuwuFastStringHash)
+        return fastStringHash(str, len);
 
     unsigned int h = unsigned(len);
 
@@ -2081,19 +2100,23 @@ void BytecodeBuilder::validateInstructions() const
             {
                 VREGRANGE(LUAU_INSN_C(insn), int(insns[i + 1]) * 2);
             }
-            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_TRAITCOPY || LBC_NEWCLASSMEMBER_ISQUALIFIED(LUAU_INSN_B(insn)))
+            else if (LBC_NEWCLASSMEMBER_ISTRAITCOPY(LUAU_INSN_B(insn)) || LBC_NEWCLASSMEMBER_ISQUALIFIED(LUAU_INSN_B(insn)))
             {
                 VREGRANGE(LUAU_INSN_C(insn), 2);
                 VCONST(insns[i + 1], String);
             }
-            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_CONSTRUCTOR)
+            else if (
+                LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_CONSTRUCTOR || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_RESOLVETRAITCOPIES ||
+                LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_IMPLEMENTED
+            )
             {
                 VREG(LUAU_INSN_C(insn));
             }
             else
             {
                 LUAU_ASSERT(
-                    LUAU_INSN_B(insn) == 0 || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_VALUEMETAMETHOD
+                    LUAU_INSN_B(insn) == 0 || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED ||
+                    LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD || LBC_NEWCLASSMEMBER_ISVALUEMETAMETHOD(LUAU_INSN_B(insn))
                 );
                 VREG(LUAU_INSN_C(insn));
                 VCONST(insns[i + 1], String);
@@ -3017,17 +3040,21 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         {
             formatAppend(result, "NEWCLASSMEMBER R%d IMPLEMENTS R%d %d\n", LUAU_INSN_A(insn), LUAU_INSN_C(insn), int(*code));
         }
-        else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_TRAITCOPY || LBC_NEWCLASSMEMBER_ISQUALIFIED(LUAU_INSN_B(insn)))
+        else if (LBC_NEWCLASSMEMBER_ISTRAITCOPY(LUAU_INSN_B(insn)) || LBC_NEWCLASSMEMBER_ISQUALIFIED(LUAU_INSN_B(insn)))
         {
             const char* form = "QUALIFIED";
             if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_TRAITCOPY)
                 form = "TRAITCOPY";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDTRAITCOPY)
+                form = "SCOPEDTRAITCOPY";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_QUALIFIEDFIELD)
                 form = "QUALIFIEDFIELD";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_QUALIFIEDSHARED)
                 form = "QUALIFIEDSHARED";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_QUALIFIEDSTATIC)
                 form = "QUALIFIEDSTATIC";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_QUALIFIEDVALUE)
+                form = "QUALIFIEDVALUE";
             formatAppend(result, "NEWCLASSMEMBER R%d %s R%d R%d [", LUAU_INSN_A(insn), form, LUAU_INSN_C(insn), LUAU_INSN_C(insn) + 1);
             dumpConstant(result, *code, false);
             result.append("]\n");
@@ -3036,9 +3063,25 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         {
             formatAppend(result, "NEWCLASSMEMBER R%d CONSTRUCTOR R%d\n", LUAU_INSN_A(insn), LUAU_INSN_C(insn));
         }
-        else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_VALUEMETAMETHOD)
+        else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_RESOLVETRAITCOPIES)
         {
-            const char* form = LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD ? "FIELD" : "VALUEMETAMETHOD";
+            formatAppend(result, "NEWCLASSMEMBER R%d RESOLVETRAITCOPIES\n", LUAU_INSN_A(insn));
+        }
+        else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_IMPLEMENTED)
+        {
+            formatAppend(result, "NEWCLASSMEMBER R%d IMPLEMENTED\n", LUAU_INSN_A(insn));
+        }
+        else if (LUAU_INSN_B(insn) != 0)
+        {
+            const char* form = "FIELD";
+            if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED)
+                form = "SCOPED";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD)
+                form = "SCOPEDFIELD";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_VALUEMETAMETHOD)
+                form = "VALUEMETAMETHOD";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_PRIVATEVALUEMETAMETHOD)
+                form = "PRIVATEVALUEMETAMETHOD";
             formatAppend(result, "NEWCLASSMEMBER R%d %s R%d [", LUAU_INSN_A(insn), form, LUAU_INSN_C(insn));
             dumpConstant(result, *code, false);
             result.append("]\n");

@@ -25,6 +25,8 @@ namespace A64
 
 // Luwu collections: where a `Vec`'s or `VecDeque`'s storage member is in the object
 static const int kStorageMemberOffset = int(LUAR_OBJECT_MEMBERS_OFFSET + LUAR_STORAGE_MEMBER * sizeof(TValue));
+static const int kTextSimpleOffset = int(LUAR_OBJECT_MEMBERS_OFFSET + LUAR_TEXT_SIMPLE_MEMBER * sizeof(TValue));
+static const int kTextClustersOffset = int(LUAR_OBJECT_MEMBERS_OFFSET + LUAR_TEXT_CLUSTERS_MEMBER * sizeof(TValue));
 
 inline ConditionA64 getConditionFP(IrCondition cond)
 {
@@ -293,8 +295,8 @@ static uint32_t getFloatBits(float value)
 
 // See IrLoweringX64 for an explanation on what this is for
 static const uint64_t kSubtypeMasks[18] = {
-    // Width Masks (Offsets 0 to 64)
-    0, 
+    // Width Masks (Offsets 0 to 64). Luwu Integers (rfcs/integers.md): an `int` never wraps, so its mask keeps every bit.
+    0xFFFFFFFFFFFFFFFFull,
     0xFFull, 0xFFull,
     0xFFFFull, 0xFFFFull,
     0xFFFFFFFFull, 0xFFFFFFFFull,
@@ -307,6 +309,9 @@ static const uint64_t kSubtypeMasks[18] = {
     0x80000000ull, 0,
     0x8000000000000000ull, 0
 };
+
+// Luwu Integers (rfcs/integers.md): each IntegerMode's width minus one, which masks a rotation's count to the width
+static const uint64_t kRotationCountMasks[9] = {63, 7, 7, 15, 15, 31, 31, 63, 63};
 
 void IrLoweringA64::handleIntegerSubtypeWrapping(RegisterA64 reg, const IrOp& modeOp)
 {
@@ -333,7 +338,8 @@ void IrLoweringA64::handleIntegerSubtypeWrapping(RegisterA64 reg, const IrOp& mo
 
         build.mov64(tableReg, (uint64_t)kSubtypeMasks);
 
-        build.add(tempM, tableReg, modeReg, 3); // tempM = tableReg + modeReg << 3
+        // the mode is a 32-bit value whose upper half the load cleared
+        build.add(tempM, tableReg, castReg(KindA64::x, modeReg), 3); // tempM = tableReg + modeReg << 3
         
         // Wrap
         RegisterA64 tempW = regs.allocTemp(KindA64::x);
@@ -369,13 +375,15 @@ static void emitClassMemberAuthA64(
     RegisterA64 classReg,
     RegisterA64 slotReg,
     RegisterA64 writtenObject,
-    Label& mismatch
+    Label& mismatch,
+    bool classValueRead = false
 )
 {
     bool isWrite = writtenObject != noreg;
 
-    // See emitClassMemberAuthX64 for why a read also stops on LBC_CLASSMEMBER_INITBLOCKED.
-    uint32_t restrictBits = isWrite ? (LBC_CLASSMEMBER_PRIVATE | LBC_CLASSMEMBER_CONST) : (LBC_CLASSMEMBER_PRIVATE | LBC_CLASSMEMBER_INITBLOCKED);
+    // See emitClassMemberAuthX64 for why a read also stops on LBC_CLASSMEMBER_UNREADABLE, and one through the class value on a
+    // member without `own` or `classes`.
+    uint32_t restrictBits = isWrite ? (LBC_CLASSMEMBER_PRIVATE | LBC_CLASSMEMBER_CONST) : (LBC_CLASSMEMBER_PRIVATE | LBC_CLASSMEMBER_UNREADABLE);
 
     Label authorized;
 
@@ -385,10 +393,20 @@ static void emitClassMemberAuthA64(
     // flag = the low byte of classReg->memberflags[slot], whose entries are 16 bits
     build.ldr(owner, mem(classReg, offsetof(LuauClass, memberflags)));
     build.add(owner, owner, slotReg, 1);
+
+    RegisterA64 maskw = regs.allocTemp(KindA64::w);
+
+    // a read through the class value needs a placement with `own` or `classes` (bits 8 and 9, a valid logical immediate)
+    if (classValueRead)
+    {
+        build.ldrh(flagw, mem(owner, 0));
+        build.tst(flagw, uint32_t(LBC_CLASSMEMBER_ONVALUE));
+        build.b(ConditionA64::Equal, mismatch);
+    }
+
     build.ldrb(flagw, mem(owner, 0));
 
-    // PRIVATE | INITBLOCKED (bits 0 and 7) has no logical-immediate encoding, so test against a register
-    RegisterA64 maskw = regs.allocTemp(KindA64::w);
+    // PRIVATE | UNREADABLE (bits 0 and 3) has no logical-immediate encoding, so test against a register
     build.mov(maskw, int(restrictBits));
     build.tst(flagw, maskw);
     build.b(ConditionA64::Equal, authorized); // Z set: unrestricted member, no check needed
@@ -401,8 +419,8 @@ static void emitClassMemberAuthA64(
 
     if (!isWrite)
     {
-        build.tst(flagw, uint32_t(LBC_CLASSMEMBER_INITBLOCKED));
-        build.b(ConditionA64::NotEqual, mismatch); // Z clear: blocked `__init`, even from inside the class
+        build.tst(flagw, uint32_t(LBC_CLASSMEMBER_UNREADABLE));
+        build.b(ConditionA64::NotEqual, mismatch); // Z clear: unreadable member, even from inside the class
     }
 
     if (isWrite)
@@ -712,6 +730,16 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
+    case IrCmd::STORE_INTEGER:
+    {
+        // Luwu Integers (rfcs/integers.md): see the X64 lowering
+        RegisterA64 temp = regs.allocTemp(KindA64::w);
+        build.str(tempInt64(OP_B(inst)), tempAddr(OP_A(inst), offsetof(TValue, value)));
+        build.str(tempInt(OP_C(inst)), tempAddr(OP_A(inst), offsetof(TValue, extra)));
+        build.mov(temp, LUA_TINTEGER);
+        build.str(temp, tempAddr(OP_A(inst), offsetof(TValue, tt)));
+        break;
+    }
     case IrCmd::STORE_INT64:
     {
         AddressA64 addr = tempAddr(OP_A(inst), offsetof(TValue, value));
@@ -858,6 +886,78 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         if (OP_C(inst).kind != IrOpKind::None)
             handleIntegerSubtypeWrapping(inst.regA64, OP_C(inst));
         break;
+    case IrCmd::BITROTATE_INT64:
+    {
+        // Luwu Integers (rfcs/integers.md): see the X64 lowering. A variable shift takes its count modulo 64 here too.
+        RegisterA64 table = regs.allocTemp(KindA64::x);
+        RegisterA64 bits = regs.allocTemp(KindA64::x);
+        RegisterA64 count = regs.allocTemp(KindA64::x);
+        RegisterA64 countMask = regs.allocTemp(KindA64::x);
+        inst.regA64 = regs.allocReg(KindA64::x, index);
+        RegisterA64 mode = tempInt(OP_C(inst));
+
+        build.mov64(table, (uint64_t)kSubtypeMasks);
+        build.add(table, table, mode, 3); // implicit uxtw
+        build.ldr(countMask, mem(table));
+        build.and_(bits, tempInt64(OP_A(inst)), countMask);
+        build.mov64(table, (uint64_t)kRotationCountMasks);
+        build.add(table, table, mode, 3); // implicit uxtw
+        build.ldr(countMask, mem(table));
+
+        build.and_(count, tempInt64(OP_B(inst)), countMask);
+        if (intOp(OP_D(inst)) != 0)
+        {
+            build.sub(count, xzr, count);
+            build.and_(count, count, countMask);
+        }
+
+        build.lsl(inst.regA64, bits, count);
+        build.sub(count, countMask, count);
+        build.add(count, count, uint16_t(1));
+        build.lsr(bits, bits, count);
+        build.orr(inst.regA64, inst.regA64, bits);
+        handleIntegerSubtypeWrapping(inst.regA64, OP_C(inst));
+        break;
+    }
+    case IrCmd::BITAND_INT64:
+    case IrCmd::BITOR_INT64:
+    case IrCmd::BITXOR_INT64:
+    case IrCmd::BITLSHIFT_INT64:
+    case IrCmd::BITRSHIFT_INT64:
+    {
+        // Luwu Integers (rfcs/integers.md): see the X64 lowering. A variable shift takes its count modulo 64, and the
+        // translation only passes counts from 0 to 63.
+        inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst), OP_B(inst)});
+        RegisterA64 lhs = tempInt64(OP_A(inst));
+        RegisterA64 rhs = tempInt64(OP_B(inst));
+        if (inst.cmd == IrCmd::BITAND_INT64)
+            build.and_(inst.regA64, lhs, rhs);
+        else if (inst.cmd == IrCmd::BITOR_INT64)
+            build.orr(inst.regA64, lhs, rhs);
+        else if (inst.cmd == IrCmd::BITXOR_INT64)
+            build.eor(inst.regA64, lhs, rhs);
+        else if (inst.cmd == IrCmd::BITLSHIFT_INT64)
+            build.lsl(inst.regA64, lhs, rhs);
+        else if (OP_C(inst).kind == IrOpKind::None)
+            build.lsr(inst.regA64, lhs, rhs);
+        else
+        {
+            Label arithmetic;
+            Label done;
+            build.cmp(tempInt(OP_C(inst)), uint16_t(IntegerMode_U64));
+            build.b(ConditionA64::NotEqual, arithmetic);
+            build.lsr(inst.regA64, lhs, rhs);
+            build.b(done);
+            build.setLabel(arithmetic);
+            build.asr(inst.regA64, lhs, rhs);
+            build.setLabel(done);
+        }
+
+        // only BITLSHIFT_INT64's C is a mode to wrap to
+        if (inst.cmd != IrCmd::BITRSHIFT_INT64 && OP_C(inst).kind != IrOpKind::None)
+            handleIntegerSubtypeWrapping(inst.regA64, OP_C(inst));
+        break;
+    }
     case IrCmd::DIV_INT64:
         inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst), OP_B(inst)});
         {
@@ -869,13 +969,15 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             handleIntegerSubtypeWrapping(inst.regA64, OP_C(inst));
         break;
     case IrCmd::IDIV_INT64:
-        // floored division: q = a / b, then if (q < 0 && a % b != 0) q -= 1
+        // floored division: q = a / b, then q -= 1 when there's a remainder whose sign differs from b's. A truncated
+        // quotient of 0 can need it too (-1 // 2 is -1), so the quotient's own sign doesn't decide.
         inst.regA64 = regs.allocReg(KindA64::x, index); // can't reuse: both operands needed for remainder
         {
             RegisterA64 temp1 = tempInt64(OP_A(inst));
             RegisterA64 temp2 = tempInt64(OP_B(inst));
             RegisterA64 tempRem = regs.allocTemp(KindA64::x);
             RegisterA64 tempAdj = regs.allocTemp(KindA64::x);
+            RegisterA64 tempSign = regs.allocTemp(KindA64::x);
 
             build.sdiv(inst.regA64, temp1, temp2); // result = a / b
             build.mov(tempRem, inst.regA64);       // copy quotient; rem requires dst to initially hold quotient
@@ -883,11 +985,12 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
             build.sub(tempAdj, inst.regA64, uint16_t(1)); // adjusted = result - 1
 
-            build.cmp(tempRem, uint16_t(0));
-            build.csel(tempAdj, tempAdj, inst.regA64, ConditionA64::NotEqual); // (remainder != 0) ? result-1 : result
+            build.eor(tempSign, tempRem, temp2);
+            build.cmp(tempSign, uint16_t(0));
+            build.csel(tempAdj, tempAdj, inst.regA64, ConditionA64::Less); // signs differ ? result-1 : result
 
-            build.cmp(inst.regA64, uint16_t(0));
-            build.csel(inst.regA64, tempAdj, inst.regA64, ConditionA64::Less); // (result < 0) ? tempAdj : result
+            build.cmp(tempRem, uint16_t(0));
+            build.csel(inst.regA64, tempAdj, inst.regA64, ConditionA64::NotEqual); // (remainder != 0) ? adjusted : result
         }
         if (OP_C(inst).kind != IrOpKind::None)
             handleIntegerSubtypeWrapping(inst.regA64, OP_C(inst));
@@ -919,6 +1022,63 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         break;
     }
 
+    case IrCmd::ADD_INT64_CHECKED:
+    case IrCmd::SUB_INT64_CHECKED:
+    {
+        // Luwu Integers (rfcs/integers.md): an add overflows when both operands' signs differ from the result's, and a
+        // subtraction when the operands' signs differ and the result's differs from the first's
+        Label fresh;
+        Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+
+        RegisterA64 lhs = tempInt64(OP_A(inst));
+        RegisterA64 rhs = tempInt64(OP_B(inst));
+        inst.regA64 = regs.allocReg(KindA64::x, index);
+        RegisterA64 first = regs.allocTemp(KindA64::x);
+        RegisterA64 second = regs.allocTemp(KindA64::x);
+
+        if (inst.cmd == IrCmd::ADD_INT64_CHECKED)
+        {
+            build.add(inst.regA64, lhs, rhs);
+            build.eor(first, lhs, inst.regA64);
+            build.eor(second, rhs, inst.regA64);
+        }
+        else
+        {
+            build.sub(inst.regA64, lhs, rhs);
+            build.eor(first, lhs, rhs);
+            build.eor(second, lhs, inst.regA64);
+        }
+        build.and_(first, first, second);
+        build.cmp(first, uint16_t(0));
+        build.b(ConditionA64::Less, fail);
+
+        finalizeTargetLabel(OP_C(inst), index, fresh);
+        break;
+    }
+    case IrCmd::MUL_INT64_CHECKED:
+    {
+        // Luwu Integers (rfcs/integers.md): a product of two values that fit in 32 bits can't overflow 64. Anything wider
+        // takes the slow path, which is exact.
+        Label fresh;
+        Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+
+        RegisterA64 lhs = tempInt64(OP_A(inst));
+        RegisterA64 rhs = tempInt64(OP_B(inst));
+        RegisterA64 narrowed = regs.allocTemp(KindA64::x);
+
+        build.sbfx(narrowed, lhs, 0, 32);
+        build.cmp(narrowed, lhs);
+        build.b(ConditionA64::NotEqual, fail);
+        build.sbfx(narrowed, rhs, 0, 32);
+        build.cmp(narrowed, rhs);
+        build.b(ConditionA64::NotEqual, fail);
+
+        inst.regA64 = regs.allocReg(KindA64::x, index);
+        build.mul(inst.regA64, lhs, rhs);
+
+        finalizeTargetLabel(OP_C(inst), index, fresh);
+        break;
+    }
     case IrCmd::MOD_INT64:
         // floored modulo: rem = a % b (C truncated); if (rem != 0 && sign(rem) != sign(b)) rem += b
         inst.regA64 = regs.allocReg(KindA64::x, index); // can't reuse: dividend (temp1) needed after sdiv
@@ -3027,13 +3187,244 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 mask = regs.allocTemp(KindA64::w);
         inst.regA64 = regs.allocReg(KindA64::x, index);
 
-        build.ldr(slot, mem(storage, offsetof(LuauStorage, head)));
-        build.add(slot, slot, tempInt(OP_B(inst)));
-        build.ldr(mask, mem(storage, offsetof(LuauStorage, capacity)));
-        build.sub(mask, mask, uint16_t(1));
-        build.and_(slot, slot, mask);
+        emitStorageSlot(slot, storage, OP_B(inst), mask);
         build.add(inst.regA64, storage, slot, kTValueSizeLog2); // implicit uxtw
         build.add(inst.regA64, inst.regA64, uint16_t(offsetof(LuauStorage, items)));
+        break;
+    }
+    case IrCmd::COPY_STORAGE_ENTRY:
+    {
+        // Luwu collections: see the X64 lowering (emitCopyStorageEntry)
+        RegisterA64 storage = regOp(OP_B(inst));
+        RegisterA64 slot = regs.allocTemp(KindA64::w);
+        RegisterA64 mode = regs.allocTemp(KindA64::w);
+        RegisterA64 address = regs.allocTemp(KindA64::x);
+        RegisterA64 value = regs.allocTemp(KindA64::x);
+        RegisterA64 valuew = castReg(KindA64::w, value);
+        RegisterA64 boxed = regs.allocTemp(KindA64::q);
+        Label unboxed;
+        Label payload;
+        Label store;
+        Label done;
+
+        emitStorageSlot(slot, storage, OP_C(inst), mode);
+        build.add(address, storage, uint16_t(offsetof(LuauStorage, items)));
+        build.ldrb(mode, mem(storage, offsetof(LuauStorage, slotshift)));
+        build.cmp(mode, uint16_t(LUAR_SLOT_TVALUE));
+        build.b(ConditionA64::NotEqual, unboxed);
+        build.add(address, address, slot, kTValueSizeLog2); // implicit uxtw
+        build.ldr(boxed, mem(address));
+        build.str(boxed, tempAddr(OP_A(inst), 0));
+        build.b(done);
+
+        build.setLabel(unboxed);
+        build.ldrb(mode, mem(storage, offsetof(LuauStorage, elementtag)));
+        build.cmp(mode, uint16_t(LUAR_STORAGE_INTEGER));
+        build.b(ConditionA64::NotEqual, payload);
+
+        // One compare per mode, the byte modes first
+        build.ldrb(mode, mem(storage, offsetof(LuauStorage, elementenum)));
+        const IntegerMode kModes[] = {IntegerMode_U8, IntegerMode_I8, IntegerMode_U16, IntegerMode_I16, IntegerMode_U32, IntegerMode_I32};
+        for (IntegerMode load : kModes)
+        {
+            Label next;
+            int shift = load <= IntegerMode_U8 ? 0 : load <= IntegerMode_U16 ? 1 : 2;
+            build.cmp(mode, uint16_t(load));
+            build.b(ConditionA64::NotEqual, next);
+            build.add(address, address, slot, shift); // implicit uxtw
+            if (isUnsignedIntegerMode(load))
+            {
+                if (shift == 0)
+                    build.ldrb(valuew, mem(address));
+                else if (shift == 1)
+                    build.ldrh(valuew, mem(address));
+                else
+                    build.ldr(valuew, mem(address));
+            }
+            else
+            {
+                if (shift == 0)
+                    build.ldrsb(value, mem(address));
+                else if (shift == 1)
+                    build.ldrsh(value, mem(address));
+                else
+                    build.ldrsw(value, mem(address));
+            }
+            build.b(store);
+            build.setLabel(next);
+        }
+
+        // a u64 is the same 8 bytes as an i64
+        build.add(address, address, slot, 3); // implicit uxtw
+        build.ldr(value, mem(address));
+
+        build.setLabel(store);
+        build.str(value, tempAddr(OP_A(inst), offsetof(TValue, value)));
+        build.str(mode, tempAddr(OP_A(inst), offsetof(TValue, extra)));
+        build.mov(mode, LUA_TINTEGER);
+        build.str(mode, tempAddr(OP_A(inst), offsetof(TValue, tt)));
+        build.b(done);
+
+        // a payload slot holds the value part of a TValue of the block's element tag
+        build.setLabel(payload);
+        build.add(address, address, slot, LUAR_SLOT_PAYLOAD); // implicit uxtw
+        build.ldr(value, mem(address));
+        build.str(value, tempAddr(OP_A(inst), offsetof(TValue, value)));
+        build.ldrb(mode, mem(storage, offsetof(LuauStorage, elementtag)));
+        build.str(mode, tempAddr(OP_A(inst), offsetof(TValue, tt)));
+        build.setLabel(done);
+        break;
+    }
+    case IrCmd::STORE_STORAGE_INTEGER:
+    {
+        // Luwu Integers (rfcs/integers.md): see the X64 lowering
+        RegisterA64 storage = regOp(OP_A(inst));
+        RegisterA64 slot = regs.allocTemp(KindA64::w);
+        RegisterA64 temp = regs.allocTemp(KindA64::w);
+        RegisterA64 address = regs.allocTemp(KindA64::x);
+        RegisterA64 value = tempInt64(OP_C(inst));
+        RegisterA64 valuew = castReg(KindA64::w, value);
+        Label words;
+        Label dwords;
+        Label qwords;
+        Label done;
+
+        emitStorageSlot(slot, storage, OP_B(inst), temp);
+        build.add(address, storage, uint16_t(offsetof(LuauStorage, items)));
+        build.ldrb(temp, mem(storage, offsetof(LuauStorage, slotshift)));
+        build.cmp(temp, uint16_t(1));
+        build.b(ConditionA64::Equal, words);
+        build.cmp(temp, uint16_t(2));
+        build.b(ConditionA64::Equal, dwords);
+        build.cmp(temp, uint16_t(3));
+        build.b(ConditionA64::Equal, qwords);
+
+        build.add(address, address, slot); // implicit uxtw
+        build.strb(valuew, mem(address));
+        build.b(done);
+        build.setLabel(words);
+        build.add(address, address, slot, 1); // implicit uxtw
+        build.strh(valuew, mem(address));
+        build.b(done);
+        build.setLabel(dwords);
+        build.add(address, address, slot, 2); // implicit uxtw
+        build.str(valuew, mem(address));
+        build.b(done);
+        build.setLabel(qwords);
+        build.add(address, address, slot, 3); // implicit uxtw
+        build.str(value, mem(address));
+        build.setLabel(done);
+        break;
+    }
+    case IrCmd::STORE_STORAGE_PAYLOAD:
+    {
+        // Luwu collections: the low 8 bytes of a TValue are its value
+        RegisterA64 storage = regOp(OP_A(inst));
+        RegisterA64 slot = regs.allocTemp(KindA64::w);
+        RegisterA64 mask = regs.allocTemp(KindA64::w);
+        RegisterA64 address = regs.allocTemp(KindA64::x);
+
+        emitStorageSlot(slot, storage, OP_B(inst), mask);
+        build.add(address, storage, uint16_t(offsetof(LuauStorage, items)));
+        build.add(address, address, slot, LUAR_SLOT_PAYLOAD); // implicit uxtw
+        build.str(castReg(KindA64::d, regOp(OP_C(inst))), mem(address));
+        break;
+    }
+    case IrCmd::TEXT_PUSH:
+    {
+        // Luwu Text: see the X64 lowering
+        RegisterA64 object = regOp(OP_A(inst));
+        int first = vmRegOp(OP_B(inst));
+        int count = intOp(OP_C(inst));
+        Label fresh;
+        Label& fail = getTargetLabel(OP_D(inst), index, fresh);
+        RegisterA64 storage = regs.allocTemp(KindA64::x);
+        RegisterA64 total = regs.allocTemp(KindA64::x);
+        RegisterA64 str = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp = regs.allocTemp(KindA64::x);
+        RegisterA64 out = regs.allocTemp(KindA64::x);
+        RegisterA64 tmpw = castReg(KindA64::w, tmp);
+        RegisterA64 simplew = castReg(KindA64::w, out);
+
+        build.ldr(storage, mem(object, kStorageMemberOffset + offsetof(TValue, value)));
+        build.ldr(simplew, mem(object, kTextSimpleOffset + offsetof(TValue, value)));
+        build.mov(total, 0);
+        for (int i = 0; i < count; i++)
+        {
+            build.ldr(tmpw, mem(rBase, (first + i) * sizeof(TValue) + offsetof(TValue, tt)));
+            build.cmp(tmpw, uint16_t(LUA_TSTRING));
+            build.b(ConditionA64::NotEqual, fail);
+            build.ldr(str, mem(rBase, (first + i) * sizeof(TValue) + offsetof(TValue, value)));
+            build.ldrb(tmpw, mem(str, offsetof(TString, is_external)));
+            build.cbnz(tmpw, fail);
+
+            build.ldrb(tmpw, mem(str, offsetof(TString, textstate)));
+            build.sub(tmpw, tmpw, uint16_t(LUAU_TEXT_ASCII));
+            build.cmp(tmpw, uint16_t(LUAU_TEXT_UTF8 - LUAU_TEXT_ASCII));
+            build.b(ConditionA64::UnsignedGreater, fail);
+
+            Label fits;
+            build.cbz(simplew, fits);
+            build.cbnz(tmpw, fail);
+            build.ldrb(tmpw, mem(str, offsetof(TString, carriagereturn)));
+            build.cmp(tmpw, uint16_t(LUAU_CR_NONE));
+            build.b(ConditionA64::NotEqual, fail);
+            build.setLabel(fits);
+
+            build.ldr(tmpw, mem(str, offsetof(TString, len)));
+            build.add(total, total, tmp);
+        }
+        build.ldr(tmpw, mem(storage, offsetof(LuauStorage, views)));
+        build.cbnz(tmpw, fail);
+        build.ldr(tmpw, mem(storage, offsetof(LuauStorage, capacity)));
+        build.ldr(simplew, mem(storage, offsetof(LuauStorage, count)));
+        build.sub(tmpw, tmpw, simplew);
+        build.cmp(total, tmp);
+        build.b(ConditionA64::UnsignedGreater, fail);
+
+        // `out` holds where the next byte goes, and `total` how many of the piece are left
+        build.ldr(castReg(KindA64::w, out), mem(storage, offsetof(LuauStorage, count)));
+        build.add(out, storage, out);
+        build.add(out, out, uint16_t(offsetof(LuauStorage, items)));
+        for (int i = 0; i < count; i++)
+        {
+            Label words;
+            Label bytes;
+            Label copied;
+            build.ldr(str, mem(rBase, (first + i) * sizeof(TValue) + offsetof(TValue, value)));
+            build.ldr(castReg(KindA64::w, total), mem(str, offsetof(TString, len)));
+            build.add(str, str, uint16_t(offsetof(TString, data)));
+            build.setLabel(words);
+            build.cmp(total, uint16_t(8));
+            build.b(ConditionA64::CarryClear, bytes);
+            build.ldr(tmp, mem(str, 0));
+            build.str(tmp, mem(out, 0));
+            build.add(str, str, uint16_t(8));
+            build.add(out, out, uint16_t(8));
+            build.sub(total, total, uint16_t(8));
+            build.b(words);
+            build.setLabel(bytes);
+            build.cbz(total, copied);
+            build.ldrb(tmpw, mem(str, 0));
+            build.strb(tmpw, mem(out, 0));
+            build.add(str, str, uint16_t(1));
+            build.add(out, out, uint16_t(1));
+            build.sub(total, total, uint16_t(1));
+            build.b(bytes);
+            build.setLabel(copied);
+        }
+        build.sub(out, out, storage);
+        build.sub(out, out, uint16_t(offsetof(LuauStorage, items)));
+        build.str(castReg(KindA64::w, out), mem(storage, offsetof(LuauStorage, count)));
+
+        Label counted;
+        build.ldr(tmpw, mem(object, kTextSimpleOffset + offsetof(TValue, value)));
+        build.cbnz(tmpw, counted);
+        RegisterA64 minusone = regs.allocTemp(KindA64::d);
+        build.fmov(minusone, -1.0);
+        build.str(minusone, mem(object, kTextClustersOffset + offsetof(TValue, value)));
+        build.setLabel(counted);
+        finalizeTargetLabel(OP_D(inst), index, fresh);
         break;
     }
     case IrCmd::CHECK_STORAGE_ELEMENT:
@@ -3182,7 +3573,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.b(ConditionA64::CarrySet, mismatch);
 
         // authorize private static-member access (or bail); static access is read-only (isWrite = false)
-        emitClassMemberAuthA64(build, regs, regOp(OP_A(inst)), slotx, /* writtenObject */ noreg, mismatch);
+        emitClassMemberAuthA64(build, regs, regOp(OP_A(inst)), slotx, /* writtenObject */ noreg, mismatch, /* classValueRead */ true);
 
         // key check: offsettomember[slot] must name the expected member
         build.ldr(tempx, mem(regOp(OP_A(inst)), offsetof(LuauClass, offsettomember)));
@@ -4667,6 +5058,17 @@ AddressA64 IrLoweringA64::tempAddr(IrOp op, int offset, RegisterA64 tempStorage)
         CODEGEN_ASSERT(!"Unsupported instruction form");
         return noreg;
     }
+}
+
+// Luwu collections: `slot` = (head + offset) & (capacity - 1) of the storage block in `storage`. `mask` is a scratch
+// register.
+void IrLoweringA64::emitStorageSlot(RegisterA64 slot, RegisterA64 storage, IrOp offset, RegisterA64 mask)
+{
+    build.ldr(slot, mem(storage, offsetof(LuauStorage, head)));
+    build.add(slot, slot, tempInt(offset));
+    build.ldr(mask, mem(storage, offsetof(LuauStorage, capacity)));
+    build.sub(mask, mask, uint16_t(1));
+    build.and_(slot, slot, mask);
 }
 
 AddressA64 IrLoweringA64::tempAddrBuffer(IrOp bufferOp, IrOp indexOp, uint8_t tag)

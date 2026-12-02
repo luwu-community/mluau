@@ -115,9 +115,13 @@ impl Build {
         config.define("LUA_VECTOR_SIZE", &*self.vector_size.to_string());
         config.define("LUA_API", "extern \"C\"");
 
-        if cfg!(debug_assertions) {
+        // `cfg!(debug_assertions)` here describes this build script's own profile, which has debug assertions on even in
+        // a release build. CARGO_CFG_DEBUG_ASSERTIONS is set only when the crate being built has them.
+        if env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
             config.define("LUAU_ENABLE_ASSERT", None);
         } else {
+            // Luau/Common.h turns asserts on whenever NDEBUG is missing, and cc never defines it
+            config.define("NDEBUG", None);
             // this flag allows compiler to lower sqrt() into a single CPU instruction
             config.flag_if_supported("-fno-math-errno");
         }
@@ -190,19 +194,32 @@ impl Build {
             .out_dir(&build_dir)
             .compile(compiler_lib_name);
 
-        // Build `Config` library
+        // Build `Config` library, which reads `.luaurc` with Luwu's JSONC reader from `Serialization`
+        let serialization_include_dir = luau_source_dir.join("Serialization").join("include");
         let config_lib_name = "luauconfig";
         let config_source_dir = luau_source_dir.join("Config").join("src");
         let config_include_dir = luau_source_dir.join("Config").join("include");
         config
             .clone()
             .include(&config_include_dir)
+            .include(&serialization_include_dir)
             .include(&ast_include_dir)
             .include(&compiler_include_dir)
             .include(&vm_include_dir)
             .add_files_by_ext_sorted(&config_source_dir, "cpp")
             .out_dir(&build_dir)
             .compile(config_lib_name);
+
+        // Build Luwu's `serialization` library, which `Require` opens
+        let serialization_lib_name = "luwuserialization";
+        let serialization_source_dir = luau_source_dir.join("Serialization").join("src");
+        config
+            .clone()
+            .include(&serialization_include_dir)
+            .include(&vm_include_dir)
+            .add_files_by_ext_sorted(&serialization_source_dir, "cpp")
+            .out_dir(&build_dir)
+            .compile(serialization_lib_name);
 
         // Build `Require` library
         let require_lib_name = "luaurequire";
@@ -214,6 +231,7 @@ impl Build {
             .include(&ast_include_dir)
             .include(&config_include_dir)
             .include(&vm_include_dir)
+            .include(&serialization_include_dir)
             .add_files_by_ext_sorted(&require_source_dir, "cpp")
             .out_dir(&build_dir)
             .compile(require_lib_name);
@@ -239,6 +257,7 @@ impl Build {
                 common_lib_name.to_string(),
                 config_lib_name.to_string(),
                 require_lib_name.to_string(),
+                serialization_lib_name.to_string(),
             ],
             cpp_stdlib: Self::get_cpp_link_stdlib(target, host),
         };

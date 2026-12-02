@@ -27,10 +27,10 @@ static bool isUnsafeToSink(IrCmd cmd)
     {
     // VM register reads: STORE_TAG/STORE_DOUBLE/STORE_TVALUE/etc. to the same VM register
     case IrCmd::LOAD_TAG:
-        case IrCmd::LOAD_EXTRA:
     case IrCmd::LOAD_POINTER:
     case IrCmd::LOAD_DOUBLE:
     case IrCmd::LOAD_INT:
+    case IrCmd::LOAD_EXTRA:
     case IrCmd::LOAD_INT64:
     case IrCmd::LOAD_FLOAT:
     case IrCmd::LOAD_TVALUE:
@@ -1255,6 +1255,11 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         // This instruction has two jumps to the exit in the lowering and that prevents exit sync record from being generated
         state.checkLiveIns(OP_C(inst), index, false);
         break;
+    case IrCmd::TEXT_PUSH:
+        // Luwu Text: the pieces' registers are read, and the lowering jumps to the fallback from several places
+        visitVmRegDefsUses(state, function, inst);
+        state.checkLiveIns(OP_D(inst), index, false);
+        break;
     case IrCmd::CHECK_STORAGE_ELEMENT:
         // This instruction has two jumps to the exit in the lowering and that prevents exit sync record from being generated
         state.checkLiveIns(OP_D(inst), index, false);
@@ -1274,6 +1279,11 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
         state.checkLiveIns(OP_D(inst), index, true);
+        break;
+    case IrCmd::ADD_INT64_CHECKED:
+    case IrCmd::SUB_INT64_CHECKED:
+    case IrCmd::MUL_INT64_CHECKED:
+        state.checkLiveIns(OP_C(inst), index, true);
         break;
 
     case IrCmd::JUMP_IF_TRUTHY:

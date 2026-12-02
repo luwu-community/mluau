@@ -15,6 +15,7 @@
 #include <string.h>
 
 LUAU_FASTFLAG(LuauDirectFieldGet)
+LUAU_FASTFLAG(LuwuFastStringHash)
 LUAU_FASTFLAG(LuauGcTraceUdata)
 
 /*
@@ -209,6 +210,7 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
     g = &((LG*)L)->g;
     L->tt = LUA_TTHREAD;
     L->marked = g->currentwhite = bit2mask(WHITE0BIT, FIXEDBIT);
+    g->faststringhash = FFlag::LuwuFastStringHash;
     L->memcat = 0;
     preinit_state(L, g);
     g->frealloc = f;
@@ -216,6 +218,8 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
     g->mainthread = L;
     for (int i = 0; i < LUWU_BUILTIN__COUNT; i++)
         g->builtinclasses[i] = NULL;
+    for (int i = 0; i <= IntegerMode_U64; i++)
+        g->integermodes[i] = NULL;
     luaG_clearerrorrecord(g);
     g->opaqueplaceholder = NULL;
     g->uvhead.u.open.prev = &g->uvhead;
@@ -273,8 +277,7 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
         g->udatamt[i] = NULL;
     }
 
-    for (i = 0; i < LUA_OTAG_LIMIT; i++)
-        g->objectdtors[i] = NULL;
+    g->nativeclassids = NULL;
 
     for (i = 0; i < UTAG_INTERNAL_LIMIT; i++)
     {

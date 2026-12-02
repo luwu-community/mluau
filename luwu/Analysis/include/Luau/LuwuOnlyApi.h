@@ -43,7 +43,7 @@ inline bool isLuwuOnlyMember(std::string_view library, std::string_view member)
 {
     // Upstream's `class` library has `isinstance` too, and `classof` where Luwu has `of`
     if (library == "class")
-        return member == "of" || member == "name" || member == "implements" || member == "fields";
+        return member == "of" || member == "name" || member == "implements" || member == "fields" || member == "Opaque";
     if (library == "table")
         return member == "discard";
     if (library == "buffer" && isBatchedBufferMember(member))
@@ -53,7 +53,7 @@ inline bool isLuwuOnlyMember(std::string_view library, std::string_view member)
     // Luwu String Extensions (rfcs/string-extensions.md)
     if (library == "string")
         return member == "trim" || member == "trimstart" || member == "trimend" || member == "startswith" || member == "endswith" ||
-               member == "contains" || member == "replace";
+               member == "contains" || member == "replace" || member == "text";
     // Luwu try expressions
     if (library == "types")
         return member == "raises";
@@ -76,7 +76,7 @@ inline bool isLuwuOnlyGlobal(std::string_view name)
     // Luwu structured runtime errors: the error variants and the globals that raise them
     if (name == "Error" || name == "unreachable" || name == "todo")
         return true;
-    return name == "collections" || name == "bundle";
+    return name == "collections" || name == "bundle" || name == "serialization";
 }
 
 } // namespace Luau
