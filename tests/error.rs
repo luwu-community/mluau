@@ -101,3 +101,44 @@ fn test_custom_error_value() -> Result<()> {
 
     Ok(())
 }
+
+// A script can find the C function mluau's protected calls run through with `debug.info` and call it
+#[test]
+fn test_protect_trampoline_refuses_script_calls() -> Result<()> {
+    let lua = Lua::new();
+
+    let table: mluau::Table = lua
+        .load(
+            r#"
+            found = {}
+            return setmetatable({}, { __index = function()
+                for level = 2, 6 do
+                    local f = debug.info(level, "f")
+                    if f == nil then break end
+                    if debug.info(level, "s") == "[C]" then table.insert(found, f) end
+                end
+                return nil
+            end })
+        "#,
+        )
+        .eval()?;
+    let _: mluau::Value = table.get("key")?;
+
+    let host_pointer = mluau::LightUserData(&lua as *const Lua as *mut std::ffi::c_void);
+    lua.globals().set("host_pointer", host_pointer)?;
+    let checked: i64 = lua
+        .load(
+            r#"
+            assert(#found > 0)
+            for _, f in found do
+                assert(not pcall(f))
+                assert(not pcall(f, host_pointer))
+            end
+            return #found
+        "#,
+        )
+        .eval()?;
+    assert!(checked > 0);
+
+    Ok(())
+}

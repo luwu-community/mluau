@@ -53,9 +53,20 @@ struct ErasedParams {
     data: *mut c_void,
 }
 
+// The light userdata tag of the params `protect_lua_closure` passes to `call_trampoline`. Scripts can't make tagged
+// light userdata, so a script that gets the trampoline from `debug.info` can't call it with params of its own.
+const TRAMPOLINE_PARAMS_TAG: c_int = ffi::LUA_LUTAG_LIMIT - 1;
+
 // Trampoile between pcall and the c func to invoke
 pub(crate) unsafe extern "C-unwind" fn call_trampoline(state: *mut ffi::lua_State) -> c_int {
-    let params = ffi::lua_tolightuserdata(state, -1) as *mut ErasedParams;
+    let params = if ffi::lua_gettop(state) > 0 {
+        ffi::lua_tolightuserdatatagged(state, -1, TRAMPOLINE_PARAMS_TAG) as *mut ErasedParams
+    } else {
+        ptr::null_mut()
+    };
+    if params.is_null() {
+        ffi::luaL_error(state, cstr!("this function is internal to mluau and can't be called"));
+    }
     ffi::lua_pop(state, 1);
     ((*params).invoke)(state, (*params).data)
 }
@@ -124,7 +135,7 @@ where
         data: &mut params as *mut _ as *mut c_void,
     };
 
-    ffi::lua_pushlightuserdata(state, &mut erased as *mut _ as *mut c_void);
+    ffi::lua_pushlightuserdatatagged(state, &mut erased as *mut _ as *mut c_void, TRAMPOLINE_PARAMS_TAG);
     let ret = ffi::lua_pcall(state, nargs + 1, nresults, stack_start + 1);
     ffi::lua_remove(state, stack_start + 1); // remove error handler
 
