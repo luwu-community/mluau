@@ -363,7 +363,8 @@ fn test_interrupts() -> Result<()> {
     })?)?;
     let res = co.resume::<String, crate::Error>("abc")?;
     assert_eq!(res, "abc".to_string());
-    assert_eq!(yield_count.load(Ordering::Relaxed), 3);
+    // the TAILCALL and the closure's RETURN; the tail call replaced the chunk's frame, so its RETURN never runs
+    assert_eq!(yield_count.load(Ordering::Relaxed), 2);
 
     //
     // Test errors in interrupts

@@ -70,7 +70,11 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "DebugLuwuNestedDeclarations",
     // `symbol` declarations and the symbol values `Some` and `Ok` become
     #[cfg(feature = "luwu")]
-    "DebugLuwuSymbols"
+    "DebugLuwuSymbols",
+    // getfenv and setfenv raise; proper tail calls need it
+    "LuwuNoFenv",
+    // `return f(...)` reuses the caller's stack frame (LOP_TAILCALL)
+    "DebugLuwuProperTailCalls"
 ];
 
 pub static RESTRICTED_FFLAGS: &[&str] = &[
