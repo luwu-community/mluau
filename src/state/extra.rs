@@ -65,6 +65,10 @@ pub(crate) struct ExtraData {
     pub(crate) mem_categories: Vec<std::ffi::CString>,
 
     pub(crate) registered_tags: [Cell<bool>; ffi::LUA_UTAG_LIMIT as usize],
+
+    // The userdata pointers of the external buffers mluau made that are still alive. Other code's external buffers hold
+    // pointers that aren't an ErasedHeader, so `Buffer::with_data` only reads the ones listed here.
+    pub(crate) external_buffers: std::collections::HashSet<usize>,
 }
 
 impl Drop for ExtraData {
@@ -184,7 +188,8 @@ impl ExtraData {
                 let tags = [const { Cell::new(false) }; _];
                 tags[USERDATA2_TAG as usize].set(true); // USERDATA2_TAG is a default registered tag
                 tags
-            }
+            },
+            external_buffers: std::collections::HashSet::new(),
         }));
 
         // Store it in the registry

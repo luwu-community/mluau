@@ -58,33 +58,44 @@ impl Buffer {
         self.len() == 0
     }
 
+    // The ErasedHeader of the backing store behind an immutable external buffer from `create_external_buffer`, or null.
+    // Other code's external buffers (the `collections` library's views, an embedder's own) hold some other pointer.
+    // Lua writes to a mutable one's bytes while Rust could hold a `&T` over them, so neither kind gives a pointer.
+    unsafe fn backing_store(&self, lua: &RawLua) -> *const c_void {
+        let state = lua.state();
+        let _sg = crate::util::StackGuard::new(state);
+        lua.push_ref_at(&self.0, state);
+
+        let immutable = ffi::lua_getbuffermode(state, -1) == ffi::LUA_BHOST_IMMUTABLE;
+        if !immutable {
+            return std::ptr::null();
+        }
+
+        let ud = ffi::lua_getbufferuserdata(state, -1);
+        let made_by_mluau = (*lua.extra()).external_buffers.contains(&(ud as usize));
+        if !made_by_mluau {
+            return std::ptr::null();
+        }
+        ud
+    }
+
     /// Downcasts the external buffer to the specified backing store type.
-    /// 
-    /// # Safety:
-    /// 
-    /// Assumes the external buffer was created by mluau's create_external_buffer
+    ///
+    /// Returns `None` unless the buffer came from [`Lua::create_external_buffer`] with a `T`. A buffer from
+    /// [`Lua::create_external_buffer_mut`] gives `None` too, because Lua code can change its bytes.
+    ///
+    /// [`Lua::create_external_buffer`]: crate::Lua::create_external_buffer
+    /// [`Lua::create_external_buffer_mut`]: crate::Lua::create_external_buffer_mut
     pub fn with_data<T: ExternalBuffer>(self) -> Option<TypedRef<T, Self, 0>> { // TODO: when we get tagged buffers, use the tag here
         let lua = self.0.lua.lock();
-        let state = lua.state();
-        let ptr = unsafe { 
-            let _sg = crate::util::StackGuard::new(state);
-            lua.push_ref_at(&self.0, state);
-            let ud = ffi::lua_getbufferuserdata(state, -1);
-            crate::types::ErasedHeader::downcast_ref(ud)
-        };
+        let ptr = unsafe { crate::types::ErasedHeader::downcast_ref(self.backing_store(&lua)) };
         TypedRef::new_opt(lua.0, ptr, self)
     }
 
     /// Similar to `with_data` but takes a reference to the underlying data
     pub fn with_data_ref<T: 'static>(&self) -> Option<UnbackedTypedRef<'_, T>> {
         let lua = self.0.lua.lock();
-        let state = lua.state();
-        let ptr = unsafe {
-            let _sg = crate::util::StackGuard::new(state);
-            lua.push_ref_at(&self.0, state);
-            let ud = ffi::lua_getbufferuserdata(state, -1);
-            crate::types::ErasedHeader::downcast_ref(ud)
-        };
+        let ptr = unsafe { crate::types::ErasedHeader::downcast_ref(self.backing_store(&lua)) };
         UnbackedTypedRef::new_opt(lua.0, ptr, &self.0)
     }
 

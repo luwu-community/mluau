@@ -384,3 +384,93 @@ fn test_external_buffer_arc() -> Result<()> {
 
     Ok(())
 }
+
+// Lua code can write to a mutable external buffer's bytes, so no `&T` to its backing store may exist
+#[test]
+fn test_external_buffer_mut_with_data_gives_none() -> Result<()> {
+    let lua = Lua::new();
+    let buf = lua.create_external_buffer_mut(vec![0u8; 4])?;
+
+    assert!(buf.with_data_ref::<Vec<u8>>().is_none());
+    assert!(buf.clone().with_data::<Vec<u8>>().is_none());
+
+    lua.load("buffer.writeu8(...)").call::<()>((buf.clone(), 0, 7))?;
+    assert_eq!(buf.to_vec(), [7, 0, 0, 0]);
+
+    Ok(())
+}
+
+// An external buffer mluau didn't make holds a userdata pointer that isn't an ErasedHeader, even when its first bytes
+// look like one
+#[test]
+fn test_foreign_external_buffer_with_data_gives_none() -> Result<()> {
+    use std::any::TypeId;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct LookalikeHeader {
+        type_id: TypeId,
+        drop_fn: unsafe fn(*mut c_void),
+        data: Vec<u8>,
+    }
+
+    unsafe fn never_called(_: *mut c_void) {}
+
+    let mut bytes = [1u8, 2, 3, 4];
+    let lookalike = Box::into_raw(Box::new(LookalikeHeader {
+        type_id: TypeId::of::<Vec<u8>>(),
+        drop_fn: never_called,
+        data: Vec::new(),
+    }));
+
+    let lua = Lua::new();
+    let buf: mluau::Buffer = unsafe {
+        lua.exec_raw((), |state| {
+            mluau::ffi::lua_newexternalbuffer(
+                state,
+                bytes.len(),
+                bytes.as_mut_ptr() as *mut c_void,
+                lookalike as *mut c_void,
+                None,
+                mluau::ffi::LUA_BHOST_IMMUTABLE,
+            );
+        })?
+    };
+
+    assert!(buf.with_data_ref::<Vec<u8>>().is_none());
+    assert!(buf.clone().with_data::<Vec<u8>>().is_none());
+
+    drop(buf);
+    drop(lua);
+    drop(unsafe { Box::from_raw(lookalike) });
+    Ok(())
+}
+
+// The `collections` library's buffer views hold a pointer to the container's block
+#[cfg(feature = "luwu")]
+#[test]
+fn test_collections_buffer_view_with_data_gives_none() -> Result<()> {
+    let lua = Lua::new();
+    let view: mluau::Buffer = lua.load("return collections.Vec(1, 2, 3):buffer()").eval()?;
+
+    assert!(view.with_data_ref::<Vec<f64>>().is_none());
+    assert!(view.with_data::<Vec<u8>>().is_none());
+
+    Ok(())
+}
+
+// A buffer from `create_external_buffer` still gives its backing store after others are collected
+#[test]
+fn test_external_buffer_with_data_after_collection() -> Result<()> {
+    let lua = Lua::new();
+    for _ in 0..8 {
+        lua.create_external_buffer(vec![0u8; 16])?;
+    }
+    lua.gc_collect()?;
+
+    let buf = lua.create_external_buffer(vec![9u8; 3])?;
+    lua.gc_collect()?;
+    assert_eq!(&**buf.with_data_ref::<Vec<u8>>().unwrap(), &vec![9u8; 3]);
+
+    Ok(())
+}

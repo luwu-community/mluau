@@ -995,9 +995,11 @@ impl Lua {
         let userdata = ErasedHeader::into_raw(buffer);
         unsafe {
             let state = self.lock();
-            Ok(state
+            let buffer = state
                 .create_external_buffer(size, data, userdata, Some(buffer_free_cb), mode)?
-                .1)
+                .1;
+            (*state.extra()).external_buffers.insert(userdata as usize);
+            Ok(buffer)
         }
     }
 
@@ -1866,6 +1868,7 @@ unsafe extern "C" fn buffer_free_cb(
     if !userdata.is_null() {
         let extra = crate::state::extra::ExtraData::get(state);
         if !extra.is_null() {
+            (*extra).external_buffers.remove(&(userdata as usize));
             let prev_gc = (*extra).running_gc;
             (*extra).running_gc = true;
             ErasedHeader::drop(userdata);
