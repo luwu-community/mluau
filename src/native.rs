@@ -124,8 +124,9 @@ fn class_label<T: NativeClass>() -> String {
 }
 
 impl Object {
-    // The cell of a constructed object of `T`
-    fn native_cell<T: NativeClass>(&self) -> Result<NonNull<NativeCell<T>>> {
+    // The cell of an object of `T`, constructed or not. Any other object is an error: its memory may be smaller than
+    // `NativeCell<T>` or not native at all.
+    fn native_data<T: NativeClass>(&self) -> Result<NonNull<NativeCell<T>>> {
         let lua = self.0.lua.lock();
         let state = lua.state();
         let data = unsafe {
@@ -139,7 +140,12 @@ impl Object {
             ffi::lua_tonativeobject(state, -1)
         };
 
-        let cell = NonNull::new(data as *mut NativeCell<T>).expect("a native class's objects have native data");
+        Ok(NonNull::new(data as *mut NativeCell<T>).expect("a native class's objects have native data"))
+    }
+
+    // The cell of a constructed object of `T`
+    fn native_cell<T: NativeClass>(&self) -> Result<NonNull<NativeCell<T>>> {
+        let cell = self.native_data::<T>()?;
         if !unsafe { cell.as_ref() }.constructed.get() {
             return Err(Error::runtime(format!("this {} wasn't made by its constructor", class_label::<T>())));
         }
@@ -365,15 +371,8 @@ impl<T: NativeClass> NativeClassBuilder<T> {
     {
         let function = self.lua.create_function(move |lua, (this, args): (Object, MultiValue)| {
             let value = constructor(lua, A::from_lua_multi(args, lua)?)?;
-            let lua_state = lua.lock();
-            let state = lua_state.state();
-            let data = unsafe {
-                let _sg = StackGuard::new(state);
-                check_stack(state, 1)?;
-                lua_state.push_ref_at(&this.0, state);
-                ffi::lua_tonativeobject(state, -1)
-            };
-            let cell = unsafe { &*(data as *const NativeCell<T>) };
+            // `debug.info` can hand a script this function to call on any object
+            let cell = unsafe { this.native_data::<T>()?.as_ref() };
             if cell.constructed.get() {
                 return Err(Error::runtime(format!("this {} is already constructed", class_label::<T>())));
             }

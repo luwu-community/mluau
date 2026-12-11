@@ -312,3 +312,75 @@ fn native_traits_give_functions_to_traits_that_need_them() -> Result<()> {
     assert!(needs);
     Ok(())
 }
+
+// A native class whose constructor reads its options through `__index`, which runs script code
+struct Buffered {
+    words: [u64; 64],
+}
+
+impl NativeClass for Buffered {
+    const NAMESPACE: &'static CStr = c"@test/stolen";
+    const NAME: &'static CStr = c"Buffered";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class
+            .constructor(|_, options: mluau::Table| {
+                let _: mluau::Value = options.get("fill")?;
+                Ok(Buffered { words: [7; 64] })
+            })
+            .method("first", |_, this, ()| Ok(this.words[0]));
+    }
+}
+
+// A native class without a constructor, so `Bare()` makes an unconstructed object with a few bytes of native data
+struct Bare;
+
+impl NativeClass for Bare {
+    const NAMESPACE: &'static CStr = c"@test/stolen";
+    const NAME: &'static CStr = c"Bare";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class.field("tag");
+    }
+}
+
+#[test]
+fn native_constructors_refuse_objects_of_other_classes() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("Buffered", lua.register_native_class::<Buffered>()?)?;
+    lua.globals().set("Bare", lua.register_native_class::<Bare>()?)?;
+
+    // `debug.info(3, "f")` inside the options' `__index` is the running constructor. Called on another object it must
+    // raise, since writing `Buffered` there writes through a null pointer for a Luwu object and past the end of a `Bare`.
+    let errors: Vec<String> = run(
+        &lua,
+        r#"
+        local constructor
+        local options = setmetatable({}, { __index = function()
+            constructor = debug.info(3, "f")
+            return nil
+        end })
+        Buffered(options)
+        assert(debug.info(constructor, "s") == "[C]")
+
+        class Plain
+            public x: number = 1
+        end
+
+        local errors = {}
+        for _, object in { Plain(), Bare({ tag = 1 }) } do
+            local ok, err = pcall(constructor, object, {})
+            assert(not ok)
+            table.insert(errors, tostring(err))
+        end
+        collectgarbage("collect")
+        return errors
+        "#,
+    )?;
+
+    assert_eq!(errors.len(), 2);
+    for error in errors {
+        assert!(error.contains("expected an object of @test/stolen.Buffered"), "{error}");
+    }
+    Ok(())
+}
