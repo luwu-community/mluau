@@ -123,7 +123,12 @@ impl<T: 'static, Backer: 'static + Clone, const TAG: c_int> TypedRef<T, Backer, 
     }
 }
 
-const MAX_GC_ALIGN: usize = 16; // max alignment allowed by luau
+// The most alignment a userdata block is sure to have. Luau gives 16 bytes only when the pages under it have 16, and
+// mluau's allocator asks for SYS_MIN_ALIGN, which is 8 on 32-bit targets.
+const MAX_GC_ALIGN: usize = if ffi::SYS_MIN_ALIGN < 16 { ffi::SYS_MIN_ALIGN } else { 16 };
+
+// The header itself is never boxed, so it has to fit the userdata block's alignment
+const _: () = assert!(std::mem::align_of::<ErasedHeader>() <= MAX_GC_ALIGN);
 
 #[repr(C)]
 /// Internal vtable used by mluau for all userdata, external buffers and strings

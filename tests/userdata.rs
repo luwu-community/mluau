@@ -664,3 +664,36 @@ fn test_wacky_high_alignment_stress() -> Result<()> {
 
     Ok(())
 }
+// Types aligned to 16 bytes are stored in the userdata block only where it is sure to be aligned to 16, at every size
+// class Luau's allocator uses
+#[test]
+fn test_align16_userdata_every_size_class() -> Result<()> {
+    #[repr(C, align(16))]
+    struct Aligned<const N: usize>([u8; N]);
+
+    fn check<const N: usize>(lua: &Lua) -> Result<()> {
+        let mut held = Vec::new();
+        for i in 0..4 {
+            held.push(lua.create_any_userdata(Aligned::<N>([i as u8; N]), None)?);
+        }
+        for (i, ud) in held.iter().enumerate() {
+            let data = ud.borrow::<Aligned<N>>().unwrap();
+            assert_eq!(&*data as *const Aligned<N> as usize % 16, 0, "{N}-byte value is misaligned");
+            assert!(data.0.iter().all(|byte| *byte == i as u8));
+        }
+        Ok(())
+    }
+
+    let lua = Lua::new();
+    check::<1>(&lua)?;
+    check::<16>(&lua)?;
+    check::<17>(&lua)?;
+    check::<33>(&lua)?;
+    check::<100>(&lua)?;
+    check::<250>(&lua)?;
+    check::<300>(&lua)?;
+    check::<600>(&lua)?;
+    check::<1100>(&lua)?;
+    check::<4000>(&lua)?;
+    Ok(())
+}
