@@ -11,6 +11,7 @@
 #include "ltable.h"
 
 #include <string.h>
+#include "lsymbol.h"
 
 #include "Luau/Common.h"
 #include "Luau/LuwuFlags.h"
@@ -18,38 +19,59 @@
 LUAU_FASTFLAG(LuwuNonePrimitive)
 LUAU_FASTFLAG(DebugLuwuBundles)
 LUAU_FASTFLAG(DebugLuwuTryExpressions)
+LUAU_FASTFLAG(DebugLuwuNestedDeclarations)
 
 static int class_isinstance(lua_State* L)
 {
     luaL_checkany(L, 1);
-    luaL_checktype(L, 2, LUA_TCLASS);
     const TValue* inst = luaA_toobject(L, 1);
     const TValue* obj = luaA_toobject(L, 2);
+
+    // Luwu Symbols (rfcs/symbols.md): a bodyless symbol's declaration value is a type too
+    if (obj && ttissymbol(obj) && luaY_istype(L->global, obj))
+    {
+        lua_pushboolean(L, luaY_isinstance(L->global, inst, obj));
+        return 1;
+    }
+
+    luaL_checktype(L, 2, LUA_TCLASS);
     const LuauClass* lclass = classvalue(obj);
-    bool isInstance = ttisobject(inst) && objectvalue(inst)->lclass == lclass;
+    bool isInstance = (ttisobject(inst) && objectvalue(inst)->lclass == lclass) || luaY_isinstance(L->global, inst, obj);
     lua_pushboolean(L, isInstance);
     return 1;
 }
 
 // Luwu Traits (rfcs/classes/traits.md): class.implements(value, trait) -> value is an object whose class implements the
-// trait, listed or implied through `needs`
+// trait, listed or implied through `needs`, or a class or trait value that has everything the trait gives
+// (luaR_valueimplements)
 static int class_implements(lua_State* L)
 {
     luaL_checkany(L, 1);
     luaL_checktype(L, 2, LUA_TCLASS);
     const TValue* value = luaA_toobject(L, 1);
-    const LuauClass* trait = classvalue(luaA_toobject(L, 2));
+    LuauClass* trait = classvalue(luaA_toobject(L, 2));
 
     if (!trait->istrait)
         luaL_error(L, "class.implements expects a trait, but '%s' is a class; use class.isinstance", getstr(trait->name));
 
-    lua_pushboolean(L, ttisobject(value) && luaR_implements(objectvalue(value)->lclass, trait));
+    // Luwu Symbols (rfcs/symbols.md): a symbol class's values implement its traits
+    LuauClass* instanceclass = luaY_instanceclass(L->global, value);
+    bool implements = instanceclass ? luaR_implements(instanceclass, trait) : ttisclass(value) && luaR_valueimplements(L, classvalue(value), trait);
+    lua_pushboolean(L, implements);
     return 1;
 }
 
 static int class_of(lua_State* L)
 {
     luaL_checkany(L, 1);
+
+    // Luwu Symbols (rfcs/symbols.md): a symbol's class, or its declaration value without a class
+    if (lua_issymbol(L, 1))
+    {
+        luaY_pushdeclaration(L, luaA_toobject(L, 1));
+        return 1;
+    }
+
     if (!lua_isobject(L, 1))
     {
         lua_pushnil(L);
@@ -171,8 +193,10 @@ static int classmember_get(lua_State* L)
     // a member of BigBundle can be given a smaller bundle, which raises here
     if (!ttisnumber(&fields[kMemberOffset]))
     {
+        // growing the stack moves `object`, so the bundle is read from it first
+        LuauObject* bundle = objectvalue(object);
         lua_checkstack(L, 1);
-        luaR_getbundleposition(L, objectvalue(object), &fields[kMemberPosition], L->top);
+        luaR_getbundleposition(L, bundle, &fields[kMemberPosition], L->top);
         incr_top(L);
         return 1;
     }
@@ -192,6 +216,22 @@ static int classmember_tostring(lua_State* L)
     LuauObject* member = luaR_checknativeself(L, classmemberclass(L), "__tostring");
     const TValue* fields = luaR_members(member);
     bool isfield = memberisfield(member);
+    lua_settop(L, 1);
+
+    // A field read through an object has a value; `none` is the empty option. Its text goes at index 2 before the buffer
+    // starts, because a buffer that grows keeps its storage on top of the stack.
+    bool hasvalue = isfield && !ttissymnone(&fields[kMemberValue]);
+    bool quoted = false;
+    if (hasvalue)
+    {
+        luaA_pushvalue(L, &fields[kMemberValue]);
+        lua_getpayload(L, -1);
+        quoted = lua_type(L, -1) == LUA_TSTRING;
+        if (!quoted)
+            luaL_tolstring(L, -1, nullptr);
+        lua_replace(L, 2);
+        lua_settop(L, 2);
+    }
 
     luaL_Strbuf buffer;
     luaL_buffinit(L, &buffer);
@@ -205,28 +245,16 @@ static int classmember_tostring(lua_State* L)
         luaL_addstring(&buffer, "function ");
     luaL_addstring(&buffer, svalue(&fields[kMemberName]));
 
-    // a field read through an object has a value; `none` is the empty option
-    if (isfield && !ttissymnone(&fields[kMemberValue]))
+    if (hasvalue)
     {
+        size_t length = 0;
+        const char* text = lua_tolstring(L, 2, &length);
         luaL_addstring(&buffer, " = ");
-        luaA_pushvalue(L, &fields[kMemberValue]);
-        lua_getpayload(L, -1);
-        if (lua_type(L, -1) == LUA_TSTRING)
-        {
-            size_t length = 0;
-            const char* text = lua_tolstring(L, -1, &length);
+        if (quoted)
             luaL_addchar(&buffer, '"');
-            luaL_addlstring(&buffer, text, length);
+        luaL_addlstring(&buffer, text, length);
+        if (quoted)
             luaL_addchar(&buffer, '"');
-            lua_pop(L, 1);
-        }
-        else
-        {
-            luaL_tolstring(L, -1, nullptr);
-            lua_remove(L, -2);
-            luaL_addvalue(&buffer);
-        }
-        lua_pop(L, 2);
     }
 
     luaL_pushresult(&buffer);
@@ -535,6 +563,10 @@ static void pushfieldlist(lua_State* L, LuauClass* cls, const LuauObject* object
 
     auto add = [&](uint32_t offset)
     {
+        // Luwu Traits (rfcs/classes/traits.md): a trait's per-object scoped field has no name, and is no field of the class
+        if (!cls->offsettomember[offset])
+            return;
+
         if ((cls->memberflags[offset] & LBC_CLASSMEMBER_PRIVATE) && !withprivate)
             return;
 
@@ -590,6 +622,51 @@ static int class_name(lua_State* L)
     return 1;
 }
 
+// Luwu Nested Declarations (rfcs/nested-declarations.md): class.parent(C) -> the class or trait C is declared in, or nil
+static int class_parent(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TCLASS);
+    const LuauClass* lclass = classvalue(luaA_toobject(L, 1));
+
+    if (lclass->outerclass)
+        luaA_pushclass(L, lclass->outerclass);
+    else
+        lua_pushnil(L);
+    return 1;
+}
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): class.children(C, include_private) -> the classes and traits
+// declared in C's body, in declaration order. Private ones are left out unless include_private is true.
+static int class_children(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TCLASS);
+    const LuauClass* lclass = classvalue(luaA_toobject(L, 1));
+    bool includeprivate = luaL_optboolean(L, 2, false);
+
+    lua_createtable(L, 0, 0);
+
+    int count = 0;
+    for (uint32_t offset = lclass->numberofinstancemembers; offset < lclass->numberofallmembers; offset++)
+    {
+        uint16_t flags = lclass->memberflags[offset];
+        if (!(flags & LBC_CLASSMEMBER_NESTED))
+            continue;
+
+        if ((flags & LBC_CLASSMEMBER_PRIVATE) && !includeprivate)
+            continue;
+
+        const TValue* nested = &lclass->staticmembers[offset - lclass->numberofinstancemembers];
+        // nil until the outer class statement gives the member its value
+        if (!ttisclass(nested))
+            continue;
+
+        luaA_pushvalue(L, nested);
+        lua_rawseti(L, -2, ++count);
+    }
+
+    return 1;
+}
+
 static const luaL_Reg classlib[] = {
     {"isinstance", class_isinstance},
     {"implements", class_implements},
@@ -635,6 +712,7 @@ int luaopen_class(lua_State* L)
         lua_setfield(L, -2, "classof");
     }
 
+
     // Luwu class reflection (rfcs/classes): a class.Member's modifiers are a bundle and its value an option
     if (FFlag::DebugLuwuBundles && FFlag::DebugLuwuTryExpressions && FFlag::LuwuNonePrimitive)
     {
@@ -653,5 +731,14 @@ int luaopen_class(lua_State* L)
 
     pushopaquetrait(L);
     lua_setfield(L, -2, "Opaque");
+
+    if (FFlag::DebugLuwuNestedDeclarations)
+    {
+        lua_pushcfunction(L, class_parent, "parent");
+        lua_setfield(L, -2, "parent");
+        lua_pushcfunction(L, class_children, "children");
+        lua_setfield(L, -2, "children");
+    }
+
     return 1;
 }

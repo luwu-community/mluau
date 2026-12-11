@@ -17,8 +17,10 @@
 #include "lbuffer.h"
 #include "lvector.h"
 #include "lclass.h"
+#include "lsymbol.h"
 
 #include "Luau/ClassMemberNames.h"
+#include "Luau/NativeNames.h"
 
 #include <string.h>
 
@@ -449,7 +451,15 @@ int lua_tointegerx(lua_State* L, int idx, int* isnum)
     {
         int res;
         double num = nvalue(o);
-        luai_num2int(res, num);
+
+        // NaN and anything outside int's range has no defined integer value, and converting it with luai_num2int is
+        // undefined behavior. INT_MIN is what the UB conversion actually produced on every platform this ran on
+        // before, so callers that compare the result against a buffer or string length keep rejecting it.
+        if (num >= -2147483648.0 && num < 2147483648.0)
+            luai_num2int(res, num);
+        else
+            res = INT_MIN;
+
         if (isnum)
             *isnum = 1;
         return res;
@@ -1577,6 +1587,112 @@ int lua_next(lua_State* L, int idx)
     return more;
 }
 
+int lua_arraylength(lua_State* L, int idx)
+{
+    StkId t = index2addr(L, idx);
+    api_check(L, ttistable(t));
+    LuaTable* h = hvalue(t);
+
+    int length = luaH_getn(h);
+    int count = 0;
+    for (int i = 0; i < h->sizearray; i++)
+    {
+        if (ttisnil(&h->array[i]))
+            continue;
+        if (i >= length)
+            return -1;
+        count++;
+    }
+
+    // items past the array part are in the hash part, under the numbers after it
+    int sizenode = 1 << h->lsizenode;
+    for (int i = 0; i < sizenode; i++)
+    {
+        LuaNode* n = &h->node[i];
+        if (ttisnil(gval(n)))
+            continue;
+        if (!ttisnumber(gkey(n)))
+            return -1;
+        double key = nvalue(gkey(n));
+        bool item = key >= double(h->sizearray + 1) && key <= double(length) && key == double(int(key));
+        if (!item)
+            return -1;
+        count++;
+    }
+
+    return count == length ? length : -1;
+}
+
+// Reads `o` into `out` for lua_rawiterscalars and lua_rawgetiscalar
+static void readscalar(const TValue* o, lua_Scalar* out)
+{
+    out->type = ttype(o);
+    switch (ttype(o))
+    {
+    case LUA_TBOOLEAN:
+        out->boolean = bvalue(o);
+        break;
+    case LUA_TNUMBER:
+        out->number = nvalue(o);
+        break;
+    case LUA_TINTEGER:
+        out->integer = lvalue(o);
+        break;
+    case LUA_TSTRING:
+        out->string = svalue(o);
+        out->length = tsvalue(o)->len;
+        break;
+    default:
+        break;
+    }
+}
+
+int lua_rawiterscalars(lua_State* L, int idx, int iter, lua_Scalar* key, lua_Scalar* value)
+{
+    StkId t = index2addr(L, idx);
+    api_check(L, ttistable(t));
+    api_check(L, iter >= 0);
+
+    LuaTable* h = hvalue(t);
+    int sizearray = h->sizearray;
+
+    for (; unsigned(iter) < unsigned(sizearray); ++iter)
+    {
+        TValue* e = &h->array[iter];
+        if (!ttisnil(e))
+        {
+            key->type = LUA_TNUMBER;
+            key->number = double(iter + 1);
+            readscalar(e, value);
+            return iter + 1;
+        }
+    }
+
+    int sizenode = 1 << h->lsizenode;
+    for (; unsigned(iter - sizearray) < unsigned(sizenode); ++iter)
+    {
+        LuaNode* n = &h->node[iter - sizearray];
+        if (!ttisnil(gval(n)))
+        {
+            TValue k;
+            getnodekey(L, &k, n);
+            readscalar(&k, key);
+            readscalar(gval(n), value);
+            return iter + 1;
+        }
+    }
+
+    return -1;
+}
+
+int lua_rawgetiscalar(lua_State* L, int idx, int n, lua_Scalar* value)
+{
+    StkId t = index2addr(L, idx);
+    api_check(L, ttistable(t));
+    readscalar(luaH_getnum(hvalue(t), n), value);
+    return value->type;
+}
+
 int lua_rawiter(lua_State* L, int idx, int iter)
 {
     luaC_threadbarrier(L);
@@ -1763,19 +1879,18 @@ void* lua_getstringexternaluserdata(lua_State* L, int idx)
 
 // Luwu Classes (rfcs/classes): the class a class-or-object value belongs to, or NULL for any other
 // value.
-static LuauClass* classofvalue(const TValue* o)
+// Luwu Symbols (rfcs/symbols.md): a symbol class's value has its class too
+static LuauClass* classofvalue(lua_State* L, const TValue* o)
 {
     if (ttisclass(o))
         return classvalue(o);
-    if (ttisobject(o))
-        return objectvalue(o)->lclass;
-    return NULL;
+    return luaY_instanceclass(L->global, o);
 }
 
 static const TValue* findclassmember(lua_State* L, int idx, const char* membername, LuauClass** classdef)
 {
     const TValue* o = index2addr(L, idx);
-    *classdef = classofvalue(o);
+    *classdef = classofvalue(L, o);
     if (!*classdef)
         luaG_runerror(L, "expected a class or object, got %s", luaT_objtypename(L, o));
 
@@ -1789,7 +1904,7 @@ static const TValue* findclassmember(lua_State* L, int idx, const char* memberna
 void lua_setclassopaque(lua_State* L, int idx)
 {
     const TValue* o = index2addr(L, idx);
-    LuauClass* classdef = classofvalue(o);
+    LuauClass* classdef = classofvalue(L, o);
     if (!classdef)
         luaG_runerror(L, "expected a class or object, got %s", luaT_objtypename(L, o));
 
@@ -1805,6 +1920,8 @@ int lua_istrait(lua_State* L, int idx)
 void lua_packbundle(lua_State* L, int n)
 {
     api_checknelems(L, n);
+    // an empty bundle is a net push
+    ensure_stack(L, 1);
     luaC_checkGC(L);
     luaC_threadbarrier(L);
 
@@ -1839,17 +1956,23 @@ int lua_unpackbundle(lua_State* L, int idx)
     return size;
 }
 
+int lua_isbundle(lua_State* L, int idx)
+{
+    return luaR_bundlesize(index2addr(L, idx)) >= 0;
+}
+
 void lua_newobject(lua_State* L, int idx)
 {
+    // a GC step can shrink the stack, so it runs before `cls` points into it
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+
     StkId cls = index2addr(L, idx);
     if (!ttisclass(cls))
         luaG_runerror(L, "attempt to construct a %s value", luaT_objtypename(L, cls));
 
     int nargs = cast_int(L->top - (cls + 1));
     api_check(L, nargs >= 0);
-
-    luaC_checkGC(L);
-    luaC_threadbarrier(L);
 
     LuauClass* classdef = classvalue(cls);
 
@@ -1954,12 +2077,16 @@ int lua_classimplements(lua_State* L, int idx, int traitidx)
         luaG_runerror(L, "expected a trait, got %s", luaT_objtypename(L, trait));
 
     const TValue* o = index2addr(L, idx);
-    return ttisobject(o) && luaR_implements(objectvalue(o)->lclass, classvalue(trait));
+    if (ttisclass(o))
+        return luaR_valueimplements(L, classvalue(o), classvalue(trait));
+    // Luwu Symbols (rfcs/symbols.md): a symbol class's values implement its traits
+    LuauClass* lclass = luaY_instanceclass(L->global, o);
+    return lclass && luaR_implements(lclass, classvalue(trait));
 }
 
 const char* lua_getclassname(lua_State* L, int idx)
 {
-    LuauClass* classdef = classofvalue(index2addr(L, idx));
+    LuauClass* classdef = classofvalue(L, index2addr(L, idx));
     return classdef ? getstr(classdef->name) : NULL;
 }
 
@@ -1980,10 +2107,22 @@ static bool classhasmethods(const LuauClass* classdef)
     return false;
 }
 
+// Luwu Traits (rfcs/classes/traits.md): the object fields a data file can name. The slot of a trait's per-object scoped
+// field has no name.
+static uint32_t namedobjectfields(const LuauClass* classdef)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < classdef->numberofinstancemembers; i++)
+        count += classdef->offsettomember[i] ? 1 : 0;
+    return count;
+}
+
 int lua_getclassdatashape(lua_State* L, int idx, int* hasmethods)
 {
-    const LuauClass* classdef = classofvalue(index2addr(L, idx));
-    api_check(L, classdef);
+    const TValue* o = index2addr(L, idx);
+    const LuauClass* classdef = classofvalue(L, o);
+    if (!classdef)
+        luaG_runerror(L, "expected a class or object, got %s", luaT_objtypename(L, o));
 
     *hasmethods = classhasmethods(classdef);
 
@@ -1992,7 +2131,7 @@ int lua_getclassdatashape(lua_State* L, int idx, int* hasmethods)
     int shape = LUA_CLASSDATA_TABLE;
     if (classdef->numberofpositional >= 0)
     {
-        bool coversfields = uint32_t(classdef->numberofpositional) == classdef->numberofinstancemembers;
+        bool coversfields = uint32_t(classdef->numberofpositional) == namedobjectfields(classdef);
         shape = coversfields ? LUA_CLASSDATA_POSITIONAL : LUA_CLASSDATA_NONE;
     }
     else if (classdef->hascustominit)
@@ -2001,21 +2140,36 @@ int lua_getclassdatashape(lua_State* L, int idx, int* hasmethods)
     if (shape == LUA_CLASSDATA_NONE)
         return shape;
 
-    lua_createtable(L, int(classdef->numberofinstancemembers), 0);
-    for (uint32_t i = 0; i < classdef->numberofinstancemembers; i++)
+    uint32_t slots = shape == LUA_CLASSDATA_POSITIONAL ? uint32_t(classdef->numberofpositional) : classdef->numberofinstancemembers;
+    lua_createtable(L, int(slots), 0);
+    int count = 0;
+    for (uint32_t i = 0; i < slots; i++)
     {
         uint32_t offset = shape == LUA_CLASSDATA_POSITIONAL ? classdef->positionalmembers[i] : i;
+
+        TString* name = classdef->offsettomember[offset];
+        if (!name)
+            continue;
+
         ensure_stack(L, 1);
-        setsvalue(L, L->top, classdef->offsettomember[offset]);
+        setsvalue(L, L->top, name);
         api_incr_top(L);
-        lua_rawseti(L, -2, int(i + 1));
+        lua_rawseti(L, -2, ++count);
     }
 
     return shape;
 }
 
+const char* lua_getclasstypeof(lua_State* L, int idx)
+{
+    LuauClass* classdef = classofvalue(L, index2addr(L, idx));
+    return classdef && classdef->typeofname ? getstr(classdef->typeofname) : NULL;
+}
+
 int lua_classof(lua_State* L, int idx)
 {
+    // growing the stack moves it, so this goes before `o` points into it
+    ensure_stack(L, 1);
     const TValue* o = index2addr(L, idx);
     if (!ttisobject(o))
         return 0;
@@ -2063,8 +2217,7 @@ static void pushpayload(lua_State* L, LuwuBuiltinClass kind, int idx)
     luaC_checkGC(L);
     luaC_threadbarrier(L);
     ensure_stack(L, 1);
-    LuauObject* object = luaR_newpayload(L, kind, index2addr(L, idx));
-    setobjectvalue(L, L->top, object);
+    luaR_setpayload(L, L->top, kind, index2addr(L, idx));
     api_incr_top(L);
 }
 
@@ -2083,10 +2236,11 @@ void lua_pushresulterr(lua_State* L, int idx)
     pushpayload(L, LUWU_BUILTIN_ERR, idx);
 }
 
+// Luwu Symbols (rfcs/symbols.md): a `Some` or `Ok` may be a symbol
 static bool isbuiltinobject(lua_State* L, int idx, LuwuBuiltinClass kind)
 {
-    const TValue* o = index2addr(L, idx);
-    return ttisobject(o) && objectvalue(o)->lclass == L->global->builtinclasses[kind];
+    LuauClass* lclass = luaY_instanceclass(L->global, index2addr(L, idx));
+    return lclass && lclass == L->global->builtinclasses[kind];
 }
 
 int lua_issome(lua_State* L, int idx)
@@ -2106,71 +2260,99 @@ int lua_isresulterr(lua_State* L, int idx)
 
 int lua_getpayload(lua_State* L, int idx)
 {
-    const TValue* payload = luaR_payload(L, index2addr(L, idx));
-    if (!payload)
+    TValue payload;
+    if (!luaR_getpayload(L, index2addr(L, idx), &payload))
         return LUA_TNONE;
 
     luaC_threadbarrier(L);
     ensure_stack(L, 1);
-    setobj2s(L, L->top, payload);
+    setobj2s(L, L->top, &payload);
     api_incr_top(L);
-    return ttype(payload);
+    return ttype(&payload);
 
 }
 
-// Luwu Native Classes (rfcs/native-classes.md): the words a class name can't be, as in Luwu source
-static const char* const kReservedWords[] = {
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
-    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
-};
+int lua_newsymbol(lua_State* L, const char* name)
+{
+    ensure_stack(L, 1);
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+    TString* tname = luaS_new(L, name);
+    int id = luaY_register(L, tname, NULL, NULL, /* pinned= */ true);
+    luaY_setsymbol(L, L->top, id, NULL);
+    api_incr_top(L);
+    return id;
+}
+
+int lua_newsymboltype(lua_State* L, const char* name, const char* field)
+{
+    luaC_checkGC(L);
+    TString* tname = luaS_new(L, name);
+    TString* tfield = luaS_new(L, field);
+    return luaY_register(L, tname, tfield, NULL, /* pinned= */ true);
+}
+
+void lua_pushsymbol(lua_State* L, int id, int idx)
+{
+    api_check(L, unsigned(id) < unsigned(L->global->symbolcount) && L->global->symbols[id].name);
+    const TValue* payload = index2addr(L, idx);
+    api_check(L, payload != luaO_nilobject);
+
+    const LuwuSymbolInfo* info = luaY_info(L->global, id);
+    if (!info->field)
+        luaG_runerror(L, "Symbol '%s' has no field to hold a value", getstr(info->name));
+
+    ensure_stack(L, 1);
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+    TValue sym;
+    luaY_setsymbol(L, &sym, id, payload);
+    setobj2s(L, L->top, &sym);
+    api_incr_top(L);
+}
+
+int lua_issymbol(lua_State* L, int idx)
+{
+    return ttissymbol(index2addr(L, idx));
+}
+
+int lua_symbolid(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    return ttissymbol(o) ? symbolid(o) : -1;
+}
+
+int lua_getsymbolpayload(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    TValue payload;
+    if (!ttissymbol(o) || !luaY_getpayload(o, &payload))
+        return LUA_TNONE;
+
+    ensure_stack(L, 1);
+    setobj2s(L, L->top, &payload);
+    api_incr_top(L);
+    return ttype(&payload);
+}
+
+const char* lua_getsymbolname(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    return ttissymbol(o) ? getstr(luaY_info(L->global, symbolid(o))->name) : NULL;
+}
+
 
 // Luwu Native Classes (rfcs/native-classes.md): whether `name` is an identifier that isn't a reserved word
 static bool isvalidclassname(const char* name)
 {
-    bool startsword = (name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z') || name[0] == '_';
-    if (!startsword)
-        return false;
-
-    for (const char* p = name; *p; p++)
-    {
-        bool wordchar = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_';
-        if (!wordchar)
-            return false;
-    }
-
-    for (const char* word : kReservedWords)
-        if (strcmp(word, name) == 0)
-            return false;
-
-    return true;
+    return Luau::isValidNativeClassName(name, strlen(name));
 }
 
-// Luwu Native Classes (rfcs/native-classes.md): whether `ns` is a require-by-string path: an optional `@` first, then
-// non-empty `/`-separated components of ASCII letters, digits, `_`, `-` and `.`
+// Luwu Native Classes (rfcs/native-classes.md): whether `ns` is a require-by-string path, which a declaration's `__type`
+// is checked against too
 static bool isvalidnamespace(const char* ns)
 {
-    const char* p = ns[0] == '@' ? ns + 1 : ns;
-    bool componentempty = true;
-
-    for (; *p; p++)
-    {
-        if (*p == '/' && componentempty)
-            return false;
-
-        if (*p == '/')
-        {
-            componentempty = true;
-            continue;
-        }
-
-        bool pathchar = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.';
-        if (!pathchar)
-            return false;
-
-        componentempty = false;
-    }
-
-    return !componentempty;
+    return Luau::isValidNativeNamespace(ns, strlen(ns));
 }
 
 static const int kClassMemberKinds = LUA_CLASSMEMBER_METHOD | LUA_CLASSMEMBER_FUNCTION | LUA_CLASSMEMBER_CLASSMETHOD;
@@ -2357,6 +2539,9 @@ static void newnativeclass(
         luaG_runerror(L, "'%s' isn't a valid %s name: use an identifier", name, kind);
     if (!isvalidnamespace(namespacename))
         luaG_runerror(L, "'%s' isn't a valid namespace for %s '%s': use a require-by-string path, like '@std/fs'", namespacename, kind, name);
+    // LuauClass::nativesize is 32 bits
+    if (nativesize > UINT32_MAX)
+        luaG_runerror(L, "class '%s' can't have more than %u bytes of native data", name, unsigned(UINT32_MAX));
 
     int numfunctions = 0;
     for (int i = 0; i < count; i++)
@@ -2372,6 +2557,18 @@ static void newnativeclass(
         }
     }
     api_checknelems(L, numfunctions);
+
+    // The class builder writes into each function's proto, so every function member's value must be a function
+    int checked = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (!isfunctionmember(members[i]) || isexpectedmember(members[i]))
+            continue;
+
+        const TValue* value = L->top - numfunctions + checked++;
+        if (!ttisfunction(value))
+            luaG_runerror(L, "member '%s' of %s '%s' needs a function, got %s", members[i].name, kind, name, luaT_objtypename(L, value));
+    }
 
     luaC_checkGC(L);
     luaC_threadbarrier(L);
@@ -2489,6 +2686,26 @@ static LuauClass* checknativeclass(lua_State* L, int idx)
     return classvalue(o);
 }
 
+void lua_traitneeds(lua_State* L, int idx, int n)
+{
+    api_checknelems(L, n);
+    LuauClass* trait = checknativeclass(L, idx);
+    if (!trait->istrait)
+        luaG_runerror(L, "lua_traitneeds expects a trait, but '%s' is a class; use lua_implementtraits", getstr(trait->name));
+    if (trait->listedneeds || !ttisnil(luaH_getstr(trait->memberstooffset, luaS_newliteral(L, "__needs"))))
+        luaG_runerror(L, "trait '%s' already says what it needs", getstr(trait->name));
+    if (trait->traitcopies != LUAR_TRAITCOPIES_PENDING)
+        luaG_runerror(L, "call lua_traitneeds on trait '%s' before anything implements or needs it", getstr(trait->name));
+
+    for (int i = 0; i < n; i++)
+    {
+        const TValue* needed = L->top - n + i;
+        if (!ttisclass(needed) || !classvalue(needed)->istrait)
+            luaG_runerror(L, "trait '%s' can only need traits, but got %s", getstr(trait->name), luaT_objtypename(L, needed));
+    }
+    luaR_setneeds(L, trait, n);
+}
+
 void lua_setmemberdefault(lua_State* L, int idx, const char* name)
 {
     api_checknelems(L, 1);
@@ -2565,6 +2782,7 @@ void lua_setqualified(lua_State* L, int idx, int traitidx, const char* name)
 
 void lua_getqualified(lua_State* L, int idx, int traitidx, const char* name)
 {
+    ensure_stack(L, 1);
     luaC_threadbarrier(L);
     TString* key = luaS_new(L, name);
     luaR_getqualified(L, L->top, index2addr(L, idx), index2addr(L, traitidx), key);
@@ -2611,6 +2829,7 @@ int lua_getfieldinfo(lua_State* L, int idx, int slot)
     if (!name)
         return -1;
 
+    ensure_stack(L, 1);
     luaC_threadbarrier(L);
     setsvalue(L, L->top, name);
     api_incr_top(L);
@@ -2628,6 +2847,7 @@ int lua_getfieldinfo(lua_State* L, int idx, int slot)
 
 int lua_getfieldslot(lua_State* L, int idx, int slot)
 {
+    ensure_stack(L, 1);
     const TValue* value = objectfieldslot(L, idx, slot);
     luaC_threadbarrier(L);
     setobj2s(L, L->top, value);
@@ -2777,7 +2997,8 @@ int lua_cstacklimit(lua_State* L)
 
 void lua_cstackreserve(lua_State* L, int n)
 {
-    api_check(L, n >= 0);
+    if (n < 0)
+        luaG_runerror(L, "lua_cstackreserve can't reserve %d C stack levels", n);
     if (n >= LUAI_MAXCCALLS - int(L->nCcalls))
         luaG_runerror(L, "C stack overflow");
     L->nCcalls = (unsigned short)(L->nCcalls + n);
@@ -2785,7 +3006,10 @@ void lua_cstackreserve(lua_State* L, int n)
 
 void lua_cstackrelease(lua_State* L, int n)
 {
-    api_check(L, n >= 0 && int(L->nCcalls) - n >= int(L->baseCcalls));
+    // nCcalls is unsigned, so releasing what nobody reserved would wrap it and turn off the C stack limit
+    bool reserved = n >= 0 && int(L->nCcalls) - n >= int(L->baseCcalls);
+    if (!reserved)
+        luaG_runerror(L, "lua_cstackrelease can't release %d C stack levels: more than the %d in use", n, int(L->nCcalls) - int(L->baseCcalls));
     L->nCcalls = (unsigned short)(L->nCcalls - n);
 }
 

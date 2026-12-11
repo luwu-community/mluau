@@ -12,8 +12,11 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "LuauIntegerType2",
     "LuwuExternallyManagedBuffers",
     "LuwuExternalString",
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     "LuwuClasses",
+    // traits, which native traits (`create_native_trait`) and the `ast` and `serialization` libraries need
+    #[cfg(feature = "luwu")]
+    "LuwuTraits",
     #[cfg(feature = "none-primitive")]
     "LuwuNonePrimitive",
     "LuwuFatCClosure",
@@ -34,31 +37,47 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "DebugLuwuBufferComparison",
     // destructuring; positional patterns `.(a, b)` compile to LOP_GETPOSITIONAL only with it on
     "LuwuDestructuring",
+    // the runtime `types` library: the values `v.type` gives for primitive types
+    #[cfg(feature = "luwu")]
+    "DebugLuwuRuntimeTypesLibrary",
+    // `debug.fflags`, which lists the boolean fast flags
+    #[cfg(feature = "luwu")]
+    "DebugLuwuFFlagsReflection",
+    // the Analysis C API (luwu_analysis_*), which gives no checker without it
+    #[cfg(feature = "luwu-analysis")]
+    "DebugLuwuRuntimeAnalysis",
     // the `collections` library; it also needs LuwuClasses and LuwuNonePrimitive, and stays closed without them
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     "DebugLuwuBuiltinClasses",
+    "DebugLuwuAstLibrary",
     // the `bundle` library and `.(a, b)` values; it also needs LuwuClasses
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     "DebugLuwuBundles",
-    // `try` expressions, which give a `collections.result`
-    #[cfg(feature = "luwu-classes")]
+    // `try` expressions, which give an `Ok` or `Err`
+    #[cfg(feature = "luwu")]
     "DebugLuwuTryExpressions",
     // the `?` ok operators (`a ? b`, `x ?= v`, `x?.y`) and `__ok`
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     "DebugLuwuOkOperators",
     // integer literals (`7int`, `255u8`), the `integer` library and the `Error` variants it raises; it needs LuwuClasses
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     "DebugLuwuIntegers",
     // the `serialization` library; it also needs LuwuClasses and LuwuTraits, and stays closed without them
-    #[cfg(feature = "luwu-classes")]
-    "DebugLuwuSerialization"
+    #[cfg(feature = "luwu")]
+    "DebugLuwuSerialization",
+    // member types declared in a class or trait (`type Resolution = ...` in a class body)
+    #[cfg(feature = "luwu")]
+    "DebugLuwuNestedDeclarations",
+    // `symbol` declarations and the symbol values `Some` and `Ok` become
+    #[cfg(feature = "luwu")]
+    "DebugLuwuSymbols"
 ];
 
 pub static RESTRICTED_FFLAGS: &[&str] = &[
     "LuauIntegerType2",
     "LuwuExternallyManagedBuffers",
     "LuwuExternalString",
-    // luwu-classes
+    // the `luwu` feature
     "LuwuClasses",
     // none primitive
     "LuwuNonePrimitive",
@@ -138,14 +157,41 @@ impl Lua {
         let require = self.create_require_function(require::TextRequirer::new())?;
         self.globals().raw_set("require", require)?;
 
+        // `luaopen_base` makes `none` a global, which only Luwu scripts get. Without the `luwu` feature the embedder
+        // exposes it if its scripts should name it.
+        #[cfg(all(feature = "none-primitive", not(feature = "luwu")))]
+        globals.raw_set("none", crate::Value::Nil)?;
+
         // Register the `class` global table when the user-defined-classes runtime fastflag is
         // enabled, mirroring what Luau's own `luaL_openlibs` does internally when that flag is on.
 
-        // Register the `class` library if the luwu-classes feature is enabled
+        // The runtime `types` library (DebugLuwuRuntimeTypesLibrary, enabled above). It opens before the libraries that add
+        // their types to it. The `luwu-analysis` feature is what will add the checker's functions to it.
+        #[cfg(feature = "luwu")]
+        {
+            let lua = self.lock();
+            let state = lua.state();
+            protect_lua!(state, 0, 0, |state| {
+                ffi::luaL_requiref(state, ffi::LUA_TYPESLIBNAME, ffi::luaopen_types, 1)
+            })?;
+        }
+
+        // `types.register`, `types.analyze` and the queries, over a checker the state owns (DebugLuwuRuntimeAnalysis,
+        // enabled above)
+        #[cfg(all(feature = "luwu", feature = "luwu-analysis"))]
+        {
+            let lua = self.lock();
+            let state = lua.state();
+            protect_lua!(state, 0, 0, |state| {
+                ffi::luwu_analysis_extendtypes(state);
+            })?;
+        }
+
+        // Register the `class` library if the `luwu` feature is enabled
         // we know LuwuClasses is enabled because
         // - we just enabled it right above
-        // - it not allowed to be disabled while luwu-classes is active
-        #[cfg(feature = "luwu-classes")]
+        // - it not allowed to be disabled while the `luwu` feature is active
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
@@ -156,7 +202,7 @@ impl Lua {
 
         // The `collections` library of builtin classes (DebugLuwuBuiltinClasses, enabled above). It needs classes and
         // the `none` primitive, which is the empty option.
-        #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
@@ -166,7 +212,7 @@ impl Lua {
         }
 
         // The `bundle` library, which `.(a, b)` values build their bundles with (DebugLuwuBundles, enabled above)
-        #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
@@ -177,7 +223,7 @@ impl Lua {
 
         // Options and results: the `Ok`, `Err` and `Some` classes and `None` as globals, which `try` builds its results
         // from (DebugLuwuTryExpressions, enabled above). They need classes and the `none` primitive.
-        #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
@@ -188,7 +234,7 @@ impl Lua {
 
         // The `integer` library (DebugLuwuIntegers, enabled above). `integer.Mode` is a builtin class, and
         // `integer.suffixes` is a bundle when the bundle library is open, so it opens after bundles and results.
-        #[cfg(feature = "luwu-classes")]
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
@@ -197,25 +243,25 @@ impl Lua {
             })?;
         }
 
-        // The `luwon` library reads and writes `.luwon` data files. luwu's `luaL_openlibs` doesn't open it, since the
-        // VM doesn't link the parser it needs.
-        #[cfg(feature = "luwu-classes")]
-        {
-            let lua = self.lock();
-            let state = lua.state();
-            protect_lua!(state, 0, 0, |state| {
-                ffi::luaL_requiref(state, ffi::LUA_LUWONLIBNAME, ffi::luaopen_luwon, 1)
-            })?;
-        }
-
-        // The `serialization` library (DebugLuwuSerialization, enabled above). luwu's `luaopen_require` opens it, and
-        // mluau builds its own `require` instead.
-        #[cfg(feature = "luwu-classes")]
+        // The `serialization` library (DebugLuwuSerialization, enabled above) reads and writes JSON and Luwon. luwu's
+        // `luaopen_require` opens it, but mluau builds its own `require`.
+        #[cfg(feature = "luwu")]
         {
             let lua = self.lock();
             let state = lua.state();
             protect_lua!(state, 0, 0, |state| {
                 ffi::lua_pop(state, ffi::luaopen_serialization(state));
+            })?;
+        }
+
+        // The `ast` library (DebugLuwuAstLibrary, enabled above). It needs the class, collections and result libraries,
+        // so it opens after them.
+        #[cfg(feature = "luwu")]
+        {
+            let lua = self.lock();
+            let state = lua.state();
+            protect_lua!(state, 0, 0, |state| {
+                ffi::lua_pop(state, ffi::luaopen_ast(state));
             })?;
         }
 

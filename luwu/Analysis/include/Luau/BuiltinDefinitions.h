@@ -5,6 +5,8 @@
 #include "Luau/Type.h"
 
 #include <optional>
+#include <string_view>
+#include <vector>
 
 namespace Luau
 {
@@ -215,11 +217,21 @@ std::string getErrorDefinitionSource();
 bool serializationLibraryEnabled(SolverMode solver);
 // Luwu Serialization (rfcs/serialization.md): the `serialization` library's declarations, a builtin module of its own
 std::string getSerializationDefinitionSource();
+
+// Luwu builtin classes: the fast flags still off that the builtin library or library member `name` (`collections`,
+// `collections.Text`) needs, so an error can name them. Empty when it's on or isn't gated.
+std::vector<const char*> disabledBuiltinFlags(std::string_view name);
+
 // Luwu collections: whether Analysis has the `collections` library: the flags the VM opens it with
 // (luaL_openlibs), and LuwuDeclareStatements, which parses its declarations
 bool collectionsLibraryEnabled();
 // Luwu collections: the library's declarations, a definition file of its own (see registerBuiltinGlobals)
 std::string getCollectionsDefinitionSource();
+// Luwu ast library: whether Analysis has the `ast` library. Its lists are VecDeques and `ast.parse` gives a Result, so
+// it needs the collections and the result library.
+bool astLibraryEnabled();
+// Luwu ast library: the library's declarations, generated from Ast/schema (AstDefinitions.gen.cpp)
+std::string getAstDefinitionSource();
 
 // Luwu Traits (rfcs/classes/traits.md): whether the `class` library's declarations can be a builtin module that declares
 // its trait `Opaque`: LuwuDeclareStatements parses `trait type`, and only the new solver checks it
@@ -247,6 +259,18 @@ std::optional<std::string> fixedElementContainerName(TypeArena* arena, const Sco
 // its values: "options" for `Some`, "results" for `Ok` and `Err`. A Vec or VecDeque of an enum takes all of its variants.
 // nullopt for any other type. `scope` is any scope of the module.
 std::optional<std::string> builtinEnumPlural(const Scope* scope, TypeId ty);
+
+// Luwu try expressions: the builtin variant class `Some`, `Ok` or `Err` an object belongs to, and the type of the value it
+// holds when `ty` is an instantiation (`ConfigFileAliases?` for `Ok<ConfigFileAliases?>`)
+struct BuiltinVariant
+{
+    const char* name;
+    std::optional<TypeId> value;
+};
+
+// Luwu try expressions: the builtin variant of type `ty`, or nullopt for any other type. `scope` is any scope of the
+// module.
+std::optional<BuiltinVariant> builtinVariant(const Scope* scope, TypeId ty);
 
 // Luwu bundles: the most values a bundle with a class of its size holds (LUWU_BUNDLE_FIXED_MAX in the VM). Larger
 // bundles share the class `BigBundle`.
@@ -288,6 +312,10 @@ std::string getBundleDefinitionSource();
 bool integerLibraryEnabled();
 // Luwu Integers (rfcs/integers.md): the `integer` library's declarations, a definition file of its own
 std::string getIntegerDefinitionSource();
+
+// Luwu runtime types library: `declare types` and its types (`types.PrimitiveType`, `types.Diagnostic`, ...), loaded into
+// a scope of their own whose types are imported under `types`
+std::string getTypesLibraryDefinitionSource();
 std::string getTypeFunctionDefinitionSource();
 
 void addGlobalBinding(GlobalTypes& globals, const std::string& name, TypeId ty, const std::string& packageName);

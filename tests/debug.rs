@@ -10,7 +10,9 @@ fn test_debug_format() -> Result<()> {
     // Globals
     let globals = lua.globals();
     let dump = format!("{globals:#?}");
-    assert!(dump.starts_with("{\n  _G = table:"));
+    // Keys are sorted, so the result library's `Err`, `Error`, `None`, `Ok` and `Some` come before `_G` with the `luwu` feature
+    assert!(dump.starts_with("{\n  "));
+    assert!(dump.contains("\n  _G = table:"));
 
     // TODO: Other cases
 

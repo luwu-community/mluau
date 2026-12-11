@@ -647,7 +647,7 @@ PendingExpansionType::PendingExpansionType(
 {
 }
 
-size_t PendingExpansionType::nextIndex = 0;
+std::atomic<size_t> PendingExpansionType::nextIndex{0};
 
 FunctionType::FunctionType(TypePackId argTypes, TypePackId retTypes, std::optional<FunctionDefinition> defn, bool hasSelf)
     : definition(std::move(defn))
@@ -1389,6 +1389,33 @@ std::optional<TypeId> BundleShape::at(NotNull<BuiltinTypes> builtinTypes, size_t
     return builtinTypes->unknownType;
 }
 
+std::optional<TypeId> BundleShape::anyPosition(NotNull<TypeArena> arena) const
+{
+    std::vector<TypeId> members;
+    auto add = [&members](TypeId ty)
+    {
+        ty = follow(ty);
+        if (std::find(members.begin(), members.end(), ty) == members.end())
+            members.push_back(ty);
+    };
+
+    for (TypeId position : head)
+        add(position);
+    if (rest)
+    {
+        const VariadicTypePack* variadic = get<VariadicTypePack>(follow(*rest));
+        if (!variadic)
+            return std::nullopt;
+        add(variadic->ty);
+    }
+
+    if (members.empty())
+        return std::nullopt;
+    if (members.size() == 1)
+        return members[0];
+    return arena->addType(UnionType{std::move(members)});
+}
+
 std::optional<BundleShape> bundleShape(const ExternType* etv)
 {
     if (!isBundle(etv))
@@ -1476,6 +1503,12 @@ static bool isNominalSubclass(const ExternType* cls, const ExternType* parent)
 // visited once.
 static bool implementsTrait(const ExternType* cls, const ExternType* trait)
 {
+    // A root (`object`, `class`) is reached through `cls`'s parents. A class value implements the traits that describe
+    // class values (traitDescribesClassValues), and those traits' object types sit under `object`, which a class value
+    // never is.
+    if (!trait->root)
+        return false;
+
     // This runs on every failed nominal subtype test. Most traits need no others, so the ones `cls` implements directly
     // are checked before setting up the walk.
     bool anyNeeds = false;
@@ -1559,6 +1592,51 @@ bool isSubclass(const ExternType* cls, const ExternType* parent)
 bool isTraitLike(const ExternType* ty)
 {
     return ty->traitInfo.has_value() || !ty->traitIntersection.empty();
+}
+
+// Whether no trait in `trait`'s needs graph, `trait` included, has a member `missing` says a value lacks
+template<typename Missing>
+static bool traitDescribesValues(const ExternType* trait, Missing missing)
+{
+    // `needs` can't form a cycle, but a type can be cyclic while it's being built
+    std::vector<const ExternType*> queue{trait};
+    std::set<const ExternType*> seen{trait};
+    for (size_t i = 0; i < queue.size(); ++i)
+    {
+        const ExternType* current = queue[i];
+        if (!current || !current->traitInfo || missing(*current->traitInfo))
+            return false;
+
+        for (TypeId needed : current->implementedTraits)
+        {
+            const ExternType* neededType = get<ExternType>(follow(needed));
+            if (seen.insert(neededType).second)
+                queue.push_back(neededType);
+        }
+    }
+    return true;
+}
+
+bool traitDescribesClassValues(const ExternType* trait)
+{
+    return traitDescribesValues(
+        trait,
+        [](const ExternType::TraitInfo& info)
+        {
+            return info.needsObject;
+        }
+    );
+}
+
+bool traitDescribesTraitValues(const ExternType* trait)
+{
+    return traitDescribesValues(
+        trait,
+        [](const ExternType::TraitInfo& info)
+        {
+            return info.notOnTraitValues;
+        }
+    );
 }
 
 const Property* findNominalMember(const ExternType* type, const Name& name)

@@ -2,23 +2,31 @@
 #include "Luau/BuiltinDefinitions.h"
 #include "Luau/LuwuFlags.h"
 
+#include <algorithm>
+
+#include <algorithm>
+
 LUAU_FASTFLAG(DebugLuwuIntegers)
 LUAU_FASTFLAG(LuauIntegerType2)
 LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAG(LuwuUnicodeText)
+LUAU_FASTFLAG(DebugLuwuUnicodeText)
 LUAU_FASTFLAG(LuwuClasses)
 LUAU_FASTFLAG(LuwuTraits)
 LUAU_FASTFLAG(LuwuBufferIsFrozen)
 LUAU_FASTFLAG(DebugLuwuBufferBatched)
 LUAU_FASTFLAG(LuwuTableDiscard)
 LUAU_FASTFLAG(DebugLuwuBuiltinClasses)
+LUAU_FASTFLAG(DebugLuwuAstLibrary)
 LUAU_FASTFLAG(DebugLuwuBundles)
 LUAU_FASTFLAG(LuwuDeclareStatements)
-LUAU_FASTFLAG(DebugLuwuBufferComparison)
 LUAU_FASTFLAG(LuwuNonePrimitive)
 LUAU_FASTFLAG(DebugLuwuTryExpressions)
 LUAU_FASTFLAG(LuwuGenericNominals)
 LUAU_FASTFLAG(DebugLuwuSerialization)
+LUAU_FASTFLAG(DebugLuwuNestedDeclarations)
+LUAU_FASTFLAG(DebugLuwuBufferComparison)
+LUAU_FASTFLAG(DebugLuwuRuntimeAnalysis)
+LUAU_FASTFLAG(DebugLuwuFFlagsReflection)
 
 namespace Luau
 {
@@ -304,12 +312,6 @@ static constexpr const char* kBuiltinDefinitionBufferSrcIsFrozen = R"BUILTIN_SRC
     isfrozen: @checked (b: buffer) -> boolean,
 )BUILTIN_SRC";
 
-// Luwu buffer.order buffer.equals (rfcs/buffer-comparison.md):
-static constexpr const char* kBuiltinDefinitionBufferSrcComparison = R"BUILTIN_SRC(
-    order: @checked (b1: buffer, b2: buffer, offset1: number?, offset2: number?, count: number?) -> "less" | "same" | "greater",
-    equals: @checked (b1: buffer, b2: buffer, offset1: number?, offset2: number?, count: number?) -> boolean,
-)BUILTIN_SRC";
-
 // Luwu Batched Buffer Read/Write (rfcs/buffer-batched.md): `unpack*` returns `...number`, `pack*` takes the batch as
 // trailing `...number` arguments. The declared open pack is what a variable batch size gets; when the size is a
 // number literal, MagicUnpack (BuiltinDefinitions.cpp) narrows the return to exactly that many numbers.
@@ -330,6 +332,12 @@ static constexpr const char* kBuiltinDefinitionBufferSrcBatched = R"BUILTIN_SRC(
     packu32: @checked (b: buffer, offset: number, ...number) -> (),
     packf32: @checked (b: buffer, offset: number, ...number) -> (),
     packf64: @checked (b: buffer, offset: number, ...number) -> (),
+)BUILTIN_SRC";
+
+// Luwu buffer.order buffer.equals (rfcs/buffer-comparison.md):
+static constexpr const char* kBuiltinDefinitionBufferSrcComparison = R"BUILTIN_SRC(
+    order: @checked (b1: buffer, b2: buffer, offset1: number?, offset2: number?, count: number?) -> "less" | "same" | "greater",
+    equals: @checked (b1: buffer, b2: buffer, offset1: number?, offset2: number?, count: number?) -> boolean,
 )BUILTIN_SRC";
 
 // Luwu Integers (rfcs/integers.md): `mode` is an `integer.Mode`, which the `integer` library's own definitions declare
@@ -453,37 +461,6 @@ declare integer: {
 }
 )BUILTIN_SRC";
 
-// Luwu object notation: the `luwon` library. Tables a file returns carry their comments and locations in a metatable
-// luwon owns; `comments` and `setcomments` read and replace them. `decode<<T>>` gives the value the type the caller
-// expects, the way a JSON decoder does: the file itself isn't checked against it. `reader` takes the classes a file may
-// construct; `decode` builds none.
-static const char* const kBuiltinDefinitionLuwonSrc = R"BUILTIN_SRC(
-
-declare luwon: {
-    decode: @checked <T>(text: string) -> T,
-    reader: @checked (classes: { unknown }) -> {
-        read classes: { [string]: unknown },
-        decode: <T>(self: unknown, text: string) -> T,
-    },
-    encode: @checked <T>(value: T) -> string,
-    comments: ((t: {}, key: string | number | boolean) -> {
-        above: { { text: string, location: { begin: vector, ["end"]: vector }? } },
-        after: { text: string, location: { begin: vector, ["end"]: vector }? }?,
-        location: { begin: vector, ["end"]: vector }?,
-        keylocation: { begin: vector, ["end"]: vector }?,
-        binding: {
-            name: string,
-            location: { begin: vector, ["end"]: vector },
-            above: { { text: string, location: { begin: vector, ["end"]: vector }? } },
-            after: { text: string, location: { begin: vector, ["end"]: vector }? }?,
-        }?,
-    }?) & ((t: {}) -> { { text: string, location: { begin: vector, ["end"]: vector }? } }?),
-    setcomments: @checked (t: {}, key: string | number | boolean, comments: { above: { string }?, after: string? }) -> (),
-    source: @checked (t: {}) -> string?,
-}
-
-)BUILTIN_SRC";
-
 static const char* kBuiltinDefinitionClassSrc = R"CLASS_SRC(
 declare class: {
     isinstance: @checked (o: unknown, c: class) -> boolean,
@@ -515,6 +492,23 @@ declare class: {
 )CLASS_SRC";
 
 static const char* kBuiltinDefinitionClassTraitsEnd = "}\n";
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): the `class` library's `parent` and `children`, which read the
+// classes and traits declared in one another. Empty without the feature.
+static std::string nestedDeclarationEntries()
+{
+    if (!FFlag::DebugLuwuNestedDeclarations)
+        return "";
+
+    return "    parent: @checked (c: class | trait) -> (class | trait)?,\n"
+           "    children: @checked (c: class | trait, include_private: boolean?) -> { class | trait },\n";
+}
+
+// The `class` library's entries with traits, without its closing brace
+static std::string classTraitsEntries()
+{
+    return kBuiltinDefinitionClassTraitsSrc + nestedDeclarationEntries();
+}
 
 // Luwu opaque values: the trait the VM builds in luaopen_class, which the `class` module exports
 static const char* kBuiltinDefinitionOpaqueSrc = R"CLASS_SRC(
@@ -576,7 +570,6 @@ class type OrderedMap<K, V>
 end
 
 class type Groups<T>
-    public function __init(self, container: Vec<T> | VecDeque<T>, size: number, fill: boolean?)
     public function __iter(self): ((Groups<T>, number?) -> (number?, ...T), Groups<T>, nil)
 end
 
@@ -622,7 +615,7 @@ class type Vec<T>
     public function absorb(self, items: {T} | Vec<T>, position: number?)
     public static function of<U>(type: unknown, ...: U): Vec<U>
     public static function presized<U>(size: number, initial: U?, type: unknown?): Vec<U>
-    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): Vec<U>
+    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>, type: unknown?): Vec<U>
     public function __len(self): number
     public function __iter(self): ((Vec<T>, number?) -> (number?, T), Vec<T>, nil)
     public function __tostring(self): string
@@ -674,7 +667,7 @@ class type VecDeque<T>
     public function absorb(self, items: {T} | VecDeque<T>, position: number?)
     public static function of<U>(type: unknown, ...: U): VecDeque<U>
     public static function presized<U>(size: number, initial: U?, type: unknown?): VecDeque<U>
-    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): VecDeque<U>
+    public static function from<U>(items: {U} | Vec<U> | VecDeque<U>, type: unknown?): VecDeque<U>
     public function __len(self): number
     public function __iter(self): ((VecDeque<T>, number?) -> (number?, T), VecDeque<T>, nil)
     public function __tostring(self): string
@@ -685,26 +678,6 @@ declare collections: {
     OrderedMap: class<OrderedMap>,
     Vec: class<Vec>,
     VecDeque: class<VecDeque>,
-    Groups: class<Groups>,
-}
-
-declare extern type PrimitiveType with
-end
-
-declare types: {
-    read boolean: PrimitiveType,
-    read lightuserdata: PrimitiveType,
-    read number: PrimitiveType,
-    read vector: PrimitiveType,
-    read string: PrimitiveType,
-    read table: PrimitiveType,
-    read ["function"]: PrimitiveType,
-    read userdata: PrimitiveType,
-    read thread: PrimitiveType,
-    read buffer: PrimitiveType,
-    read ["class"]: PrimitiveType,
-    read option: PrimitiveType,
-    read result: PrimitiveType,
 }
 )BUILTIN_SRC";
 
@@ -952,6 +925,143 @@ declare Error: {
 )BUILTIN_SRC";
 
 
+// Luwu runtime types library: `types` at runtime, loaded as the library's own scope (getTypesLibraryDefinitionSource), so
+// its types are `types.PrimitiveType` and the like instead of globals. Type functions get the other `types`
+// (kBuiltinDefinitionTypesLibSrc).
+static constexpr const char* kBuiltinDefinitionRuntimeTypesSrc = R"BUILTIN_SRC(
+
+declare extern type PrimitiveType with
+end
+
+declare types: {
+    read boolean: PrimitiveType,
+    read lightuserdata: PrimitiveType,
+    read number: PrimitiveType,
+    read vector: PrimitiveType,
+    read string: PrimitiveType,
+    read table: PrimitiveType,
+    read ["function"]: PrimitiveType,
+    read userdata: PrimitiveType,
+    read thread: PrimitiveType,
+    read buffer: PrimitiveType,
+    read ["class"]: PrimitiveType,
+}
+)BUILTIN_SRC";
+
+// Luwu runtime types library: the types of `types.register`, `types.analyze` and the queries, which a host with Analysis
+// adds (luwu_analysis_extendtypes), named as `types.Diagnostic` and the like. Positions are one-based.
+static constexpr const char* kBuiltinDefinitionRuntimeAnalysisSrc = R"BUILTIN_SRC(
+
+export type Note = {
+    module: string,
+    message: string,
+    line: number,
+    column: number,
+    endline: number,
+    endcolumn: number,
+}
+
+export type SyntaxError = {
+    kind: "SyntaxError",
+    module: string,
+    message: string,
+    line: number,
+    column: number,
+    endline: number,
+    endcolumn: number,
+    notes: { Note },
+}
+
+export type TypeError = {
+    kind: "TypeError",
+    --- "TypeError", "RequireError", "ReadError", "ConfigError", "TimeLimit", "InternalCompilerError" and the like
+    code: string,
+    module: string,
+    message: string,
+    line: number,
+    column: number,
+    endline: number,
+    endcolumn: number,
+    notes: { Note },
+}
+
+export type Lint = {
+    kind: "Lint",
+    --- The lint's name ("LocalUnused")
+    name: string,
+    severity: "warning" | "error",
+    module: string,
+    message: string,
+    line: number,
+    column: number,
+    endline: number,
+    endcolumn: number,
+    notes: { Note },
+}
+
+export type Diagnostic = SyntaxError | TypeError | Lint
+
+--- A module to register: its module path has no extension, and `language` defaults to "luwu". A nil `src` removes it.
+export type Module = {
+    kind: "Module",
+    path: string,
+    src: string?,
+    language: ("luwu" | "luau" | "lua")?,
+}
+
+--- A config to register at its directory's module path, then `.config` (`src/.config`). A nil `src` removes it.
+export type Config = {
+    kind: "Config",
+    path: string,
+    src: string?,
+    schema: ".luaurc" | ".config.luau",
+}
+
+--- Definitions (`declare` statements) every module sees, shown under `@namespace`. `language` defaults to "luwu".
+export type Definitions = {
+    kind: "Definitions",
+    namespace: string,
+    src: string,
+    language: ("luwu" | "luau" | "lua")?,
+}
+
+export type Registration = Module | Config | Definitions
+
+export type AnalyzeOptions = {
+    --- The longest one module's check may take, in seconds
+    moduletimelimit: number?,
+    --- Fast flags to check with, by name (`debug.fflags()` lists them). They're set only while the analysis runs.
+    fflags: { [string]: boolean }?,
+    --- The preset whose flags the analysis turns on, `"recommended"` when left out. Flags the runtime has on stay on.
+    fflagpreset: ("fixes" | "recommended" | "new" | "workinprogress")?,
+}
+
+export type Completion = {
+    label: string,
+    kind: "property" | "binding" | "keyword" | "string" | "type" | "module" | "generatedfunction" | "requirepath" | "hotcomment",
+    match: "anytype" | "expectedtype" | "expectedcall",
+    deprecated: boolean,
+    type: string?,
+    inserttext: string?,
+}
+)BUILTIN_SRC";
+
+// Adds `fields` to the table a `declare` statement's source declares, before its closing brace
+static void addDeclaredFields(std::string& declaration, const char* fields)
+{
+    size_t end = declaration.rfind("}");
+    LUAU_ASSERT(end != std::string::npos);
+    declaration.insert(end, fields);
+}
+
+// The fields of `types` that luwu_analysis_extendtypes adds
+static constexpr const char* kBuiltinDefinitionRuntimeAnalysisFields = R"BUILTIN_SRC(    register: (records: { Registration }) -> { string }?,
+    analyze: (path: string, options: AnalyzeOptions?) -> (boolean, { Diagnostic }?),
+    at: (path: string, line: number, column: number) -> string?,
+    completions: (path: string, line: number, column: number) -> { Completion },
+    modules: () -> { string },
+)BUILTIN_SRC";
+
 std::string getBuiltinDefinitionSource(bool classLibraryModule)
 {
     std::string result = kBuiltinDefinitionBaseSrc;
@@ -971,45 +1081,27 @@ std::string getBuiltinDefinitionSource(bool classLibraryModule)
     }
     result += tableSrc;
 
-    result += kBuiltinDefinitionDebugSrc;
+    std::string debugSrc = kBuiltinDefinitionDebugSrc;
+    // Luwu: the fast flags, which `types.analyze`'s `fflags` option takes
+    if (FFlag::DebugLuwuFFlagsReflection)
+        addDeclaredFields(debugSrc, "    fflags: (which: (\"all\" | \"enabled\" | \"disabled\")?) -> { string },\n");
+    result += debugSrc;
     result += kBuiltinDefinitionUtf8SrcCore;
-    if (FFlag::LuwuUnicodeText)
+    if (FFlag::DebugLuwuUnicodeText)
         result += kBuiltinDefinitionUtf8SrcUnicode;
     result += kBuiltinDefinitionUtf8SrcClose;
     result += kBuiltinDefinitionBufferSrcCore;
     if (FFlag::LuwuBufferIsFrozen)
         result += kBuiltinDefinitionBufferSrcIsFrozen;
-    if (FFlag::DebugLuwuBufferComparison)
-        result += kBuiltinDefinitionBufferSrcComparison;
     if (FFlag::DebugLuwuBufferBatched)
         result += kBuiltinDefinitionBufferSrcBatched;
+    if (FFlag::DebugLuwuBufferComparison)
+        result += kBuiltinDefinitionBufferSrcComparison;
     if (integerLibraryEnabled())
         result += kBuiltinDefinitionBufferSrcIntegers;
     result += kBuiltinDefinitionBufferSrcClose;
 
     result += kBuiltinDefinitionVectorSrc;
-    // Luwu object notation: `luwon.tagged` is a class, and the `class` type only exists with classes on
-    std::string luwonSrc = kBuiltinDefinitionLuwonSrc;
-    if (FFlag::LuwuClasses)
-    {
-        const std::string sourceEntry = "    source: @checked (t: {}) -> string?,\n";
-        size_t sourcePos = luwonSrc.find(sourceEntry);
-        if (sourcePos != std::string::npos)
-            luwonSrc.insert(sourcePos + sourceEntry.size(), "    tagged: class,\n");
-
-        // Luwu Traits (rfcs/classes/traits.md): `luwon.data` is a trait
-        if (FFlag::LuwuTraits && sourcePos != std::string::npos)
-            luwonSrc.insert(sourcePos + sourceEntry.size(), "    data: trait,\n");
-
-        // A reader holds classes
-        const std::string readerEntry = "    reader: @checked (classes: { unknown }) -> {\n        read classes: { [string]: unknown },";
-        size_t readerPos = luwonSrc.find(readerEntry);
-        if (readerPos != std::string::npos)
-            luwonSrc.replace(
-                readerPos, readerEntry.size(), "    reader: @checked (classes: { class }) -> {\n        read classes: { [string]: class },"
-            );
-    }
-    result += luwonSrc;
 
 
     bool classes = FFlag::LuwuClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass;
@@ -1018,7 +1110,7 @@ std::string getBuiltinDefinitionSource(bool classLibraryModule)
         // with traits, the library is a builtin module (getClassDefinitionSource)
         if (!classLibraryModule)
         {
-            result += FFlag::LuwuTraits ? kBuiltinDefinitionClassTraitsSrc : kBuiltinDefinitionClassSrc;
+            result += FFlag::LuwuTraits ? classTraitsEntries() : std::string(kBuiltinDefinitionClassSrc);
             if (luauClassCompat())
                 result += kBuiltinDefinitionClassSrcClassof;
             result += kBuiltinDefinitionClassSrcClose;
@@ -1040,6 +1132,23 @@ std::string getBuiltinDefinitionSource(bool classLibraryModule)
     return result;
 }
 
+std::string getTypesLibraryDefinitionSource()
+{
+    std::string result;
+    std::string runtimeTypes = kBuiltinDefinitionRuntimeTypesSrc;
+    if (FFlag::DebugLuwuRuntimeAnalysis)
+    {
+        result += kBuiltinDefinitionRuntimeAnalysisSrc;
+        addDeclaredFields(runtimeTypes, kBuiltinDefinitionRuntimeAnalysisFields);
+    }
+
+    // Luwu try expressions: the collections library adds the types of containers of options and of results
+    if (FFlag::LuwuClasses && FFlag::DebugLuwuBuiltinClasses && FFlag::DebugLuwuTryExpressions)
+        addDeclaredFields(runtimeTypes, "    read option: PrimitiveType,\n    read result: PrimitiveType,\n");
+
+    return result + runtimeTypes;
+}
+
 // Luwu Serialization (rfcs/serialization.md): the `serialization` library (Serialization/src/Serialization.cpp). Its traits
 // are native ones the library builds, and their types are the module's exports.
 static const char* kBuiltinDefinitionSerializationSrc = R"BUILTIN_SRC(
@@ -1048,6 +1157,9 @@ export type JsonWrite = {
     pretty: boolean?,
     --- Objects' keys in byte order instead of the table's
     sorted: boolean?,
+    --- Write what decoding needs to build every value back: classes' tags and `collections`' data structures as
+    --- themselves. A class's `serialize` sees it too. Off by default.
+    lossless: boolean?,
 }
 
 --- How a format writes a class's fields
@@ -1056,14 +1168,38 @@ export type FieldConfig = {
     rename: { [string]: string }?,
     --- Fields that aren't written
     skip: { string }?,
-    --- The tag the class is written with and recognized by when decoding, or `true` for the class's name
-    tag: (string | true)?,
 }
 
 export type JsonRead = {
-    --- The classes the decode builds from the maps they recognize
-    classes: { read class }?,
+    --- The classes the decode builds from the maps they recognize, and the traits a container's element type can name
+    classes: { read class | trait }?,
 }
+
+export type LuwonWrite = {
+    --- false writes a table or object the value holds in several places in full in each place, instead of once as a const
+    consts: boolean?,
+    --- false writes classes and `collections`' data structures as the plain data they hold, for a reader that doesn't
+    --- need them back. A class's `serialize` sees it too. On by default.
+    lossless: boolean?,
+}
+
+export type LuwonRead = {
+    --- The classes the decode builds from the calls that name their tags and from the maps they recognize, and the traits a
+    --- container's element type can name
+    classes: { read class | trait }?,
+}
+
+--- The comments on an item of a table: the lines right above it, and the comment after it on its last line. Each keeps the
+--- delimiters its text wrote it with; a format writes one from another format, or one without delimiters, in its own syntax.
+export type ItemComments = {
+    above: { string },
+    after: string?,
+}
+
+--- A call in Luwon text that no class was given for, which writes back as the same call
+class type Tagged(public name: string, public args: { unknown })
+    public function __tostring(self): string
+end
 
 trait type Codec
 end
@@ -1071,6 +1207,15 @@ end
 --- Nested text formats, whose engine walks the text inside out and hands a cursor to each class's `detect` and
 --- `deserialize`
 trait type TreeParser needs Codec
+end
+
+--- Nested text formats that keep comments. Decoding gives each table whose items have comments a metatable holding them,
+--- and encoding writes them back, from any format that keeps them.
+trait type Commented needs TreeParser
+    --- The comments of `t[key]`, or nil when it has none
+    inherit(traits) function comments(t: {}, key: string | number | boolean): ItemComments?
+    --- Replaces the comments of `t[key]`. A text without `--`, `//` or a block comment's delimiters becomes a line comment.
+    inherit(traits) function setcomments(t: {}, key: string | number | boolean, comments: { above: { string }?, after: string? })
 end
 
 --- A view of a decoded value, which the objects inside it are built in already. A `detect` or `deserialize` function
@@ -1111,21 +1256,46 @@ trait type Writer
 end
 
 $JSON_FORMATS
+--- Luwu's data notation: a static subset of Luwu, read without running it
+trait type Luwon needs Commented
+    --- A data file returning `value`, with the comments its tables carry. A table or object the value holds in several
+    --- places is written once, as a const, and a table decoded from a file keeps its consts and declarations.
+    own function encode(value: unknown, options: LuwonWrite?): string
+    --- The value a data file returns. A call builds the class in `options.classes` whose tag it names, or a `Tagged`.
+    --- Tables that have comments carry them.
+    own function decode(text: string | buffer, options: LuwonRead?): unknown
+    --- How an object is written. The default writes a call to its tag: its primary constructor's arguments, or a table of
+    --- its fields, private ones included.
+    scoped function serialize(self, options: LuwonWrite, out: Writer)
+    --- How an object is built from the value `input` is at: a call's one argument, an array of its arguments, or a map
+    scoped function deserialize(Self, options: LuwonRead?, input: Cursor): Self
+    --- The object the text returns
+    scoped function decode(Self, text: string | buffer, options: LuwonRead?): Self
+    --- Whether the value `input` is at is one of the class's objects, for a map no call names
+    scoped static function detect(input: Cursor): boolean
+    --- How the default `serialize` writes the class's fields. Called once per class.
+    scoped static function config(): FieldConfig
+end
+
 declare serialization: {
     Codec: trait<Codec>,
     TreeParser: trait<TreeParser>,
+    Commented: trait<Commented>,
     Cursor: class<Cursor>,
     Json: trait<Json>,
     Jsonc: trait<Jsonc>,
+    Luwon: trait<Luwon>,
+    Tagged: class<Tagged>,
     Writer: trait<Writer>,
     array: <T>(t: { T }?) -> { T },
 }
 )BUILTIN_SRC";
 
+
 // Luwu Serialization (rfcs/serialization.md): `Json` and `Jsonc`, which share a codec. $NAME is the trait, and $READS says
 // what its decode reads.
 static const char* kBuiltinDefinitionJsonFormatSrc = R"BUILTIN_SRC(
-trait type $NAME needs TreeParser
+trait type $NAME needs $NEEDS
     --- The JSON text of `value`. An empty table is an object unless `serialization.array` marked it.
     own function encode(value: unknown, options: JsonWrite?): string
     --- $READS `null` is `none`, and an empty array remembers it's an array.
@@ -1154,7 +1324,9 @@ static std::string replaceAll(std::string text, const std::string& key, const st
 std::string getSerializationDefinitionSource()
 {
     std::string json = replaceAll(replaceAll(kBuiltinDefinitionJsonFormatSrc, "$NAME", "Json"), "$READS", "The value JSON text holds. Comments and trailing commas are errors; `Jsonc` reads them.");
-    std::string jsonc = replaceAll(replaceAll(kBuiltinDefinitionJsonFormatSrc, "$NAME", "Jsonc"), "$READS", "The value JSONC text holds: JSON with comments and trailing commas.");
+    json = replaceAll(json, "$NEEDS", "TreeParser");
+    std::string jsonc = replaceAll(replaceAll(kBuiltinDefinitionJsonFormatSrc, "$NAME", "Jsonc"), "$READS", "The value JSONC text holds: JSON with comments and trailing commas. Tables that have comments carry them.");
+    jsonc = replaceAll(jsonc, "$NEEDS", "Commented");
     return replaceAll(kBuiltinDefinitionSerializationSrc, "$JSON_FORMATS", json + jsonc);
 }
 
@@ -1279,12 +1451,6 @@ declare bundle: {
 }
 )BUILTIN_SRC";
 
-bool integerLibraryEnabled()
-{
-    return FFlag::LuauIntegerType2 && FFlag::DebugLuwuIntegers && FFlag::LuwuClasses && FFlag::LuwuGenericNominals &&
-           FFlag::LuwuDeclareStatements;
-}
-
 std::string getIntegerDefinitionSource()
 {
     // `integer.tonumber` gives a `Result` and the error hints name `Error` variants, which only the try expressions'
@@ -1330,14 +1496,74 @@ std::string getBundleDefinitionSource()
     return kBuiltinDefinitionBundleSrc;
 }
 
+// Luwu builtin classes: the flags each gated builtin turns on with
+using BuiltinGate = std::initializer_list<const FValue<bool>*>;
+static const BuiltinGate kCollectionsGate = {&FFlag::LuwuClasses, &FFlag::LuwuTraits, &FFlag::DebugLuwuBuiltinClasses, &FFlag::LuwuDeclareStatements};
+static const BuiltinGate kBundleGate = {&FFlag::LuwuClasses, &FFlag::DebugLuwuBundles, &FFlag::LuwuDeclareStatements};
+// Luwu Integers (rfcs/integers.md)
+static const BuiltinGate kIntegerGate =
+    {&FFlag::LuauIntegerType2, &FFlag::DebugLuwuIntegers, &FFlag::LuwuClasses, &FFlag::LuwuGenericNominals, &FFlag::LuwuDeclareStatements};
+
+static bool allOn(BuiltinGate gate)
+{
+    return std::all_of(gate.begin(), gate.end(), [](const FValue<bool>* flag) { return flag->value; });
+}
+
+static void appendOff(std::vector<const char*>& off, BuiltinGate gate)
+{
+    for (const FValue<bool>* flag : gate)
+    {
+        bool listed = std::find(off.begin(), off.end(), flag->name) != off.end();
+        if (!flag->value && !listed)
+            off.push_back(flag->name);
+    }
+}
+
+std::vector<const char*> disabledBuiltinFlags(std::string_view name)
+{
+    std::vector<const char*> off;
+    if (name == "collections")
+        appendOff(off, kCollectionsGate);
+    else if (name == "bundle")
+        appendOff(off, kBundleGate);
+    else if (name == "integer")
+        appendOff(off, kIntegerGate);
+    else if (name == "collections.Text")
+    {
+        // Luwu Text: `Text` is built on the `u8` integers and Unicode text
+        appendOff(off, kCollectionsGate);
+        appendOff(off, kIntegerGate);
+        appendOff(off, {&FFlag::DebugLuwuUnicodeText});
+    }
+    return off;
+}
+
 bool collectionsLibraryEnabled()
 {
-    return FFlag::LuwuClasses && FFlag::LuwuTraits && FFlag::DebugLuwuBuiltinClasses && FFlag::LuwuDeclareStatements;
+    return allOn(kCollectionsGate);
+}
+
+// Generated from Ast/schema (AstDefinitions.gen.cpp)
+extern const char* const kBuiltinDefinitionAstSrc;
+
+bool astLibraryEnabled()
+{
+    return collectionsLibraryEnabled() && resultLibraryEnabled() && FFlag::DebugLuwuAstLibrary;
+}
+
+std::string getAstDefinitionSource()
+{
+    return kBuiltinDefinitionAstSrc;
 }
 
 bool bundleLibraryEnabled()
 {
-    return FFlag::LuwuClasses && FFlag::DebugLuwuBundles && FFlag::LuwuDeclareStatements;
+    return allOn(kBundleGate);
+}
+
+bool integerLibraryEnabled()
+{
+    return allOn(kIntegerGate);
 }
 
 bool classLibraryIsModule(SolverMode solver)
@@ -1350,9 +1576,9 @@ std::string getClassDefinitionSource()
 {
     std::string source = kBuiltinDefinitionOpaqueSrc;
     if (classReflectionEnabled())
-        source += std::string(kBuiltinDefinitionClassMemberSrc) + kBuiltinDefinitionClassReflectionSrc;
+        source += std::string(kBuiltinDefinitionClassMemberSrc) + kBuiltinDefinitionClassReflectionSrc + nestedDeclarationEntries();
     else
-        source += kBuiltinDefinitionClassTraitsSrc;
+        source += classTraitsEntries();
 
     if (luauClassCompat())
         source += kBuiltinDefinitionClassSrcClassof;
@@ -1385,7 +1611,7 @@ class type Text
     public function normalize(self, form: ("nfc" | "nfd" | "nfkc" | "nfkd")?): Text
     public function reverse(self): Text
     public function graphemes(self): () -> (number?, string)
-    public function names(self, first: number?, last: number?): () -> (number?, Text)
+    public function words(self, first: number?, last: number?, mode: ("uax29" | "name" | "ascii")?): () -> (number?, Text)
     public function bytes(self): Vec<integer<"u8">>
     public function clone(self): Text
     public function pop(self): string?
@@ -1432,9 +1658,9 @@ std::string getCollectionsDefinitionSource()
         {
             // `from` gives a string's or a buffer's bytes as `u8` integers. Since class declarations can't overload
             // methods, `from` is a static field whose intersection type holds both signatures.
-            std::string from = std::string("public static function from<U>(items: {U} | Vec<U> | VecDeque<U>): ") + container + "<U>";
-            std::string overloads = std::string("public static from: ((items: string | buffer) -> ") + container +
-                                    "<integer<\"u8\">>) & (<U>(items: {U} | Vec<U> | VecDeque<U>) -> " + container + "<U>)";
+            std::string from = std::string("public static function from<U>(items: {U} | Vec<U> | VecDeque<U>, type: unknown?): ") + container + "<U>";
+            std::string overloads = std::string("public static from: ((items: string | buffer, type: unknown?) -> ") + container +
+                                    "<integer<\"u8\">>) & (<U>(items: {U} | Vec<U> | VecDeque<U>, type: unknown?) -> " + container + "<U>)";
             size_t at = source.find(from);
             LUAU_ASSERT(at != std::string::npos);
             source.replace(at, from.size(), overloads);
@@ -1468,7 +1694,7 @@ std::string getCollectionsDefinitionSource()
     }
 
     // Luwu Text needs `u8` integers for its bytes and the Unicode text functions for its case and grapheme methods
-    if (integerLibraryEnabled() && FFlag::LuwuUnicodeText)
+    if (integerLibraryEnabled() && FFlag::DebugLuwuUnicodeText)
     {
         const std::string library = "declare collections: {\n";
         size_t at = source.find(library);

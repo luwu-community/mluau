@@ -80,6 +80,32 @@ typedef struct lua_TValue
 #define ttisclass(o) (ttype(o) == LUA_TCLASS)
 #define ttisobject(o) (ttype(o) == LUA_TOBJECT)
 
+// Luwu Symbols (rfcs/symbols.md): a symbol's `extra[0]`, from the lowest bit:
+// - bits 0-4: the payload's tag, or LUAY_PAYLOAD_ABSENT or LUAY_PAYLOAD_BOXED
+// - bits 5-8: the payload's integer mode, when the payload is an integer
+// - bits 9-31: the declaration's id, an index into global_State::symbols
+//
+// A payload that needs `extra` itself (a float vector, a light userdata, another symbol) is boxed: the symbol is a
+// LUA_TGCSYMBOL pointing at a one-slot table that holds the payload. Whether a payload is boxed depends only on its
+// tag, so a symbol value has one representation and equality never has to compare a boxed form with an unboxed one.
+
+#define LUAY_PAYLOAD_ABSENT 31
+#define LUAY_PAYLOAD_BOXED 30
+
+#define LUAY_TAG_BITS 5
+#define LUAY_MODE_BITS 4
+#define LUAY_ID_SHIFT (LUAY_TAG_BITS + LUAY_MODE_BITS)
+#define LUAY_MAX_ID ((1 << (32 - LUAY_ID_SHIFT)) - 1)
+
+static_assert(LUA_T_COUNT < LUAY_PAYLOAD_BOXED, "symbol payload tags must fit below the reserved codes");
+static_assert(IntegerMode_U64 < (1 << LUAY_MODE_BITS), "integer modes must fit in a symbol's mode bits");
+
+#define ttissymbol(o) (ttype(o) == LUA_TSYMBOL || ttype(o) == LUA_TGCSYMBOL)
+
+#define symbolid(o) check_exp(ttissymbol(o), int(unsigned((o)->extra[0]) >> LUAY_ID_SHIFT))
+#define symbolpayloadtag(o) check_exp(ttissymbol(o), int(unsigned((o)->extra[0]) & ((1 << LUAY_TAG_BITS) - 1)))
+#define symbolhaspayload(o) (symbolpayloadtag(o) != LUAY_PAYLOAD_ABSENT)
+
 // Macros to access values
 #define ttype(o) ((o)->tt)
 #define gcvalue(o) check_exp(iscollectable(o), (o)->value.gc)
@@ -105,12 +131,23 @@ typedef struct lua_TValue
 // Internal tags used by the VM
 #define LU_TAG_ITERATOR LUA_UTAG_LIMIT
 
+// The header tag of the GC object a collectable value or key points at. Only a symbol's differs from its own tag.
+template<typename T>
+inline int gcheadertag(const T* o)
+{
+    if (ttype(o) != LUA_TGCSYMBOL)
+        return ttype(o);
+
+    int tag = int(unsigned(o->extra[0]) & ((1 << LUAY_TAG_BITS) - 1));
+    return tag == LUAY_PAYLOAD_BOXED ? int(LUA_TTABLE) : tag;
+}
+
 /*
 ** for internal debug only
 */
-#define checkconsistency(obj) LUAU_ASSERT(!iscollectable(obj) || (ttype(obj) == (obj)->value.gc->gch.tt))
+#define checkconsistency(obj) LUAU_ASSERT(!iscollectable(obj) || (gcheadertag(obj) == (obj)->value.gc->gch.tt))
 
-#define checkliveness(g, obj) LUAU_ASSERT(!iscollectable(obj) || ((ttype(obj) == (obj)->value.gc->gch.tt) && !isdead(g, (obj)->value.gc)))
+#define checkliveness(g, obj) LUAU_ASSERT(!iscollectable(obj) || ((gcheadertag(obj) == (obj)->value.gc->gch.tt) && !isdead(g, (obj)->value.gc)))
 
 // Macros to set values
 #define setnilvalue(obj) ((obj)->tt = LUA_TNIL)
@@ -678,6 +715,10 @@ typedef struct LuaTable
 // every error still comes from the C method.
 typedef int (*luaR_FastMethod)(lua_State* L, struct LuauObject* self, StkId res, StkId args, int nargs);
 
+// Luwu collections: builds the entries of a container whose class builds them on first use (LuauClass::fill). It runs
+// with the container's storage kind still LUAR_STORAGE_NONE and gives it its storage (luaR_dequeinit).
+typedef void (*luaR_ContainerFill)(lua_State* L, struct LuauObject* container);
+
 typedef struct LuauClass
 {
     CommonHeader;
@@ -802,6 +843,10 @@ typedef struct LuauClass
     // functions can be read through it (the VM sets LBC_CLASSMEMBER_UNREADABLE on the others): implementing classes get copies.
     bool istrait;
 
+    // Luwu Symbols (rfcs/symbols.md): the id of a symbol class's declaration (luaY_register), whose values are symbols; -1
+    // for any other class
+    int symbolid;
+
     // Luwu Traits (rfcs/classes/traits.md): who may provide each of a trait's expected members, a LuauClassExpectTarget
     // per member offset (0 when anyone may). NULL when no member says. A trait's layout never changes, so the offsets
     // stay valid. Owned by this class; freed in luaR_freeclass.
@@ -877,6 +922,24 @@ typedef struct LuauClass
     // _RESOLVING or _RESOLVED
     uint8_t traitcopies;
 
+    // Luwu Traits (rfcs/classes/traits.md): a resolved trait has a member that needs an object, or one of the traits it
+    // needs does: a field of each object, a function only objects read or a method taking `self`. A class value that
+    // implements a trait without one implements it as a value too (luaR_valueimplements).
+    bool needsobject;
+
+    // Luwu Traits (rfcs/classes/traits.md): a resolved trait's needed traits, directly or not, as keys. NULL until it's
+    // resolved, and when it needs none.
+    struct LuaTable* needed;
+
+    // Luwu Traits (rfcs/classes/traits.md): a resolved trait, or one it needs, has a member that a trait needing it doesn't
+    // get on its value: anything but `inherit(traits)` and `own`, or a method taking `self`. A trait value that needs a
+    // trait without one implements it as a value too (luaR_valueimplements).
+    bool notontraits;
+
+    // Luwu Native Classes (rfcs/native-classes.md): the traits a native trait needs, in order, from lua_traitneeds. Read
+    // in place of a `__needs` function, which a trait statement compiles its `needs` list to. NULL for every other trait.
+    struct LuaTable* listedneeds;
+
     // Luwu Traits (rfcs/classes/traits.md): the class's version of trait members read through a trait (luaR_getqualified),
     // keyed by the trait, each a table from a member's name to its function: the class's qualified implementations
     // (`function Json.name`) and its copies of the defaults of scoped members (`scoped function name`). Until the class
@@ -912,6 +975,16 @@ typedef struct LuauClass
     // Luwu opaque values: the class and its objects are opaque (luaR_isopaque). `class.fields` raises on them, and a
     // private member read from outside raises the error a missing member gives.
     bool isopaque;
+
+    // Luwu collections: set for a class luaR_newdequeclass built, whose objects are VecDeques that can be built empty
+    // with their entries left for later. Such a container's storage kind is LUAR_STORAGE_NONE until a method, a loop or
+    // `#` first reads it, which calls this to build the entries. NULL for every other class.
+    luaR_ContainerFill fill;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the class or trait this one is declared in, set when the
+    // outer class gets it as a member (LBC_CLASSMEMBER_NESTED), for `class.parent`. NULL for a class declared at the top
+    // level. Nesting gives no private access either way.
+    struct LuauClass* outerclass;
 
 } LuauClass;
 
@@ -1001,8 +1074,8 @@ typedef struct LuauStorage
     // (luaR_slotshiftof). Native code reads it with `elementtag` and `elementenum` as one uint32.
     uint8_t slotshift;
     // The type the first value fixed (see lcollectionslib.cpp): the tag every entry has, LUAR_STORAGE_ENUM when the
-    // entries are the values of a builtin enum, or LUAR_STORAGE_INTEGER for integers. Entries tagged LUA_TOBJECT are
-    // objects of `elementclass`.
+    // entries are the values of a builtin enum, LUAR_STORAGE_INTEGER for integers, or LUAR_STORAGE_SYMBOL for symbols of
+    // the declaration `elementsymbol`. Entries tagged LUA_TOBJECT are objects of `elementclass`.
     uint8_t elementtag;
     // The builtin enum when `elementtag` is LUAR_STORAGE_ENUM, the IntegerMode when it is LUAR_STORAGE_INTEGER, and 0
     // otherwise
@@ -1016,6 +1089,9 @@ typedef struct LuauStorage
     uint8_t abandoned;
     // The memory category the block was allocated in, for the view that frees it
     uint8_t memcat;
+    // Luwu Symbols (rfcs/symbols.md): the declaration id (luaY_register) of every entry when `elementtag` is
+    // LUAR_STORAGE_SYMBOL, and -1 otherwise
+    int elementsymbol;
     struct LuauClass* elementclass;
     // `capacity` TValues, or `capacity` payloads or integers of 1 << slotshift bytes each
     TValue items[1];
@@ -1053,6 +1129,10 @@ inline uint8_t luaR_slotshiftof(IntegerMode mode)
 
 // Luwu try expressions: LuauStorage::elementtag for a builtin enum, which no value's tag matches
 #define LUAR_STORAGE_ENUM 0xff
+
+// Luwu Symbols (rfcs/symbols.md): LuauStorage::elementtag for the symbols of one declaration, which no value's tag
+// matches. A symbol is a LUA_TSYMBOL or a LUA_TGCSYMBOL depending on its payload, so the tag can't be the type.
+#define LUAR_STORAGE_SYMBOL 0xfd
 
 // Luwu collections: the slotshift of a block whose entries have the tag `tag`
 inline uint8_t luaR_slotshiftfortag(uint8_t tag)

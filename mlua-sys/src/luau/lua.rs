@@ -60,20 +60,28 @@ pub const LUA_TVECTOR: c_int = 5;
 
 #[cfg(feature = "none-primitive")]
 pub const LUA_TSYMNONE: c_int = 6;
+// Luwu Symbols: a symbol whose payload isn't a GC object, or that has none
+#[cfg(feature = "luwu")]
+pub const LUA_TSYMBOL: c_int = 7;
 
-pub const LUA_TSTRING: c_int = 7;
-pub const LUA_TTABLE: c_int = 8;
-pub const LUA_TFUNCTION: c_int = 9;
-pub const LUA_TUSERDATA: c_int = 10;
-pub const LUA_TTHREAD: c_int = 11;
-pub const LUA_TBUFFER: c_int = 12;
-#[cfg(feature = "luwu-classes")]
-pub const LUA_TCLASS: c_int = 13;
-#[cfg(feature = "luwu-classes")]
-pub const LUA_TOBJECT: c_int = 14;
+pub const LUA_TSTRING: c_int = 8;
+pub const LUA_TTABLE: c_int = 9;
+pub const LUA_TFUNCTION: c_int = 10;
+pub const LUA_TUSERDATA: c_int = 11;
+pub const LUA_TTHREAD: c_int = 12;
+pub const LUA_TBUFFER: c_int = 13;
+#[cfg(feature = "luwu")]
+pub const LUA_TCLASS: c_int = 14;
+#[cfg(feature = "luwu")]
+pub const LUA_TOBJECT: c_int = 15;
+#[cfg(feature = "luwu")]
+pub const LUA_THEAPINTEGER: c_int = 16;
+// Luwu Symbols: a symbol whose payload is a GC object
+#[cfg(feature = "luwu")]
+pub const LUA_TGCSYMBOL: c_int = 17;
 
-// Luwu native classes: a member of a class or trait `lua_newclass` or `lua_newtrait` builds
-#[cfg(feature = "luwu-classes")]
+// Luwu native classes: a member of a class or trait `lua_newclass` or `lua_newtrait` builds. mluau documents its
+// native class API without the `luwu` feature. rustdoc needs this type to resolve that API's signatures there.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct lua_ClassMember {
@@ -81,54 +89,54 @@ pub struct lua_ClassMember {
     pub flags: c_int,
 }
 
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_FIELD: c_int = 0;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_METHOD: c_int = 1 << 0;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_FUNCTION: c_int = 1 << 1;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_CONST: c_int = 1 << 2;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_PRIVATE: c_int = 1 << 3;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_FINAL: c_int = 1 << 4;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_EXPECTED: c_int = 1 << 5;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_OPTIONAL: c_int = 1 << 6;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_CLASSMETHOD: c_int = 1 << 8;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_SCOPED: c_int = 1 << 9;
 // Which values have a member: the words of `inherit(...)`. A member with none gets its kind's default placement.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_OWN: c_int = 1 << 7;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_CLASSES: c_int = 1 << 10;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_OBJECTS: c_int = 1 << 11;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_TRAITS: c_int = 1 << 12;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_STATIC: c_int = LUA_CLASSMEMBER_OWN | LUA_CLASSMEMBER_CLASSES;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSMEMBER_SHARED: c_int = LUA_CLASSMEMBER_OWN | LUA_CLASSMEMBER_CLASSES | LUA_CLASSMEMBER_OBJECTS;
 
 // lua_MemberAccess: what lua_getmemberaccess returns
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_MEMBERMISSING: c_int = 0;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_MEMBERPUBLIC: c_int = 1;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_MEMBERPRIVATE: c_int = 2;
 
 // lua_ClassDataShape: what lua_getclassdatashape returns
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSDATA_NONE: c_int = 0;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSDATA_POSITIONAL: c_int = 1;
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSDATA_TABLE: c_int = 2;
 
 pub const LUA_BLUAU: c_int = 0;
@@ -330,9 +338,9 @@ unsafe extern "C-unwind" {
     //
     // Luwu classes and traits
     //
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_newobject(L: *mut lua_State, idx: c_int);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_newclass(
         L: *mut lua_State,
         namespacename: *const c_char,
@@ -341,7 +349,7 @@ unsafe extern "C-unwind" {
         count: c_int,
         nativesize: usize,
     );
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_newtrait(
         L: *mut lua_State,
         namespacename: *const c_char,
@@ -349,55 +357,57 @@ unsafe extern "C-unwind" {
         members: *const lua_ClassMember,
         count: c_int,
     );
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
+    pub fn lua_traitneeds(L: *mut lua_State, idx: c_int, n: c_int);
+    #[cfg(feature = "luwu")]
     pub fn lua_setmemberdefault(L: *mut lua_State, idx: c_int, name: *const c_char);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_implementtraits(L: *mut lua_State, idx: c_int, n: c_int);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_setqualified(L: *mut lua_State, idx: c_int, traitidx: c_int, name: *const c_char);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_getqualified(L: *mut lua_State, idx: c_int, traitidx: c_int, name: *const c_char);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_setnativeobjectdtor(L: *mut lua_State, idx: c_int, dtor: Option<lua_Destructor>);
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_tonativeobject(L: *mut lua_State, idx: c_int) -> *mut c_void;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_isnativeobject(L: *mut lua_State, idx: c_int, namespacename: *const c_char, name: *const c_char) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_istrait(L: *mut lua_State, idx: c_int) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_getmemberaccess(L: *mut lua_State, idx: c_int, membername: *const c_char) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_ismemberconst(L: *mut lua_State, idx: c_int, membername: *const c_char) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_getclassname(L: *mut lua_State, idx: c_int) -> *const c_char;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_classof(L: *mut lua_State, idx: c_int) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_classis(L: *mut lua_State, idx: c_int, classidx: c_int) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_classimplements(L: *mut lua_State, idx: c_int, traitidx: c_int) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_ismemberfinal(L: *mut lua_State, idx: c_int, membername: *const c_char) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn lua_getclassdatashape(L: *mut lua_State, idx: c_int, hasmethods: *mut c_int) -> c_int;
 
     //
     // Luwu collections: options and results
     //
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_pushsome(L: *mut lua_State, idx: c_int);
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_pushresultok(L: *mut lua_State, idx: c_int);
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_pushresulterr(L: *mut lua_State, idx: c_int);
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_issome(L: *mut lua_State, idx: c_int) -> c_int;
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_isresultok(L: *mut lua_State, idx: c_int) -> c_int;
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_isresulterr(L: *mut lua_State, idx: c_int) -> c_int;
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn lua_getpayload(L: *mut lua_State, idx: c_int) -> c_int;
 
     //
@@ -796,6 +806,8 @@ unsafe extern "C" {
 // Functions from customization lib
 unsafe extern "C" {
     pub fn luau_setfflag(name: *const c_char, value: c_int) -> c_int;
+    pub fn luau_getfflag(name: *const c_char) -> c_int;
+    pub fn luau_setfflagpreset(preset: *const c_char) -> c_int;
     pub fn lua_getmetatablepointer(L: *mut lua_State, idx: c_int) -> *const c_void;
     pub fn lua_gcdump(
         L: *mut lua_State,

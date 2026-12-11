@@ -8,22 +8,21 @@ use crate::value::Value;
 
 /// A Luwu option (`Some(v)` or `none`), converted to and from Rust's [`Option`].
 ///
-/// `Some(v)` becomes `option.some(v)` and `None` becomes the `none` primitive (the empty option). A plain
-/// [`Option`] keeps converting `None` to `nil`.
+/// `Some(v)` becomes Luwu's `Some(v)`, even when `v` is `nil`, and `None` becomes the `none` primitive (Luwu's `None`).
+/// A plain [`Option`] keeps converting `None` to `nil`.
 ///
-/// Converting `LuwuOption(Some(v))` fails when `v` converts to `nil` or `none`, as `option.some(nil)` does in Luwu.
-/// It also fails when the state's `collections` library isn't open.
-#[cfg_attr(docsrs, doc(cfg(all(feature = "luwu-classes", feature = "none-primitive"))))]
+/// Converting `LuwuOption(Some(v))` fails when the state's result library (`luaopen_result`) isn't open.
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu")))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct LuwuOption<T>(pub Option<T>);
 
 /// A Luwu result (`Ok(v)` or `Err(e)`), converted to and from Rust's [`Result`](std::result::Result).
 ///
-/// `Ok(v)` becomes `result.ok(v)` and `Err(e)` becomes `result.err(e)`. A plain `Result` returned from a Rust function
-/// keeps raising its error instead.
+/// `Ok(v)` becomes Luwu's `Ok(v)` and `Err(e)` becomes `Err(e)`. A plain `Result` returned from a Rust function keeps
+/// raising its error instead.
 ///
-/// Converting it fails when the state's `collections` library isn't open.
-#[cfg_attr(docsrs, doc(cfg(all(feature = "luwu-classes", feature = "none-primitive"))))]
+/// Converting it fails when the state's result library (`luaopen_result`) isn't open.
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu")))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LuwuResult<T, E>(pub std::result::Result<T, E>);
 

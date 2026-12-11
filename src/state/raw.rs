@@ -614,9 +614,9 @@ impl RawLua {
 
             Value::Buffer(buf) => self.push_ref_at(&buf.0, state),
 
-            #[cfg(any(feature = "luwu-classes", doc))]
+            #[cfg(any(feature = "luwu", doc))]
             Value::Class(c) => self.push_ref_at(&c.0, state),
-            #[cfg(any(feature = "luwu-classes", doc))]
+            #[cfg(any(feature = "luwu", doc))]
             Value::Object(o) => self.push_ref_at(&o.0, state),
             Value::Other(vref) => self.push_ref_at(vref, state),
         }
@@ -699,12 +699,12 @@ impl RawLua {
                 Value::Buffer(crate::Buffer(self.new_value_ref_from(state, idx)))
             }
 
-            #[cfg(feature = "luwu-classes")]
+            #[cfg(feature = "luwu")]
             ffi::LUA_TCLASS => {
                 Value::Class(crate::Class(self.new_value_ref_from(state, idx)))
             }
 
-            #[cfg(feature = "luwu-classes")]
+            #[cfg(feature = "luwu")]
             ffi::LUA_TOBJECT => {
                 Value::Object(crate::Object(self.new_value_ref_from(state, idx)))
             }
@@ -941,8 +941,8 @@ unsafe fn load_std_libs(state: *mut ffi::lua_State, libs: StdLib) -> Result<()> 
         requiref(state, ffi::LUA_VECLIBNAME, ffi::luaopen_vector, 1)?;
     }
 
-    // With luwu-classes, `configure_luau` opens `integer` after classes, bundles and results, which it builds on
-    #[cfg(not(feature = "luwu-classes"))]
+    // With the `luwu` feature, `configure_luau` opens `integer` after classes, bundles and results, which it builds on
+    #[cfg(not(feature = "luwu"))]
     if libs.contains(StdLib::INTEGER) {
         requiref(state, ffi::LUA_INTLIBNAME, ffi::luaopen_integer, 1)?;
     }

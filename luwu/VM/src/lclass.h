@@ -425,6 +425,8 @@ LUAI_FUNC void luaR_addvaluemetamethod(lua_State* L, LuauClass* classdef, TStrin
 // Luwu Classes (rfcs/classes): whether `tostring` leaves out `value`'s `__tostring` because it's private and the Luwu code
 // asking is outside its class. That code then gets the default text.
 LUAI_FUNC bool luaR_hidesprivatetostring(lua_State* L, const TValue* value);
+// Luwu Symbols (rfcs/symbols.md): whether `tostring` hides the private field of the symbol `sym` from the code asking
+LUAI_FUNC bool luaR_hidessymbolfield(lua_State* L, const TValue* sym);
 
 /**
  * Luwu Traits (rfcs/classes/traits.md): writes the field at `offset` of the class value `classdef`, `Cat.species = v`.
@@ -472,6 +474,29 @@ LUAI_FUNC LuauClass* luaR_newnativeclass(lua_State* L, const char* name, const l
 // Classes implement it like a trait written in Luwu.
 LUAI_FUNC LuauClass* luaR_newnativetrait(lua_State* L, const char* name, const luaR_NativeMember* members, int count);
 
+/**
+ * Luwu collections: builds a class whose objects are VecDeques with every VecDeque method, plus the `extra` members, and
+ * leaves it on the stack. `init` is its `__init`, VecDeque's when NULL. An object can be made without entries and with its
+ * storage kind left LUAR_STORAGE_NONE: the first method call, loop or `#` on it then calls `fill` to build them, and the
+ * fast paths, which only take containers that have a storage kind, leave it to the C methods until then.
+ */
+LUAI_FUNC LuauClass* luaR_newdequeclass(
+    lua_State* L,
+    const char* name,
+    const char* typeofname,
+    const luaR_NativeMember* extra,
+    int extracount,
+    lua_CFunction init,
+    luaR_ContainerFill fill
+);
+
+// Luwu collections: makes `dq`, an object of a class luaR_newdequeclass built, an empty VecDeque. With `elementclass`, a
+// class or trait, only its objects go in, and it has room for `size` of them.
+LUAI_FUNC void luaR_dequeinit(lua_State* L, LuauObject* dq, LuauClass* elementclass, uint32_t size);
+
+// Luwu collections: adds `value` at the back of `dq`, raising when it doesn't have the element type
+LUAI_FUNC void luaR_dequepushback(lua_State* L, LuauObject* dq, const TValue* value);
+
 // Luwu Native Classes (rfcs/native-classes.md): luaR_newnativeclass or luaR_newnativetrait for lua_newclass and lua_newtrait.
 // Each function member without a `method` that isn't expected takes the next function on the stack from `functions` up.
 LUAI_FUNC LuauClass* luaR_newnativewith(
@@ -512,16 +537,18 @@ LUAI_FUNC LuauObject* luaR_checknativeself(lua_State* L, const LuauClass* classd
 // argument for it stays nil.
 LUAI_FUNC int luaR_fieldsinit(lua_State* L);
 
-// Luwu try expressions: a new `Some`, `Ok` or `Err` (`kind`) holding `value`, for the C API and `try`. Raises if the
-// library isn't open.
-LUAI_FUNC LuauObject* luaR_newpayload(lua_State* L, LuwuBuiltinClass kind, const TValue* value);
+// Luwu try expressions: writes a new `Some`, `Ok` or `Err` (`kind`) holding `value` to `out`, which may be `value`, for
+// the C API and `try`. Luwu Symbols (rfcs/symbols.md): a `Some` or `Ok` is a symbol once the library made them symbol
+// classes. Raises if the library isn't open.
+LUAI_FUNC void luaR_setpayload(lua_State* L, TValue* out, LuwuBuiltinClass kind, const TValue* value);
 
 // Luwu try expressions: LOP_WRAPRESULT. Replaces the value in `ra` with an `Ok` holding it, or with `caught` an `Err`
 // holding the error in `ra` and where it was raised in `ra + 1` to `ra + 3`. Doesn't run the collector.
 LUAI_FUNC void luaR_wrapresult(lua_State* L, StkId ra, bool caught);
 
-// Luwu try expressions: the value a `Some`, `Ok` or `Err` holds, or NULL for any other value
-LUAI_FUNC const TValue* luaR_payload(lua_State* L, const TValue* value);
+// Luwu try expressions: writes the value a `Some`, `Ok` or `Err` holds to `out` and returns true, or returns false for
+// any other value
+LUAI_FUNC bool luaR_getpayload(lua_State* L, const TValue* value, TValue* out);
 
 // Luwu structured runtime errors: writes the `kind` positions of `record`, an `Error.Runtime`'s and an
 // `Error.NotIndexable`'s, from its `subkind` as the strings the variants hold. Call it while the record is a GC root.
@@ -590,7 +617,8 @@ LUAI_FUNC void luaR_addshowntop(struct luaL_Strbuf* b);
 // Luwu collections: adds how an error names the type of `value` to `b`: "a number", "nil", "nothing" for `none`, "a
 // bundle of 2 values", "a Vec of strings"
 LUAI_FUNC void luaR_addvaluetype(struct luaL_Strbuf* b, const TValue* value);
-// Adds "a" or "an" and the type name `name`, which may start with a quote: "an 'Account' object", "a u8 integer"
+// Adds "a" or "an" and the type name `name`, which may start with a quote: "an 'Account' object", "a u8 integer", "an 'Ok'
+// symbol"
 LUAI_FUNC void luaR_addarticle(struct luaL_Strbuf* b, const char* name);
 
 // Luwu collections: the storage block of a `Vec` or `VecDeque`, or NULL before its first value. Its `__init` sets the
@@ -857,9 +885,22 @@ LUAI_FUNC void luaR_setqualified(lua_State* L, const TValue* receiver, const TVa
 // Luwu Traits (rfcs/classes/traits.md): whether `classdef` implements `trait`, listed or implied through `needs`.
 LUAI_FUNC bool luaR_implements(const LuauClass* classdef, const LuauClass* trait);
 
+// Luwu Traits (rfcs/classes/traits.md): whether the class or trait value `classdef` implements `trait`. A class value does
+// when the class implements the trait and every member the trait and the traits it needs give implementing classes is on
+// the class value without taking `self`. A trait value does when the trait needs `trait` and every member `trait` and the
+// traits it needs give is copied onto needing traits' values (`inherit(traits)`), again without taking `self`. Resolves
+// the traits first (luaR_resolvetraitcopies), which can run their `__needs`.
+// Luwu Native Classes (rfcs/native-classes.md): pops the `n` traits on top of the stack and records them as the native
+// trait `trait`'s needs, which resolving it reads in place of a `__needs` function. The caller checks they're traits.
+LUAI_FUNC void luaR_setneeds(lua_State* L, LuauClass* trait, int n);
+
+LUAI_FUNC bool luaR_valueimplements(lua_State* L, LuauClass* classdef, LuauClass* trait);
+
 // Luwu bundles: a bundle is a table key by its values. luaR_keyhash gives equal bundles equal hashes, and luaR_keyequal
 // compares their values raw (no `__eq`), nested bundles by their values too.
 LUAI_FUNC unsigned int luaR_keyhash(const LuauObject* bundle);
+// A value's hash: raw-equal values hash the same (see the definition for what that drops)
+LUAI_FUNC unsigned int luaR_valuehash(const TValue* value);
 LUAI_FUNC bool luaR_keyequal(const LuauObject* a, const LuauObject* b);
 
 // Luwu bundles: whether comparing `bundle` by value could take too long, past a weight limit. Such a bundle is only equal

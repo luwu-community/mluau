@@ -2,6 +2,7 @@
 #include "Luau/Error.h"
 #include "Luau/LuaIntegers.h"
 
+#include "Luau/BuiltinDefinitions.h"
 #include "Luau/Clone.h"
 #include "Luau/Common.h"
 #include "Luau/FileResolver.h"
@@ -558,6 +559,25 @@ static std::optional<std::string> classComparisonHelp(const CannotCompareUnrelat
         help += "\n  - " + line;
 
     return help;
+}
+
+std::string disabledBuiltinMessage(const std::string& name, const std::vector<std::string>& flags, bool showHelp)
+{
+    std::string flagList;
+    for (size_t i = 0; i < flags.size(); ++i)
+    {
+        if (i > 0)
+            flagList += i + 1 == flags.size() ? " and " : ", ";
+        flagList += "'" + flags[i] + "'";
+    }
+
+    const char* flagWord = flags.size() == 1 ? "FFlag" : "FFlags";
+    std::string enable = "If this environment supports '" + name + "' at runtime, enable the " + flagList + " " + flagWord +
+                         " in your editor's configuration options";
+
+    std::string message = "'" + name + "' is currently disabled";
+    Helpifier{showHelp}.appendTo(message, "Disabled Luwu feature", {enable});
+    return message;
 }
 
 std::string mismatchNotationLegend(uint8_t notation, const Helpifier& helpifier)
@@ -1217,12 +1237,21 @@ struct ErrorConverter
                 return describeMissingEnvironmentGlobal(e.name);
             return unknownVariableMessage(e);
         case UnknownSymbol::Type:
+            if (!e.disabledFlags.empty())
+                return disabledBuiltinMessage(e.qualifier == UnknownSymbol::Qualifier::NotAModule ? e.module : e.name, e.disabledFlags, e.showHelp);
+
             switch (e.qualifier)
             {
             case UnknownSymbol::Qualifier::NotAModule:
                 return "Unknown type '" + e.name + "': '" + e.module + "' isn't a required module";
             case UnknownSymbol::Qualifier::NotExported:
                 return "Unknown type '" + e.name + "': module '" + e.module + "' exports no type named '" + e.member + "'";
+            case UnknownSymbol::Qualifier::NoMemberType:
+                return "Unknown type '" + e.name + "': '" + e.module + "' has no member type named '" + e.member + "'";
+            case UnknownSymbol::Qualifier::PrivateMemberType:
+                return "Type '" + e.name + "' is private to '" + e.module + "'; only code in '" + e.module + "' can name it";
+            case UnknownSymbol::Qualifier::SelfMemberType:
+                return "Write 'Self." + e.name + "' here: in its class, a member type is named through 'Self'";
             case UnknownSymbol::Qualifier::Unknown:
                 break;
             }
@@ -1238,6 +1267,9 @@ struct ErrorConverter
 
     std::string operator()(const Luau::UnknownProperty& e) const
     {
+        if (!e.disabledFlags.empty())
+            return disabledBuiltinMessage(e.library + "." + e.key, e.disabledFlags, e.showHelp);
+
         TypeId t = follow(e.table);
         if (std::optional<std::string> library = standardLibraryName(t))
             return describeMissingLibraryMember(*library, e.key, e.language == Language::Luwu);
@@ -2040,6 +2072,8 @@ struct ErrorConverter
     std::string operator()(const PrivatePropertyAccess& e) const
     {
         const std::string member = "'" + e.key + "' of " + declarationKind(e.table) + " '" + e.className + "' is private; ";
+        if (e.nestedKind)
+            return std::string(strcmp(e.nestedKind, "trait") == 0 ? "Trait " : "Class ") + member + "using it here will raise a runtime error";
         if (e.isFunction)
             return "Function " + member + "calling it here will raise a runtime error";
         return "Field " + member + "accessing it here will raise a runtime error";
@@ -2535,7 +2569,7 @@ bool TypeMismatch::Explained::operator==(const Explained& rhs) const
 bool UnknownSymbol::operator==(const UnknownSymbol& rhs) const
 {
     return name == rhs.name && qualifier == rhs.qualifier && unbound == rhs.unbound && meant == rhs.meant && definition == rhs.definition &&
-           traitQualifier == rhs.traitQualifier && showHelp == rhs.showHelp;
+           traitQualifier == rhs.traitQualifier && disabledFlags == rhs.disabledFlags && showHelp == rhs.showHelp;
 }
 
 // Luwu (helpful subtyping errors): the type names in scope at `scope`, nearest first.
@@ -2557,6 +2591,18 @@ UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& r
     if (!reference.prefix)
     {
         UnknownSymbol error{reference.name.value, UnknownSymbol::Context::Type};
+
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a member type of the class whose body this is
+        for (const Scope* s = &scope; s; s = s->parent.get())
+        {
+            auto self = s->importedTypeBindings.find("Self");
+            if (self != s->importedTypeBindings.end() && self->second.count(error.name))
+            {
+                error.qualifier = UnknownSymbol::Qualifier::SelfMemberType;
+                return error;
+            }
+        }
+
         // A value with this name (`keyof<Colours>` for a local `Colours`) is what was meant, not a type spelled like it
         bool namesAValue = scope.linearSearchForBinding(error.name).has_value();
         if (!FFlag::LuwuHelpfulSubtypingErrors || namesAValue)
@@ -2569,15 +2615,24 @@ UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& r
         return error;
     }
 
-    std::string module = reference.prefix->value;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): `Response.Success.X` qualifies `X` with `Response.Success`
+    std::string module = reference.prefixKey();
     std::string member = reference.name.value;
     UnknownSymbol error{module + "." + member, UnknownSymbol::Context::Type};
 
     for (const Scope* s = &scope; s; s = s->parent.get())
     {
+        if (s->privateMemberTypes.count(error.name))
+        {
+            error.qualifier = UnknownSymbol::Qualifier::PrivateMemberType;
+            break;
+        }
+
+        // a type with member types is a prefix too, which no module is bound to
         if (s->importedTypeBindings.count(module))
         {
-            error.qualifier = UnknownSymbol::Qualifier::NotExported;
+            bool isModule = s->importedModules.count(module) > 0;
+            error.qualifier = isModule ? UnknownSymbol::Qualifier::NotExported : UnknownSymbol::Qualifier::NoMemberType;
             break;
         }
 
@@ -2586,8 +2641,18 @@ UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& r
             return error;
     }
 
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a type that declares no member types
+    if (error.qualifier == UnknownSymbol::Qualifier::Unknown && scope.lookupType(module))
+        error.qualifier = UnknownSymbol::Qualifier::NoMemberType;
+
     if (error.qualifier == UnknownSymbol::Qualifier::Unknown)
         error.qualifier = UnknownSymbol::Qualifier::NotAModule;
+
+    // Luwu builtin classes: `collections.Vec` while the library is off, or `collections.Text` while `Text` is
+    std::vector<const char*> off = disabledBuiltinFlags(module);
+    if (off.empty() && error.qualifier == UnknownSymbol::Qualifier::NotExported)
+        off = disabledBuiltinFlags(module + "." + member);
+    error.disabledFlags.assign(off.begin(), off.end());
 
     error.module = std::move(module);
     error.member = std::move(member);
@@ -2597,7 +2662,8 @@ UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& r
 bool UnknownProperty::operator==(const UnknownProperty& rhs) const
 {
     return *table == *rhs.table && key == rhs.key && fieldOfItsObjects == rhs.fieldOfItsObjects &&
-           functionOfItsObjects == rhs.functionOfItsObjects && traitScoped == rhs.traitScoped;
+           functionOfItsObjects == rhs.functionOfItsObjects && traitScoped == rhs.traitScoped && disabledFlags == rhs.disabledFlags &&
+           library == rhs.library;
 }
 
 bool PropertyAccessViolation::operator==(const PropertyAccessViolation& rhs) const
@@ -2607,7 +2673,8 @@ bool PropertyAccessViolation::operator==(const PropertyAccessViolation& rhs) con
 
 bool PrivatePropertyAccess::operator==(const PrivatePropertyAccess& rhs) const
 {
-    return *table == *rhs.table && key == rhs.key && isFunction == rhs.isFunction && className == rhs.className;
+    return *table == *rhs.table && key == rhs.key && isFunction == rhs.isFunction && className == rhs.className &&
+           nestedKind == rhs.nestedKind;
 }
 
 bool ConstPropertyAssignment::operator==(const ConstPropertyAssignment& rhs) const

@@ -210,12 +210,15 @@ impl Build {
             .out_dir(&build_dir)
             .compile(config_lib_name);
 
-        // Build Luwu's `serialization` library, which `Require` opens
+        // Build Luwu's `serialization` library, which `Require` opens. Its Luwon format reads with Config's notation
+        // reader and the parser's lexer.
         let serialization_lib_name = "luwuserialization";
         let serialization_source_dir = luau_source_dir.join("Serialization").join("src");
         config
             .clone()
             .include(&serialization_include_dir)
+            .include(&config_include_dir)
+            .include(&ast_include_dir)
             .include(&vm_include_dir)
             .add_files_by_ext_sorted(&serialization_source_dir, "cpp")
             .out_dir(&build_dir)
@@ -236,6 +239,21 @@ impl Build {
             .out_dir(&build_dir)
             .compile(require_lib_name);
 
+        // Build Luwu's `ast` library, which reads the parser's tree into Luwu objects and needs the VM's internals
+        let astlib_lib_name = "luwuastlib";
+        let astlib_source_dir = luau_source_dir.join("AstLib").join("src");
+        let astlib_include_dir = luau_source_dir.join("AstLib").join("include");
+        config
+            .clone()
+            .include(&astlib_include_dir)
+            .include(&astlib_source_dir)
+            .include(&ast_include_dir)
+            .include(&vm_include_dir)
+            .include(&vm_source_dir)
+            .add_files_by_ext_sorted(&astlib_source_dir, "cpp")
+            .out_dir(&build_dir)
+            .compile(astlib_lib_name);
+
         // Build VM
         let vm_lib_name = "luauvm";
         config
@@ -250,6 +268,8 @@ impl Build {
         let mut artifacts = Artifacts {
             lib_dir: build_dir,
             libs: vec![
+                // before the VM and Ast libraries, which it calls into
+                astlib_lib_name.to_string(),
                 vm_lib_name.to_string(),
                 bytecode_lib_name.to_string(),
                 compiler_lib_name.to_string(),

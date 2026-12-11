@@ -88,6 +88,7 @@ enum lua_Type
     LUA_TVECTOR,
 #endif
     LUA_TSYMNONE,
+    LUA_TSYMBOL, // Luwu Symbols: a symbol whose payload isn't a GC object, or that has none
 
     LUA_TSTRING, // all types above this must be value types, all types below this must be GC types - see iscollectable
 
@@ -99,6 +100,7 @@ enum lua_Type
     LUA_TCLASS,
     LUA_TOBJECT,
     LUA_THEAPINTEGER,
+    LUA_TGCSYMBOL, // Luwu Symbols: a symbol whose payload is a GC object, which `value` points at
 
     // When vector components are 'double', it is a GCObject with heap-allocated data
 #if LUA_VECTOR_DOUBLE == 1
@@ -393,6 +395,27 @@ LUA_API l_noret lua_error(lua_State* L);
 
 LUA_API int lua_next(lua_State* L, int idx);
 LUA_API int lua_rawiter(lua_State* L, int idx, int iter);
+// Luwu: a value read from a table without pushing it, for walking big tables without a stack push per entry. `type` is its
+// LUA_T* type, and a boolean, number, integer or string also gives its value. A string's bytes stay valid while the table
+// holds it.
+typedef struct lua_Scalar
+{
+    int type;
+    int boolean;
+    double number;
+    int64_t integer;
+    const char* string;
+    size_t length;
+} lua_Scalar;
+// Luwu: lua_rawiter that reads the key and the value into `key` and `value` instead of pushing them. `lua_rawiter(L, idx,
+// iter - 1)` pushes the entry it returned `iter` for, when a value needs the stack.
+LUA_API int lua_rawiterscalars(lua_State* L, int idx, int iter, lua_Scalar* key, lua_Scalar* value);
+// Luwu: reads `t[n]` of the table at `idx` into `value` without pushing it, and returns its type. Raw: metatables aren't
+// consulted.
+LUA_API int lua_rawgetiscalar(lua_State* L, int idx, int n, lua_Scalar* value);
+// Luwu: `n` when the keys of the table at `idx` are exactly 1 to `n`, so it's an array with no holes, and -1 otherwise. An
+// empty table gives 0. Raw: metatables aren't consulted.
+LUA_API int lua_arraylength(lua_State* L, int idx);
 
 LUA_API void lua_concat(lua_State* L, int n);
 
@@ -575,8 +598,8 @@ LUA_API void lua_newobject(lua_State* L, int idx);
 // Luwu Traits (rfcs/classes/traits.md): whether the value at `idx` is a trait. A trait's lua_type is LUA_TCLASS.
 LUA_API int lua_istrait(lua_State* L, int idx);
 // Luwu Traits (rfcs/classes/traits.md): `class.implements` for embedders. Returns 1 if the value at `idx` is an object whose
-// class implements the trait at `traitidx`, directly or through `needs`, and 0 otherwise. Raises if the value at
-// `traitidx` isn't a trait.
+// class implements the trait at `traitidx`, directly or through `needs`, or a class or trait value that has everything the
+// trait gives (see `class.implements`), and 0 otherwise. Raises if the value at `traitidx` isn't a trait.
 LUA_API int lua_classimplements(lua_State* L, int idx, int traitidx);
 LUA_API int lua_getmemberaccess(lua_State* L, int idx, const char* membername);
 LUA_API int lua_ismemberconst(lua_State* L, int idx, const char* membername);
@@ -584,6 +607,10 @@ LUA_API int lua_ismemberconst(lua_State* L, int idx, const char* membername);
 // if the member doesn't exist. Raises if the value at `idx` isn't a trait, class or object.
 LUA_API int lua_ismemberfinal(lua_State* L, int idx, const char* membername);
 LUA_API const char* lua_getclassname(lua_State* L, int idx);
+// Luwu Native Classes (rfcs/native-classes.md): what `typeof` gives for objects of the class at `idx`, or of the object
+// at `idx`, when it isn't the class's name: a builtin class's (`vec`) or a native class's (`seal.FileSize`). NULL for
+// a class written in Luwu, whose objects' `typeof` is `object`, and for any other value.
+LUA_API const char* lua_getclasstypeof(lua_State* L, int idx);
 // Luwu Classes (rfcs/classes): `class.of` for embedders. Pushes the class of the object at `idx` and returns 1. Returns 0
 // and pushes nothing for any other value, a class included.
 LUA_API int lua_classof(lua_State* L, int idx);
@@ -613,6 +640,24 @@ LUA_API int lua_isresulterr(lua_State* L, int idx);
 // Pushes the value a `Some`, `Ok` or `Err` at `idx` holds and returns its type. Pushes nothing and returns LUA_TNONE for
 // any other value.
 LUA_API int lua_getpayload(lua_State* L, int idx);
+
+// Luwu Symbols (rfcs/symbols.md): symbols for embedders. A declaration is named by the id these return. lua_newsymbol
+// declares a bodyless symbol, `symbol Continue`, and pushes it. lua_newsymboltype declares a symbol holding a field
+// named `field`, without a class, and pushes nothing: lua_pushsymbol builds its values. The GC never frees these ids:
+// declare each symbol once per state.
+LUA_API int lua_newsymbol(lua_State* L, const char* name);
+LUA_API int lua_newsymboltype(lua_State* L, const char* name, const char* field);
+// Pushes the symbol of declaration `id` holding the value at `idx`. Raises if the declaration has no field.
+LUA_API void lua_pushsymbol(lua_State* L, int id, int idx);
+LUA_API int lua_issymbol(lua_State* L, int idx);
+// The declaration id of the symbol at `idx`, or -1 for any other value. The GC frees a script's declaration once no
+// value, class or constant of it is left, and a later declaration can then get the same id.
+LUA_API int lua_symbolid(lua_State* L, int idx);
+// Pushes the value the symbol at `idx` holds and returns its type. Pushes nothing and returns LUA_TNONE for a symbol
+// without one (`Continue`) and for any other value.
+LUA_API int lua_getsymbolpayload(lua_State* L, int idx);
+// The name of the symbol's declaration, or NULL for any other value
+LUA_API const char* lua_getsymbolname(lua_State* L, int idx);
 
 // Luwu collections: element types the host reads and writes directly in a `Vec` or `VecDeque`. Each entry is a C value
 // of the type in the comment, with no tag.
@@ -731,7 +776,7 @@ LUA_API void lua_newclass(
 );
 // Luwu Native Classes (rfcs/native-classes.md): lua_newclass for a trait, which classes written in Luwu or C implement.
 // The members' placements say which values get them, as in a trait body. `__implemented`, an OWN FUNCTION, is called with
-// each implementing class once it's built. `__needs`, an OWN FUNCTION, returns the traits it needs.
+// each implementing class once it's built. lua_traitneeds says which traits it needs.
 LUA_API void lua_newtrait(
     lua_State* L,
     const char* namespacename,
@@ -739,6 +784,10 @@ LUA_API void lua_newtrait(
     const lua_ClassMember* members,
     int count
 );
+// Luwu Native Classes (rfcs/native-classes.md): pops `n` traits, written in Luwu or C, and makes the trait at `idx`, which
+// lua_newtrait built, need them, as a trait's `needs` list does. Call it once, before anything implements or needs the
+// trait.
+LUA_API void lua_traitneeds(lua_State* L, int idx, int n);
 // Luwu Native Classes (rfcs/native-classes.md): pops a value into the field `name` of the class or trait at `idx`. A field
 // each object holds gets it as its default, copied into each object as it's constructed. A field with OWN or CLASSES gets
 // it as its one value. Call it before anything constructs or implements the class or trait.
@@ -783,9 +832,11 @@ LUA_API int lua_isnativeobject(lua_State* L, int idx, const char* namespacename,
 
 // Luwu bundles: lua_packbundle pops `n` values and pushes a bundle of them, as `bundle.pack` does; it raises past 1024
 // values or when the bundle library (luaopen_bundle) isn't open. lua_unpackbundle pushes the values of the bundle at
-// `idx` and returns how many, or pushes nothing and returns -1 for any other value.
+// `idx` and returns how many, or pushes nothing and returns -1 for any other value. lua_isbundle says whether the value
+// at `idx` is a bundle.
 LUA_API void lua_packbundle(lua_State* L, int n);
 LUA_API int lua_unpackbundle(lua_State* L, int idx);
+LUA_API int lua_isbundle(lua_State* L, int idx);
 
 // Luwu object notation: how objects of the class (or the object's class) at `idx` can be written as data. Returns the
 // form the constructor takes, and for LUA_CLASSDATA_POSITIONAL and LUA_CLASSDATA_TABLE pushes an array of the field names

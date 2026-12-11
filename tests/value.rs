@@ -281,9 +281,9 @@ fn test_value_exhaustive_match() {
         Value::UserData(_) => {}
 
         Value::Buffer(_) => {}
-        #[cfg(feature = "luwu-classes")]
+        #[cfg(feature = "luwu")]
         Value::Class(_) => {}
-        #[cfg(feature = "luwu-classes")]
+        #[cfg(feature = "luwu")]
         Value::Object(_) => {}
         Value::Other(_) => {}
     }

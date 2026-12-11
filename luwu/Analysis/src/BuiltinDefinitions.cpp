@@ -37,7 +37,8 @@
 
 LUAU_FASTFLAG(LuwuClasses)
 LUAU_FASTFLAG(LuwuStringExtensions)
-LUAU_FASTFLAG(LuwuUnicodeText)
+LUAU_FASTFLAG(DebugLuwuRuntimeTypesLibrary)
+LUAU_FASTFLAG(DebugLuwuUnicodeText)
 LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
 LUAU_FASTFLAG(DebugLuwuBufferBatched)
 
@@ -122,19 +123,6 @@ struct MagicRawset final : MagicFunction
 };
 
 struct MagicFreeze final : MagicFunction
-{
-    std::optional<WithPredicate<TypePackId>> handleOldSolver(
-        struct TypeChecker&,
-        const std::shared_ptr<struct Scope>&,
-        const class AstExprCall&,
-        WithPredicate<TypePackId>
-    ) override;
-    bool infer(const MagicFunctionCallContext& context) override;
-    bool typeCheck(const MagicFunctionTypeCheckContext& ctx) override;
-};
-
-// Luwu object notation: `luwon.reader({ A, B })`, where two classes with one name are an error
-struct MagicLuwonReader final : MagicFunction
 {
     std::optional<WithPredicate<TypePackId>> handleOldSolver(
         struct TypeChecker&,
@@ -817,7 +805,7 @@ static const std::pair<const char*, const char*> kCollectionsTypeofNames[] = {
     {"orderedmap", "OrderedMap"},
     {"vec", "Vec"},
     {"vecdeque", "VecDeque"},
-    {"groups", "Groups"},
+    {"text", "Text"},
 };
 
 // Luwu builtin classes: what `typeof` gives an object of each global result class (luaopen_result)
@@ -831,6 +819,9 @@ bool isBuiltinClassTypeofName(const std::string& name)
 {
     if (name == "bundle")
         return bundleLibraryEnabled();
+    // Luwu Text: the collections library has `Text` only with the `u8` integers and Unicode text it's built on
+    if (name == "text")
+        return collectionsLibraryEnabled() && integerLibraryEnabled() && FFlag::DebugLuwuUnicodeText;
     for (const auto& [typeofName, className] : kCollectionsTypeofNames)
     {
         if (name == typeofName)
@@ -906,7 +897,7 @@ std::optional<std::string> fixedElementContainerName(TypeArena* arena, const Sco
     return std::nullopt;
 }
 
-std::optional<std::string> builtinEnumPlural(const Scope* scope, TypeId ty)
+std::optional<BuiltinVariant> builtinVariant(const Scope* scope, TypeId ty)
 {
     const ExternType* object = get<ExternType>(follow(ty));
     if (!object)
@@ -917,14 +908,26 @@ std::optional<std::string> builtinEnumPlural(const Scope* scope, TypeId ty)
     while (globalScope->parent)
         globalScope = globalScope->parent.get();
 
-    const std::pair<const char*, const char*> variants[] = {{"Some", "options"}, {"Ok", "results"}, {"Err", "results"}};
-    for (const auto& [name, plural] : variants)
+    for (const char* name : {"Some", "Ok", "Err"})
     {
         std::optional<TypeFun> declared = globalScope->lookupType(name);
-        if (declared && follow(declared->type) == objectTemplate)
-            return std::string(plural);
+        if (!declared || follow(declared->type) != objectTemplate)
+            continue;
+
+        std::optional<TypeId> value;
+        if (object->instantiatedTypeParams.size() == 1)
+            value = object->instantiatedTypeParams[0];
+        return BuiltinVariant{name, value};
     }
     return std::nullopt;
+}
+
+std::optional<std::string> builtinEnumPlural(const Scope* scope, TypeId ty)
+{
+    std::optional<BuiltinVariant> variant = builtinVariant(scope, ty);
+    if (!variant)
+        return std::nullopt;
+    return std::string(variant->name == std::string_view("Some") ? "options" : "results");
 }
 
 // Luwu bundles: the position a literal number names, or nullopt for anything else
@@ -963,25 +966,67 @@ static std::optional<std::pair<size_t, size_t>> literalRange(const AstExprCall* 
     return std::make_pair(first, last);
 }
 
-// Luwu bundles: the known positions left when a call (`b:sub(2)`, `bundle.unpack(b, 2)`) drops positions from the front
-// of a bundle with a rest. `.(number, T...)` sliced from 2 leaves none, so the result is `.(T...)`. nullopt for a range
-// with an end, which a rest makes unknowable, or a start that isn't a literal within the known positions.
-static std::optional<std::vector<TypeId>> sliceBundleWithRest(const AstExprCall* call, size_t firstArg, const BundleShape& shape)
+// Luwu bundles: the types of the positions a call's literal arguments `first` and `last` pick out of a bundle with a rest
+// (`b:sub(2)`, `bundle.unpack(b, 2, 3)`). A range without an end keeps the rest: `.(number, T...)` from 2 is `T...`, and
+// `.(number, ...string)` from 5 is `...string`. A range with an end has a size, and a generic pack's positions in it
+// are `unknown`. nullopt when an argument isn't a literal, or a range without an end starts inside a generic pack.
+static std::optional<TypePack> sliceBundleWithRest(
+    NotNull<BuiltinTypes> builtinTypes,
+    const AstExprCall* call,
+    size_t firstArg,
+    const BundleShape& shape
+)
 {
-    if (call->args.size > firstArg + 1)
-        return std::nullopt;
-
     size_t first = 1;
     if (call->args.size > firstArg)
     {
         std::optional<size_t> position = literalPosition(call->args.data[firstArg]);
-        if (!position)
+        if (!position || *position < 1)
             return std::nullopt;
         first = *position;
     }
-    if (first < 1 || first > shape.head.size() + 1)
+
+    if (call->args.size <= firstArg + 1)
+    {
+        if (first <= shape.head.size() + 1)
+            return TypePack{std::vector<TypeId>(shape.head.begin() + (first - 1), shape.head.end()), shape.rest};
+        if (shape.rest && get<VariadicTypePack>(follow(*shape.rest)))
+            return TypePack{{}, shape.rest};
         return std::nullopt;
-    return std::vector<TypeId>(shape.head.begin() + (first - 1), shape.head.end());
+    }
+
+    std::optional<size_t> last = literalPosition(call->args.data[firstArg + 1]);
+    if (!last || *last + 1 < first)
+        return std::nullopt;
+
+    std::vector<TypeId> positions;
+    for (size_t position = first; position <= *last; position++)
+        positions.push_back(shape.at(builtinTypes, position - 1).value_or(builtinTypes->unknownType));
+    return TypePack{std::move(positions), std::nullopt};
+}
+
+// Luwu bundles: the positions a call's literal arguments `first` and `last` pick out of a bundle (`b:sub(2, 3)`), or
+// nullopt when an argument isn't a literal or the range is out of bounds
+static std::optional<TypePack> sliceBundle(
+    NotNull<BuiltinTypes> builtinTypes,
+    const AstExprCall* call,
+    size_t firstArg,
+    const BundleShape& shape
+)
+{
+    if (shape.rest)
+        return sliceBundleWithRest(builtinTypes, call, firstArg, shape);
+
+    std::optional<std::pair<size_t, size_t>> range = literalRange(call, firstArg, shape.head.size());
+    if (!range)
+        return std::nullopt;
+    return TypePack{std::vector<TypeId>(shape.head.begin() + (range->first - 1), shape.head.begin() + range->second), std::nullopt};
+}
+
+// Luwu bundles: the union of the positions of a bundle that's only its rest, or nullopt for a generic pack
+static std::optional<TypeId> anyRestPosition(NotNull<TypeArena> arena, TypePackId rest)
+{
+    return BundleShape{{}, rest}.anyPosition(arena);
 }
 
 namespace
@@ -1014,7 +1059,7 @@ struct MagicBundle final : MagicFunction
     bool infer(const MagicFunctionCallContext& context) override
     {
         const auto& [argTypes, argTail] = flatten(context.arguments);
-        const Scope* scope = context.constraint->scope.get();
+        NotNull<BuiltinTypes> builtinTypes = context.solver->builtinTypes;
         TypeArena* arena = context.solver->arena;
 
         std::optional<TypePackId> result;
@@ -1031,15 +1076,33 @@ struct MagicBundle final : MagicFunction
         {
             if (argTail)
                 return false;
-            std::vector<TypeId> positions;
+            std::vector<TypeId> head;
+            std::optional<TypePackId> rest;
             for (TypeId arg : argTypes)
             {
-                std::optional<std::vector<TypeId>> part = bundlePositions(scope, arg);
+                std::optional<BundleShape> part = bundleShapeOf(arg);
                 if (!part)
                     return false;
-                positions.insert(positions.end(), part->begin(), part->end());
+                if (!rest)
+                {
+                    head.insert(head.end(), part->head.begin(), part->head.end());
+                    rest = part->rest;
+                    continue;
+                }
+
+                // Positions after a rest have no index the checker knows, so they join it: `.(...string)` then
+                // `.(number)` is `.(...string | number)`. Past a generic pack, they could be anything.
+                bool empty = part->head.empty() && !part->rest;
+                if (empty)
+                    continue;
+                std::optional<TypeId> before = anyRestPosition(NotNull{arena}, *rest);
+                std::optional<TypeId> after = part->anyPosition(NotNull{arena});
+                TypeId joined = builtinTypes->unknownType;
+                if (before && after)
+                    joined = simplifyUnion(builtinTypes, NotNull{arena}, *before, *after).result;
+                rest = arena->addTypePack(VariadicTypePack{joined});
             }
-            if (std::optional<TypeId> bundle = bundleType(context, std::move(positions)))
+            if (std::optional<TypeId> bundle = bundleType(context, std::move(head), rest))
                 result = arena->addTypePack({*bundle});
             break;
         }
@@ -1054,27 +1117,19 @@ struct MagicBundle final : MagicFunction
 
             // `b:sub(i, j)` doesn't list `b` among the call's arguments; `bundle.unpack(b, i, j)` does
             size_t firstArg = context.callSite->self ? 0 : 1;
-            if (shape->rest)
+            std::optional<TypePack> slice = sliceBundle(builtinTypes, context.callSite, firstArg, *shape);
+            if (!slice)
             {
-                std::optional<std::vector<TypeId>> slice = sliceBundleWithRest(context.callSite, firstArg, *shape);
-                if (!slice)
+                // a range that isn't literal can hold any of the positions, as many times as the bundle has values
+                std::optional<TypeId> anyPosition = shape->anyPosition(NotNull{arena});
+                if (!anyPosition)
                     return false;
-                if (operation == Operation::Unpack)
-                    result = arena->addTypePack(TypePack{std::move(*slice), shape->rest});
-                else if (std::optional<TypeId> bundle = bundleType(context, std::move(*slice), shape->rest))
-                    result = arena->addTypePack({*bundle});
-                break;
+                slice = TypePack{{}, arena->addTypePack(VariadicTypePack{*anyPosition})};
             }
 
-            const std::vector<TypeId>* positions = &shape->head;
-            std::optional<std::pair<size_t, size_t>> range = literalRange(context.callSite, firstArg, positions->size());
-            if (!range)
-                return false;
-
-            std::vector<TypeId> slice(positions->begin() + (range->first - 1), positions->begin() + range->second);
             if (operation == Operation::Unpack)
-                result = arena->addTypePack(std::move(slice));
-            else if (std::optional<TypeId> bundle = bundleType(context, std::move(slice)))
+                result = arena->addTypePack(std::move(*slice));
+            else if (std::optional<TypeId> bundle = bundleType(context, std::move(slice->head), slice->tail))
                 result = arena->addTypePack({*bundle});
             break;
         }
@@ -1082,29 +1137,43 @@ struct MagicBundle final : MagicFunction
         {
             if (argTypes.size() < 3)
                 return false;
-            std::optional<std::vector<TypeId>> positions = bundlePositions(scope, argTypes[0]);
-            if (!positions)
+            std::optional<BundleShape> shape = bundleShapeOf(argTypes[0]);
+            if (!shape)
                 return false;
 
-            // a literal position takes the value's type; any other position could be any of them
+            // A literal position takes the value's type. A literal position past the head is somewhere in the rest, and
+            // any other position could be any of them.
             size_t positionArg = context.callSite->self ? 0 : 1;
             std::optional<size_t> position;
             if (context.callSite->args.size > positionArg)
                 position = literalPosition(context.callSite->args.data[positionArg]);
 
+            std::vector<TypeId>& head = shape->head;
             TypeId value = argTypes[2];
-            bool exact = position && *position >= 1 && *position <= positions->size();
+            bool exact = position && *position >= 1 && *position <= head.size();
             if (exact)
             {
-                (*positions)[*position - 1] = value;
+                head[*position - 1] = value;
             }
             else
             {
-                for (TypeId& slot : *positions)
-                    slot = simplifyUnion(context.solver->builtinTypes, NotNull{arena}, slot, value).result;
+                bool inRest = position && *position > head.size() && shape->rest;
+                if (!inRest)
+                {
+                    for (TypeId& slot : head)
+                        slot = simplifyUnion(builtinTypes, NotNull{arena}, slot, value).result;
+                }
+                if (shape->rest)
+                {
+                    std::optional<TypeId> anyPosition = anyRestPosition(NotNull{arena}, *shape->rest);
+                    if (!anyPosition)
+                        return false;
+                    TypeId joined = simplifyUnion(builtinTypes, NotNull{arena}, *anyPosition, value).result;
+                    shape->rest = arena->addTypePack(VariadicTypePack{joined});
+                }
             }
 
-            if (std::optional<TypeId> bundle = bundleType(context, std::move(*positions)))
+            if (std::optional<TypeId> bundle = bundleType(context, std::move(head), shape->rest))
                 result = arena->addTypePack({*bundle});
             break;
         }
@@ -1124,6 +1193,31 @@ private:
 } // namespace
 
 // Luwu collections and bundles: loads a builtin library's declarations as the exports of a module called `name`
+// A builtin module's globals keep the documentation symbols every builtin has (`@luau/global/class`), which editors' docs
+// files use, though loadDefinitionFile named them after the module (`@luau/class/global/class`)
+static void restoreDocumentationSymbols(ScopePtr library, const std::string& moduleName)
+{
+    const std::string from = moduleName + "/global/";
+    const std::string to = "@luau/global/";
+    auto restore = [&](std::optional<std::string>& symbol)
+    {
+        if (symbol && symbol->compare(0, from.size(), from) == 0)
+            symbol = to + symbol->substr(from.size());
+    };
+
+    for (auto& [name, binding] : library->bindings)
+    {
+        restore(binding.documentationSymbol);
+        TableType* table = getMutable<TableType>(follow(binding.typeId));
+        ExternType* externType = table ? nullptr : getMutable<ExternType>(follow(binding.typeId));
+        TableType::Props* props = table ? &table->props : externType ? &externType->props() : nullptr;
+        if (!props)
+            continue;
+        for (auto& [propName, prop] : *props)
+            restore(prop.documentationSymbol);
+    }
+}
+
 static void registerBuiltinModule(
     Frontend& frontend,
     GlobalTypes& globals,
@@ -1132,13 +1226,22 @@ static void registerBuiltinModule(
     bool typeCheckForAutocomplete
 )
 {
+    // each module is its own definition module, so a type's definitionLocation points into one source
+    const std::string moduleName = "@luau/" + name;
     ScopePtr library = std::make_shared<Scope>(globals.globalScope);
     LoadDefinitionFileResult result =
-        frontend.loadDefinitionFile(globals, library, source, "@luau", /* captureComments */ false, typeCheckForAutocomplete);
+        frontend.loadDefinitionFile(globals, library, source, moduleName, /* captureComments */ false, typeCheckForAutocomplete);
     LUAU_ASSERT(result.success);
+    restoreDocumentationSymbols(library, moduleName);
+    globals.builtinModules.push_back({moduleName, source});
 
-    globals.globalScope->importedTypeBindings[name] = library->exportedTypeBindings;
-    globals.globalScope->importedModules[name] = "@luau/" + name;
+    // Luwu collections: `Groups` is what `v:groups(n)` gives, and it stays unnameable until loops are values (`loop`)
+    std::unordered_map<Name, TypeFun> exported = library->exportedTypeBindings;
+    if (name == "collections")
+        exported.erase("Groups");
+
+    globals.globalScope->importedTypeBindings[name] = std::move(exported);
+    globals.globalScope->importedModules[name] = moduleName;
     for (const auto& [symbol, binding] : library->bindings)
         globals.globalScope->bindings[symbol] = binding;
 }
@@ -1228,6 +1331,9 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
 
     if (classLibraryModule)
         registerBuiltinModule(frontend, globals, "class", getClassDefinitionSource(), typeCheckForAutocomplete);
+
+    if (FFlag::DebugLuwuRuntimeTypesLibrary)
+        registerBuiltinModule(frontend, globals, "types", getTypesLibraryDefinitionSource(), typeCheckForAutocomplete);
 
     TypeId genericK = arena.addType(GenericType{globalScope, "K", Polarity::Mixed});
     TypeId genericV = arena.addType(GenericType{globalScope, "V", Polarity::Mixed});
@@ -1412,15 +1518,6 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
         }
     }
 
-    if (FFlag::LuwuClasses)
-    {
-        if (TableType* luwon = getMutable<TableType>(getGlobalBinding(globals, "luwon")))
-        {
-            if (auto it = luwon->props.find("reader"); it != luwon->props.end() && it->second.readTy)
-                attachMagicFunction(*it->second.readTy, std::make_shared<MagicLuwonReader>());
-        }
-    }
-
     TypeId requireTy = getGlobalBinding(globals, "require");
     attachTag(requireTy, kRequireTagName);
     attachMagicFunction(requireTy, std::make_shared<MagicRequire>());
@@ -1436,6 +1533,9 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
     }
     if (collectionsLibraryEnabled())
         registerBuiltinModule(frontend, globals, "collections", getCollectionsDefinitionSource(), typeCheckForAutocomplete);
+    // Luwu ast library: after `collections`, whose `Groups` NodeList's declaration names
+    if (astLibraryEnabled())
+        registerBuiltinModule(frontend, globals, "ast", getAstDefinitionSource(), typeCheckForAutocomplete);
 
     if (serializationLibraryEnabled(frontend.getLuauSolverMode()))
         registerBuiltinModule(frontend, globals, "serialization", getSerializationDefinitionSource(), typeCheckForAutocomplete);
@@ -2247,7 +2347,7 @@ TypeId makeStringMetatable(NotNull<BuiltinTypes> builtinTypes, SolverMode mode)
         )};
     }
 
-    if (FFlag::LuwuUnicodeText)
+    if (FFlag::DebugLuwuUnicodeText)
     {
         // Luwu Unicode text handling: case mapping takes an optional locale, and encoding names are string singletons.
         auto singletons = [&](std::initializer_list<const char*> names)
@@ -2285,7 +2385,7 @@ TypeId makeStringMetatable(NotNull<BuiltinTypes> builtinTypes, SolverMode mode)
 
     // Luwu Text: `s:text()` gives a `collections.Text`. The collections library declares that class after this table is
     // made, so the call reads it from the calling module's scope (MagicStringText).
-    if (collectionsLibraryEnabled() && integerLibraryEnabled() && FFlag::LuwuUnicodeText)
+    if (collectionsLibraryEnabled() && integerLibraryEnabled() && FFlag::DebugLuwuUnicodeText)
     {
         TypeId textFunc = makeFunction(*arena, stringType, {}, {}, {}, {}, {builtinTypes->unknownType}, /* checked */ true);
         attachMagicFunction(textFunc, std::make_shared<MagicStringText>());
@@ -3114,66 +3214,6 @@ bool MagicClassFields::infer(const MagicFunctionCallContext& context)
     return true;
 }
 
-std::optional<WithPredicate<TypePackId>> MagicLuwonReader::handleOldSolver(
-    struct TypeChecker&,
-    const std::shared_ptr<struct Scope>&,
-    const class AstExprCall&,
-    WithPredicate<TypePackId>
-)
-{
-    return std::nullopt;
-}
-
-bool MagicLuwonReader::infer(const MagicFunctionCallContext&)
-{
-    return false;
-}
-
-// A data file names a class by its name, so a reader can't hold two classes with one name. The arguments are still checked
-// as usual.
-bool MagicLuwonReader::typeCheck(const MagicFunctionTypeCheckContext& ctx)
-{
-    AstExprTable* classes = ctx.callSite->args.size > 0 ? ctx.callSite->args.data[0]->as<AstExprTable>() : nullptr;
-    if (!classes)
-        return false;
-
-    struct Seen
-    {
-        TypeId cls;
-        Location location;
-    };
-    DenseHashMap<Name, Seen> seen{""};
-    for (const AstExprTable::Item& item : classes->items)
-    {
-        if (item.kind != AstExprTable::Item::Kind::List)
-            continue;
-
-        TypeId* itemTy = ctx.typechecker->module->astTypes.find(item.value);
-        const ExternType* cls = itemTy ? get<ExternType>(follow(*itemTy)) : nullptr;
-        if (!cls || !cls->root || *cls->root != ctx.builtinTypes->classType)
-            continue;
-
-        const Seen* first = seen.find(cls->name);
-        if (!first)
-            seen[cls->name] = Seen{follow(*itemTy), item.value->location};
-        else if (first->cls == follow(*itemTy))
-            ctx.typechecker->reportError(
-                GenericError{format("'%s' is in this reader twice; remove this one", cls->name.c_str())}, item.value->location
-            );
-        else
-            ctx.typechecker->reportError(
-                GenericError{format(
-                    "Two classes in this reader are named '%s' (the first is on line %d), so a data file couldn't tell them apart",
-                    cls->name.c_str(),
-                    first->location.begin.line + 1
-                )},
-                item.value->location
-            );
-    }
-
-    return false;
-}
-
 // Luwu class reflection (rfcs/classes): the object type of a class or object type, and the member `name` it has: a
 // field, or a function the class or its objects have. nullopt when either isn't known.
 static std::optional<Property> classMemberProperty(NotNull<BuiltinTypes> builtinTypes, TypeId classOrObject, const std::string& name)
@@ -3524,6 +3564,16 @@ bool isPatternIsinstance(const AstExprCall& call)
     return call.fromPattern && callee && callee->index == "isinstance" && call.args.size == 2;
 }
 
+// Luwu Traits (rfcs/classes/traits.md): `class<Trait>` when implementing classes' values implement the trait too: neither
+// the trait nor a trait it needs has a member that needs an object (TraitInfo::needsObject)
+static std::optional<TypeId> classValuesImplementing(TypeId traitObject)
+{
+    const ExternType* etv = get<ExternType>(follow(traitObject));
+    if (!etv || !etv->traitInfo || !etv->traitInfo->implementorClass || !traitDescribesClassValues(etv))
+        return std::nullopt;
+    return etv->traitInfo->implementorClass;
+}
+
 void MagicClassInstanceCheck::refine(const MagicRefinementContext& context)
 {
     // The value checked is the first argument. A method call (`lib:isinstance(c)`) puts `lib` there, which is not what
@@ -3545,6 +3595,8 @@ void MagicClassInstanceCheck::refine(const MagicRefinementContext& context)
     // passes is only known to be some object
     if (passed == builtinTypes->errorType && isAnyClassOrTraitValue(builtinTypes, argTypes[1]))
         passed = builtinTypes->objectType;
+    else if (std::optional<TypeId> classValues = classValuesImplementing(passed))
+        passed = context.solver->arena->addType(UnionType{{passed, *classValues}});
 
     TypeId discriminant = follow(*context.discriminantTypes[0]);
 

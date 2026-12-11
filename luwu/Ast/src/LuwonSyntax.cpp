@@ -40,6 +40,9 @@ LuwonConstructor luwonConstructorOf(const AstExprCall* call)
     if (!index)
         return LuwonConstructor::None;
 
+    if (luwonCollectionOf(call))
+        return LuwonConstructor::Collection;
+
     if (isNamed(index->expr, "vector") && index->index == "create")
         return LuwonConstructor::VectorCreate;
     if (isNamed(index->expr, "buffer") && index->index == "fromstring")
@@ -57,6 +60,40 @@ LuwonConstructor luwonConstructorOf(const AstExprCall* call)
 std::vector<LuwonBuiltinClass> luwonBuiltinClasses()
 {
     return {};
+}
+
+const std::vector<LuwonCollection>& luwonCollections()
+{
+    static const std::vector<LuwonCollection> collections = {
+        {"Vec", "collections.Vec.from", 1},
+        {"Vec", "collections.Vec.of", 0},
+        {"Vec", "collections.Vec", -1},
+        {"VecDeque", "collections.VecDeque.from", 1},
+        {"VecDeque", "collections.VecDeque.of", 0},
+        {"VecDeque", "collections.VecDeque", -1},
+        {"OrderedMap", "collections.OrderedMap", -1},
+        {"Text", "collections.Text", -1},
+    };
+    return collections;
+}
+
+const LuwonCollection* luwonCollectionOf(const AstExprCall* call)
+{
+    const AstExprIndexName* index = call->func->as<AstExprIndexName>();
+    if (!index)
+        return nullptr;
+
+    // `collections.Vec.from` reads `from` off `collections.Vec`
+    const AstExprIndexName* inner = index->expr->as<AstExprIndexName>();
+    std::string written = inner && isNamed(inner->expr, "collections")
+                              ? std::string("collections.") + inner->index.value + "." + index->index.value
+                              : std::string(nameOf(index->expr)) + "." + index->index.value;
+    for (const LuwonCollection& collection : luwonCollections())
+    {
+        if (written == collection.constructor)
+            return &collection;
+    }
+    return nullptr;
 }
 
 std::string luwonClassNameOf(const AstExprCall* call)
@@ -150,14 +187,21 @@ struct LuwonSyntaxChecker
         if (function && function->index == kParseNameError)
             return;
 
-        if (luwonConstructorOf(call) == LuwonConstructor::None)
+        LuwonConstructor constructor = luwonConstructorOf(call);
+        if (constructor == LuwonConstructor::None)
         {
             report(call->location, kOnlyConstructorsMessage);
             return;
         }
 
-        for (AstExpr* arg : call->args)
-            checkExpr(arg);
+        // `collections.Vec.from({ ... }, Point)`: the element type can name a class the reader is given
+        const LuwonCollection* collection = constructor == LuwonConstructor::Collection ? luwonCollectionOf(call) : nullptr;
+        for (size_t i = 0; i < call->args.size; i++)
+        {
+            bool elementType = collection && int(i) == collection->typeArgument && call->args.data[i]->is<AstExprGlobal>();
+            if (!elementType)
+                checkExpr(call->args.data[i]);
+        }
     }
 
     void checkIndexName(AstExprIndexName* index)
@@ -166,8 +210,12 @@ struct LuwonSyntaxChecker
         if (index->index == kParseNameError)
             return;
 
-        // `vector.create` without a call, or another member of a constructor's library
+        // `types.number` and `integer.u8`, a container's element type
         const AstExprGlobal* global = index->expr->as<AstExprGlobal>();
+        if (global && (global->name == "types" || global->name == "integer"))
+            return;
+
+        // `vector.create` without a call, or another member of a constructor's library
         if (global && (global->name == "vector" || global->name == "buffer"))
         {
             report(index->location, kOnlyConstructorsMessage);
@@ -264,7 +312,7 @@ struct LuwonSyntaxChecker
         else if (stat->is<AstStatFunction>() || stat->is<AstStatLocalFunction>())
             report(stat->location, "Data files can't define functions");
         else if (stat->is<AstStatClass>())
-            report(stat->location, "Data files can't declare classes: declare the class in a module and pass it to luwon.reader");
+            report(stat->location, "Data files can't define classes: define the class in a module and pass it to Luwon.decode in 'options.classes'");
         else if (AstStatExpr* expr = stat->as<AstStatExpr>())
             checkStatExpr(expr);
         else
@@ -296,19 +344,6 @@ void checkLuwonSyntax(AstStatBlock* root, std::vector<ParseError>& errors)
 {
     LuwonSyntaxChecker checker{errors};
     checker.checkChunk(root);
-}
-
-bool implementsLuwonData(const AstArray<AstClassTraitRef>& implements)
-{
-    for (const AstClassTraitRef& ref : implements)
-    {
-        AstExprIndexName* index = ref.trait->as<AstExprIndexName>();
-        AstExprGlobal* library = index ? index->expr->as<AstExprGlobal>() : nullptr;
-        if (library && library->name == "luwon" && index->index == "data")
-            return true;
-    }
-
-    return false;
 }
 
 } // namespace Luau

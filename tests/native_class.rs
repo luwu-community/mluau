@@ -1,4 +1,4 @@
-#![cfg(feature = "luwu-classes")]
+#![cfg(feature = "luwu")]
 
 use std::cell::RefCell;
 use std::ffi::CStr;
@@ -31,7 +31,7 @@ impl NativeClass for Duration {
     fn register(class: &mut NativeClassBuilder<Self>) {
         class
             .field("label")
-            .default("unnamed", "duration")
+            .default("label", "duration")
             .constructor(|_, seconds: f64| Ok(Duration { seconds }))
             .method("seconds", |_, this, ()| Ok(this.seconds))
             .method_mut("add", |_, this, more: f64| {
@@ -252,5 +252,63 @@ fn native_traits_need_other_traits() -> Result<()> {
     )?;
     assert_eq!(text, "nameless the sign");
     assert!(is);
+    Ok(())
+}
+
+struct Counter;
+
+impl NativeClass for Counter {
+    const NAMESPACE: &'static CStr = c"@test/mixed";
+    const NAME: &'static CStr = c"Counter";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class.constructor(|_, ()| Ok(Counter));
+        class.private_field("count");
+        class.default("count", 41);
+        class.method("origin", |_, _this, ()| Ok("rust"));
+        class.luwu_method("next", "return function(self) return self.count + 1 end");
+        class.luwu_function("double", "return function(n: number) return n * 2 end");
+    }
+}
+
+#[test]
+fn native_classes_mix_rust_and_luwu_members() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("Counter", lua.register_native_class::<Counter>()?)?;
+
+    let (origin, next, doubled): (String, f64, f64) =
+        run(&lua, "local c = Counter() return c:origin(), c:next(), Counter.double(21)")?;
+    assert_eq!(origin, "rust");
+    assert_eq!(next, 42.0);
+    assert_eq!(doubled, 42.0);
+
+    // the Luwu method reads the private field as the class's own; code outside the class can't
+    assert!(run::<f64>(&lua, "return Counter().count").is_err());
+    Ok(())
+}
+
+#[test]
+fn native_traits_give_functions_to_traits_that_need_them() -> Result<()> {
+    let lua = Lua::new();
+    let codec = lua.create_native_trait("@test/traits", "Codec", |codec| {
+        codec.traits_function("encode", |_, value: f64| Ok(format!("<{value}>")));
+        codec.luwu_method("describe", "return function(self) return `a {class.name(class.of(self))}` end");
+    })?;
+    let json = lua.create_native_trait("@test/traits", "Json", |json| {
+        json.needs(vec![codec.clone()]);
+    })?;
+    lua.globals().set("Codec", codec)?;
+    lua.globals().set("Json", json)?;
+
+    let (encoded, described, needs): (String, String, bool) = run(
+        &lua,
+        r#"
+        class Payload implements Json end
+        return Json.encode(5), Payload():describe(), class.implements(Payload(), Codec)
+        "#,
+    )?;
+    assert_eq!(encoded, "<5>");
+    assert_eq!(described, "a Payload");
+    assert!(needs);
     Ok(())
 }

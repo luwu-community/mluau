@@ -8,6 +8,7 @@
 #include "lgc.h"
 #include "linteger.h"
 #include "lstate.h"
+#include "lsymbol.h"
 #include "lstring.h"
 
 #include "Luau/IntegerParsing.h"
@@ -412,7 +413,7 @@ static int integer_tonumber(lua_State* L)
 
     TValue number;
     setnvalue(&number, n);
-    setobjectvalue(L, L->top, luaR_newpayload(L, exact ? LUWU_BUILTIN_OK : LUWU_BUILTIN_ERR, &number));
+    luaR_setpayload(L, L->top, exact ? LUWU_BUILTIN_OK : LUWU_BUILTIN_ERR, &number);
     incr_top(L);
     return 1;
 }
@@ -542,13 +543,15 @@ static int integer_cdiv(lua_State* L)
 {
     const TValue* a = checkinteger(L, 1);
     const TValue* b = checksamemode(L, 2, a);
+    IntegerMode mode = integermode(a);
 
     // the one division that overflows: the smallest signed value over -1
-    bool overflows = !isUnsignedIntegerMode(integermode(a)) && issmallest(a) && b->value.l == -1;
+    bool overflows = !isUnsignedIntegerMode(mode) && issmallest(a) && b->value.l == -1;
     if (overflows)
     {
+        // pushing the exact result can move the stack `a` is on
         pushexact(L, a, b, TM_DIV);
-        raisewithmode(L, LUWU_BUILTIN_ERR_OVERFLOW, -1, integermode(a));
+        raisewithmode(L, LUWU_BUILTIN_ERR_OVERFLOW, -1, mode);
     }
 
     luaZ_arith(L, L->top, a, b, TM_DIV);
@@ -596,9 +599,12 @@ static int power(lua_State* L)
     // an `int` never overflows, so every kind grows it
     if (mode == IntegerMode_Dynamic || Kind == PowerKind_Wrapping)
     {
+        // pushing the result's slot can move the stack `i` is on
+        TValue base;
+        setobj(L, &base, i);
         setnilvalue(L->top);
         incr_top(L);
-        luaZ_pow(L, L->top - 1, i, exponent);
+        luaZ_pow(L, L->top - 1, &base, exponent);
         return 1;
     }
 

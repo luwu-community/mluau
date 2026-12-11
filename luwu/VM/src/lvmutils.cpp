@@ -6,6 +6,8 @@
 #include "lvm.h"
 
 #include "lstate.h"
+#include "lsymbol.h"
+#include "lbytecode.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "lvector.h"
@@ -153,6 +155,12 @@ void luaV_gettablefor(lua_State* L, const TValue* t, TValue* key, StkId val, con
             setobj2s(L, val, luaR_lookupmemberatoffset(inst, offset));
             return;
         }
+        // Luwu Symbols (rfcs/symbols.md): a symbol's field reads its payload
+        else if (LUAU_UNLIKELY(ttissymbol(t)))
+        {
+            luaY_index(L, t, key, val, accessor);
+            return;
+        }
         else if (LUAU_UNLIKELY(FFlag::LuwuClasses && ttisclass(t)))
         {
             LuauClass* lco = classvalue(t);
@@ -208,6 +216,27 @@ void luaV_gettablefor(lua_State* L, const TValue* t, TValue* key, StkId val, con
 
 void luaV_getpositional(lua_State* L, const TValue* t, int position, StkId val)
 {
+    // Luwu Symbols (rfcs/symbols.md): `.0` and the first position read a symbol's field, privacy included
+    if (ttissymbol(t))
+    {
+        const LuwuSymbolInfo* info = luaY_info(L->global, symbolid(t));
+        if ((position == 0 || position == LBC_POSITION_ZERO) && info->field)
+        {
+            TValue key;
+            setsvalue(L, &key, info->field);
+            luaY_index(L, t, &key, val, isLua(L->ci) ? clvalue(L->ci->func) : nullptr);
+            return;
+        }
+
+        if (!info->field)
+            luaG_runerror(L, "Symbol '%s' has no positions: it has no field", getstr(info->name));
+
+        luaG_runerror(L, "Symbol '%s' has no position %d; read its field with '.0' or '.1'", getstr(info->name), position + 1);
+    }
+
+    if (position == LBC_POSITION_ZERO)
+        luaG_runerror(L, "Can't read '.0' of a %s; only a symbol has a '.0'", luaT_objtypename(L, t));
+
     if (LUAU_UNLIKELY(FFlag::LuwuClasses && ttisobject(t)))
     {
         LuauObject* inst = objectvalue(t);
@@ -244,11 +273,63 @@ void luaV_getpositional(lua_State* L, const TValue* t, int position, StkId val)
     );
 }
 
+// Luwu bundles: whether `.(...)` can build a bundle; when it can't, building one raises
+static bool bundlesopen(lua_State* L)
+{
+    return L->global->builtinclasses[LUWU_BUILTIN_BUNDLE0] != NULL;
+}
+
+// Luwu bundles: whether the running function's `bundle.pack` is the builtin one. Like a fastcall, the key opcodes only
+// assume it while the environment is safe: `getfenv` or `setfenv` can replace `bundle`.
+static bool builtinbundlekeys(lua_State* L)
+{
+    return bundlesopen(L) && clvalue(L->ci->func)->env->safeenv;
+}
+
+// Luwu bundles: pushes the environment's `bundle.pack(...)` of the `n` values at `values`, for a key opcode whose
+// environment isn't safe. It reads `bundle.pack` like GETIMPORT does when the environment isn't safe.
+static void pushenvbundlekey(lua_State* L, StkId values, int n)
+{
+    ptrdiff_t valuesslot = savestack(L, values);
+
+    // the stack always has EXTRA_STACK slots past the top
+    StkId func = L->top;
+    setnilvalue(func);
+    L->top++;
+
+    TValue env;
+    sethvalue(L, &env, clvalue(L->ci->func)->env);
+    TValue name;
+    setsvalue(L, &name, luaS_newliteral(L, "bundle"));
+    luaV_gettable(L, &env, &name, func);
+
+    func = L->top - 1;
+    setsvalue(L, &name, luaS_newliteral(L, "pack"));
+    luaV_gettable(L, func, &name, func);
+
+    luaD_checkstack(L, n);
+    values = restorestack(L, valuesslot);
+    for (int i = 0; i < n; i++)
+        setobj2s(L, L->top + i, values + i);
+    L->top += n;
+
+    luaD_call(L, L->top - n - 1, 1);
+}
+
 // Luwu bundles: runs `op` with a new bundle of the `n` values at `values` as its key, anchored on the stack. For the
-// lookups that need the key itself: a metamethod, a table that isn't plain, or a key to insert.
+// lookups that need the key itself: a metamethod, a table that isn't plain, a key to insert, or an environment whose
+// `bundle.pack` builds the key.
 template<typename Op>
 static void withbundlekey(lua_State* L, StkId values, int n, Op op)
 {
+    if (!clvalue(L->ci->func)->env->safeenv)
+    {
+        pushenvbundlekey(L, values, n);
+        op(L->top - 1);
+        L->top--;
+        return;
+    }
+
     // a new object is white, so filling it needs no barrier
     LuauObject* bundle = luaR_newbundleuninit(L, n, "bundle.pack");
     for (int i = 0; i < n; i++)
@@ -265,16 +346,10 @@ static void withbundlekey(lua_State* L, StkId values, int n, Op op)
     L->top--;
 }
 
-// Luwu bundles: whether `.(...)` can build a bundle; when it can't, building one raises
-static bool bundlesopen(lua_State* L)
-{
-    return L->global->builtinclasses[LUWU_BUILTIN_BUNDLE0] != NULL;
-}
-
 void luaV_gettablebundle(lua_State* L, StkId t, StkId values, int n, StkId val)
 {
     // A plain table answers without the bundle. So does a hit in any table, since `__index` only runs on a miss.
-    if (bundlesopen(L) && ttistable(t))
+    if (builtinbundlekeys(L) && ttistable(t))
     {
         LuaTable* h = hvalue(t);
         const TValue* res = luaH_getbundle(h, values, n);
@@ -301,7 +376,7 @@ void luaV_gettablebundle(lua_State* L, StkId t, StkId values, int n, StkId val)
 void luaV_settablebundle(lua_State* L, StkId t, StkId values, int n, StkId val)
 {
     // an existing key is assigned in place, as luaV_settable does without consulting `__newindex`
-    if (bundlesopen(L) && ttistable(t) && !hvalue(t)->readonly)
+    if (builtinbundlekeys(L) && ttistable(t) && !hvalue(t)->readonly)
     {
         LuaTable* h = hvalue(t);
         TValue* slot = const_cast<TValue*>(luaH_getbundle(h, values, n));
@@ -356,6 +431,11 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
             }
 
             // fallthrough to metamethod
+        }
+        // Luwu Symbols (rfcs/symbols.md): a symbol can't be changed
+        else if (LUAU_UNLIKELY(ttissymbol(t)))
+        {
+            luaY_assignerror(L, t, key);
         }
         else if (LUAU_UNLIKELY(FFlag::LuwuClasses && ttisobject(t)))
         {
@@ -596,6 +676,10 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
     case LUA_TINTEGER:
     case LUA_THEAPINTEGER:
         return luaZ_equal(t1, t2);
+    // Luwu Symbols (rfcs/symbols.md): a symbol has no `__eq`, so equal symbols are raw-equal ones
+    case LUA_TSYMBOL:
+    case LUA_TGCSYMBOL:
+        return luaY_rawequal(t1, t2);
     case LUA_TVECTOR:
         return luai_veceq(vvalue(t1), vvalue(t2));
     case LUA_TBOOLEAN:
@@ -1002,7 +1086,8 @@ LUAU_NOINLINE int luaV_tryfuncTM(lua_State* L, StkId func, StkId argtop)
     if (ttisclass(func) && luaR_prepareclasscall(L, func, argtop))
         return 0;
 
-    const TValue* tm = luaT_gettmbyobj(L, func, TM_CALL);
+    // Luwu Symbols (rfcs/symbols.md): a symbol class's values have its `__call`, and a bodyless symbol raises
+    const TValue* tm = ttissymbol(func) ? luaY_gettmcall(L, func) : luaT_gettmbyobj(L, func, TM_CALL);
     if (!ttisfunction(tm))
         luaG_typeerror(L, func, "call");
     for (StkId p = L->top; p > func; p--) // open space for metamethod

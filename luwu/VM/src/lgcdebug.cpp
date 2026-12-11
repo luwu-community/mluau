@@ -11,6 +11,7 @@
 #include "ludata.h"
 #include "lbuffer.h"
 #include "lclass.h"
+#include "lsymbol.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -30,9 +31,13 @@ static void validateobjref(global_State* g, GCObject* f, GCObject* t)
 
 static void validateref(global_State* g, GCObject* f, TValue* v)
 {
+    // Luwu Symbols (rfcs/symbols.md): a live object's symbols keep their declarations registered
+    if (ttissymbol(v) && !isdead(g, f))
+        LUAU_ASSERT(unsigned(symbolid(v)) < unsigned(g->symbolcount) && g->symbols[symbolid(v)].name);
+
     if (iscollectable(v))
     {
-        LUAU_ASSERT(ttype(v) == gcvalue(v)->gch.tt);
+        LUAU_ASSERT(gcheadertag(v) == gcvalue(v)->gch.tt);
         validateobjref(g, f, gcvalue(v));
     }
 }
@@ -61,6 +66,8 @@ static void validatetable(global_State* g, LuaTable* h)
             TValue k = {};
             k.tt = gkey(n)->tt;
             k.value = gkey(n)->value;
+            // Luwu Symbols (rfcs/symbols.md): a symbol key's `extra` holds the tag of the object it points at
+            memcpy(k.extra, gkey(n)->extra, sizeof(k.extra));
 
             validateref(g, obj2gco(h), &k);
             validateref(g, obj2gco(h), gval(n));
@@ -173,6 +180,8 @@ static void validateclass(global_State* g, LuauClass* lco)
         validateobjref(g, obj, obj2gco(lco->metatable));
     if (lco->instancemetatable)
         validateobjref(g, obj, obj2gco(lco->instancemetatable));
+    if (lco->outerclass)
+        validateobjref(g, obj, obj2gco(lco->outerclass));
 }
 
 static void validateobject(global_State* g, LuauObject* inst)
@@ -654,9 +663,9 @@ static void dumpoptref(FILE* f, GCObject* o)
 static void dumpclass(FILE* f, LuauClass* lco)
 {
     fprintf(f, R"({"type":"class","cat":%d,"size":%d)", lco->memcat, int(luaR_classsize(lco)));
-    fprintf(f, R"(,"name":)");
+    fprintf(f, R"(,"name":")");
     dumpstringdata(f, lco->name->data, lco->name->len);
-    fprintf(f, R"(,"membernames":[)");
+    fprintf(f, R"(","membernames":[)");
     if (lco->offsettomember)
     {
         for (uint32_t i = 0; i < lco->numberofallmembers; i++)
@@ -1096,6 +1105,8 @@ static void enumclass(EnumContext* ctx, LuauClass* lco)
         enumedge(ctx, obj, obj2gco(lco->metatable), "metatable");
     if (lco->instancemetatable)
         enumedge(ctx, obj, obj2gco(lco->instancemetatable), "instancemetatable");
+    if (lco->outerclass)
+        enumedge(ctx, obj, obj2gco(lco->outerclass), "outerclass");
 }
 
 static void enumobject(EnumContext* ctx, LuauObject* inst)

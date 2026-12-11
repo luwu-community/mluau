@@ -323,6 +323,16 @@ struct Compiler
     {
         AstExpr* classExpr;
         AstName methodName;
+        // Luwu Symbols (rfcs/symbols.md): the method's class is a symbol class (LBC_SELFCLASS_SYMBOL)
+        bool symbol = false;
+    };
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a class or trait declared in a class's body, and the
+    // statement it's compiled as (hoistNestedClasses)
+    struct NestedClassMember
+    {
+        const AstClassNestedDeclaration* declaration;
+        AstStatClass* decl;
     };
 
     // Luwu Traits (rfcs/classes/traits.md): a class's copy of one of its traits' functions, compiled as the class's own
@@ -608,8 +618,14 @@ struct Compiler
         if (tableCid < 0)
             CompileError::raise(locNode->location, "Exceeded constant limit; simplify the code to compile");
 
-        uint32_t iid = BytecodeBuilder::getImportId(tableCid, freezeCid);
-        int32_t cid = bytecode.addImport(iid);
+        // GETIMPORT encodes each constant index in 10 bits; past that, read `table.freeze` with a global lookup
+        int32_t cid = -1;
+        uint32_t iid = 0;
+        if (tableCid < 1024 && freezeCid < 1024)
+        {
+            iid = BytecodeBuilder::getImportId(tableCid, freezeCid);
+            cid = bytecode.addImport(iid);
+        }
 
         if (cid >= 0 && cid < 32768)
         {
@@ -618,7 +634,10 @@ struct Compiler
         }
         else
         {
-            CompileError::raise(locNode->location, "Exceeded constant limit; simplify the code to compile");
+            bytecode.emitABC(LOP_GETGLOBAL, freezeReg, 0, uint8_t(BytecodeBuilder::getStringHash(sref(tableName))));
+            bytecode.emitAux(tableCid);
+            bytecode.emitABC(LOP_GETTABLEKS, freezeReg, freezeReg, uint8_t(BytecodeBuilder::getStringHash(sref(freezeName))));
+            bytecode.emitAux(freezeCid);
         }
 
         bytecode.emitABC(LOP_MOVE, uint8_t(freezeReg + 1), tableReg, 0);
@@ -713,7 +732,7 @@ struct Compiler
                 // capture forced on a method that would otherwise have none (which would cost it
                 // DUPCLOSURE sharing). See LBC_SELFCLASS_OWNER. Inline sites cannot use this form --
                 // they run under the caller's proto -- and still pass a register.
-                emitSelfClassCheck(selfCheck->methodName, args, LBC_SELFCLASS_OWNER, /* selfCall= */ false, func->location);
+                emitSelfClassCheck(selfCheck->methodName, args, LBC_SELFCLASS_OWNER, /* selfCall= */ false, func->location, false, selfCheck->symbol);
             }
             else if (const AstClassMethod* classMethod = classMethodOf(func))
             {
@@ -1887,6 +1906,10 @@ struct Compiler
     // decide whether this closure may write it.
     int classInstanceMemberOffset(AstStatClass* decl, const AstName& name, bool forWrite)
     {
+        // Luwu Symbols (rfcs/symbols.md): a symbol holds its field in the TValue, not at an offset
+        if (decl->symbolKind != AstSymbolKind::None)
+            return -1;
+
         int offset = 0;
 
         for (const AstClassMember& member : decl->members)
@@ -2648,7 +2671,8 @@ struct Compiler
         uint8_t classReg,
         bool selfCall,
         const Location& location,
-        bool classMethod = false
+        bool classMethod = false,
+        bool symbolSelf = false
     )
     {
         int32_t methodNameCid = bytecode.addConstantString(sref(methodName));
@@ -2657,6 +2681,8 @@ struct Compiler
             CompileError::raise(location, "Exceeded constant limit; simplify the code to compile");
 
         uint8_t form = classMethod ? LBC_SELFCLASS_CLASSMETHOD : selfCall ? 1 : 0;
+        if (symbolSelf)
+            form |= LBC_SELFCLASS_SYMBOL;
         bytecode.emitABC(LOP_CHECKSELFCLASS, selfReg, classReg, form);
         bytecode.emitAux(methodNameCid);
     }
@@ -2947,7 +2973,7 @@ struct Compiler
                 // check being emitted belongs to this call, and that's the line its error must blame
                 setDebugLine(expr);
 
-                emitSelfClassCheck(selfCheck->methodName, selfReg, classReg, expr->self, expr->location);
+                emitSelfClassCheck(selfCheck->methodName, selfReg, classReg, expr->self, expr->location, false, selfCheck->symbol);
 
                 if (boundReg >= 0)
                     selfProvenClass = classMethodOwner.find(func);
@@ -3543,7 +3569,7 @@ struct Compiler
 
         uint8_t classReg = compileClassOperand(callee, rs);
 
-        if (decl->implements.size > 0)
+        if (decl->implements.size > 0 && decl->symbolKind == AstSymbolKind::None)
         {
             // Luwu Traits (rfcs/classes/traits.md): the trait fields come between allocation and the class's own, which
             // are then stored one by one. A nil value is skipped, which keeps the field's current value, as it does
@@ -3947,7 +3973,7 @@ struct Compiler
 
         // Luwu Traits (rfcs/classes/traits.md): a class's trait fields are initialized before its own initializers run,
         // so the object has to exist first. The class's own fields are stored into it afterwards.
-        bool allocForm = decl->implements.size > 0;
+        bool allocForm = decl->implements.size > 0 && decl->symbolKind == AstSymbolKind::None;
 
         if (allocForm)
         {
@@ -4247,6 +4273,16 @@ struct Compiler
         setDebugLine(expr);
         bytecode.emitABC(LOP_CALL, uint8_t(base + 1), multCall ? 0 : uint8_t(argCount + 2), 1);
 
+        // Luwu Symbols (rfcs/symbols.md): `__init` filled in an object, whose field becomes the symbol. The call may have
+        // reused the class operand's register, so it's read again.
+        AstStatClass* decl = classBindingOf(expr->func);
+        if (decl && decl->symbolKind == AstSymbolKind::Class)
+        {
+            uint8_t symbolClassReg = compileClassOperand(unwrapGroups(expr->func), rs);
+            bytecode.emitABC(LOP_NEWOBJECT, base, symbolClassReg, LBC_NEWOBJECT_SYMBOL);
+            bytecode.emitAux(0);
+        }
+
         if (base != target)
             bytecode.emitABC(LOP_MOVE, target, base, 0);
     }
@@ -4280,7 +4316,7 @@ struct Compiler
 
         AstExpr* callee = unwrapGroups(expr->func);
         bool computedDefaults = classPodDefaultsFn.contains(decl);
-        bool hasTraits = decl->implements.size > 0;
+        bool hasTraits = decl->implements.size > 0 && decl->symbolKind == AstSymbolKind::None;
 
         // the class's own fields with their slots, in declaration order: its named fields come first in its layout, and its
         // per-object scoped values (Luwu Traits, rfcs/classes/traits.md) have the slots after them
@@ -6282,6 +6318,16 @@ struct Compiler
 
         RegScope _(this);
 
+        // Luwu Symbols (rfcs/symbols.md): a bodyless symbol is a constant the loader registers, so there's no class to build
+        if (decl->symbolKind == AstSymbolKind::Bodyless)
+        {
+            int32_t cid = bytecode.addConstantSymbol(sref(AstName(decl->declaredName())));
+            checkConstant(cid, decl->name->location);
+            emitLoadK(dest, cid);
+            classLocalFinalized[*classLocal] = true;
+            return;
+        }
+
         bytecode.emitAD(LOP_LOADKX, dest, 0);
 
         // The class's real write has now been emitted (in program order); any closure compiled
@@ -6298,9 +6344,12 @@ struct Compiler
         bytecode.emitAux(0xDEADBEEF);
 
         BytecodeBuilder::ClassShape shape;
-        shape.className = bytecode.addConstantString(sref(decl->name->name));
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class's name is the one written after `class`,
+        // `Node` for `List.Node`. `class.parent` finds the class it's in.
+        shape.className = bytecode.addConstantString(sref(names.getOrAdd(decl->declaredName())));
         checkConstant(shape.className, decl->name->location);
         shape.isTrait = decl->isTrait;
+        shape.isSymbol = decl->symbolKind == AstSymbolKind::Class;
         shape.implementsTraits = decl->implements.size > 0;
 
         // non-null when this class's field defaults are all compile-time constants (see below)
@@ -6519,6 +6568,24 @@ struct Compiler
             );
         }
 
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class or trait is an `own const` field of the
+        // class value, which gets its value with the class value's other fields
+        const std::vector<NestedClassMember>* nestedClasses = nestedClassMembers.find(decl);
+        std::vector<int32_t> nestedClassNames;
+
+        for (size_t i = 0; nestedClasses && i < nestedClasses->size(); ++i)
+        {
+            const NestedClassMember& nested = (*nestedClasses)[i];
+            int32_t nameCid = bytecode.addConstantString(sref(AstName(nested.decl->declaredName())));
+            checkConstant(nameCid, nested.decl->name->location);
+            nestedClassNames.push_back(nameCid);
+
+            uint16_t flags = LBC_CLASSMEMBER_FIELD | LBC_CLASSMEMBER_CONST | LBC_CLASSMEMBER_NESTED | placementFlags(decl, AstClassInherit_Own);
+            if (nested.declaration->visibility == AstClassMemberVisibility::Private)
+                flags |= LBC_CLASSMEMBER_PRIVATE;
+            addStaticSlot(nameCid, flags, 0);
+        }
+
         // Luwu Classes (rfcs/classes): every primary constructor parameter the class body does not
         // restate declares a field of its own, public unless the parameter says otherwise. They are
         // emitted after the body's properties, so a parameter restated in the body keeps the position
@@ -6563,9 +6630,11 @@ struct Compiler
             // order, which differs from member order when the body restates a parameter.
             // Luwu Traits (rfcs/classes/traits.md): only a class has positions. A trait's parameters become fields of the
             // classes implementing it, which have their own constructors.
+            // Luwu Symbols (rfcs/symbols.md): a symbol's field isn't at an offset, and the VM reads its first position.
             shape.propertyPositions.assign(shape.propertyNames.size(), -1);
+            bool hasPositions = !decl->isTrait && decl->symbolKind == AstSymbolKind::None;
 
-            for (size_t i = 0; i < decl->primaryConstructor->args.size && !decl->isTrait; ++i)
+            for (size_t i = 0; i < decl->primaryConstructor->args.size && hasPositions; ++i)
             {
                 int offset = classInstanceMemberOffset(decl, decl->primaryConstructor->args.data[i]->name, /* forWrite= */ false);
                 LUAU_ASSERT(offset >= 0 && size_t(offset) < shape.propertyNames.size());
@@ -6780,6 +6849,17 @@ struct Compiler
             bytecode.emitAux(uint32_t(count));
         }
 
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): the nested classes, declared before this class, come
+        // before the other fields' values, which may use them
+        for (size_t i = 0; nestedClasses && i < nestedClasses->size(); ++i)
+        {
+            int reg = getLocalReg((*nestedClasses)[i].decl->name);
+            LUAU_ASSERT(reg >= 0);
+
+            bytecode.emitABC(LOP_NEWCLASSMEMBER, dest, LBC_NEWCLASSMEMBER_FIELD, uint8_t(reg));
+            bytecode.emitAux(nestedClassNames[i]);
+        }
+
         std::stable_sort(
             staticFieldValues.begin(),
             staticFieldValues.end(),
@@ -6847,7 +6927,7 @@ struct Compiler
             LUAU_ASSERT(exportReg >= 0);
             uint8_t tableReg = uint8_t(exportReg);
 
-            bytecode.emitAD(LOP_LOADK, dest, classConst);
+            emitLoadK(dest, classConst);
             bytecode.emitABC(LOP_SETTABLEKS, dest, tableReg, uint8_t(BytecodeBuilder::getStringHash(sref(decl->name->name))));
             bytecode.emitAux(shape.className);
         }
@@ -7361,7 +7441,7 @@ struct Compiler
             // A name holding a constant (`const LIMIT = 10`) compares like the literal
             if (const Constant* cv = constants.find(alternative.operand); cv && cv->type != Constant::Type_Unknown)
             {
-                compileConstantEqualityJump(value, alternative.operand, *cv, notFlag, jumps);
+                compileEqualityJump(value, alternative.operand, whenMatched, rs, jumps);
                 return;
             }
 
@@ -7430,12 +7510,6 @@ struct Compiler
 
         case AstPatternAlternative::Value:
         {
-            if (const Constant* cv = constants.find(alternative.operand); cv && cv->type != Constant::Type_Unknown)
-            {
-                compileConstantEqualityJump(value, alternative.operand, *cv, notFlag, jumps);
-                return;
-            }
-
             // `none` is a primitive value, so its pattern checks the type and never reads the global
             AstExprGlobal* global = alternative.operand->as<AstExprGlobal>();
             if (global && global->name == "none")
@@ -7446,11 +7520,8 @@ struct Compiler
                 return;
             }
 
-            // `None`, which is a global
-            uint8_t operand = compileExprAuto(alternative.operand, rs);
-            jumps.push_back(bytecode.emitLabel());
-            bytecode.emitAD(whenMatched ? LOP_JUMPIFEQ : LOP_JUMPIFNOTEQ, value, 0);
-            bytecode.emitAux(operand);
+            // A literal, a name holding a constant, or `None`, which is a global
+            compileEqualityJump(value, alternative.operand, whenMatched, rs, jumps);
             return;
         }
         }
@@ -7539,7 +7610,7 @@ struct Compiler
         {
             // fewer values than the elements written
             uint8_t least = allocReg(pattern, 1u);
-            bytecode.emitAD(LOP_LOADK, least, int16_t(countConstant));
+            emitLoadK(least, countConstant);
             failed.push_back(bytecode.emitLabel());
             bytecode.emitAD(LOP_JUMPIFLT, size, 0);
             bytecode.emitAux(least);
@@ -7561,14 +7632,46 @@ struct Compiler
         patchJumps(pattern, failed, bytecode.emitLabel());
     }
 
-    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): a JUMPXEQK* that compares `value` with the constant
-    // `operand` folds to. `notFlag` jumps when they differ.
-    void compileConstantEqualityJump(uint8_t value, AstExpr* operand, const Constant& cv, uint32_t notFlag, std::vector<size_t>& jumps)
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): whether a JUMPXEQK* can compare a register with
+    // `cv`. Any other constant, such as a vector, is compared in a register.
+    static bool hasConstantEqualityJump(const Constant& cv)
     {
-        auto [opc, cid] = getConstantEqualityJump(operand, cv);
+        switch (cv.type)
+        {
+        case Constant::Type_Nil:
+        case Constant::Type_Boolean:
+        case Constant::Type_Number:
+        case Constant::Type_String:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): a jump added to `jumps` that's taken when `value`
+    // equals `operand` (or with `whenMatched` false, when it doesn't). A constant `operand` is compared by JUMPXEQK*
+    // when one fits.
+    void compileEqualityJump(
+        uint8_t value,
+        AstExpr* operand,
+        bool whenMatched,
+        RegScope& rs,
+        std::vector<size_t>& jumps
+    )
+    {
+        if (const Constant* cv = constants.find(operand); cv && hasConstantEqualityJump(*cv))
+        {
+            auto [opc, cid] = getConstantEqualityJump(operand, *cv);
+            jumps.push_back(bytecode.emitLabel());
+            bytecode.emitAD(opc, value, 0);
+            bytecode.emitAux(uint32_t(cid) | (whenMatched ? 0 : 0x80000000));
+            return;
+        }
+
+        uint8_t reg = compileExprAuto(operand, rs);
         jumps.push_back(bytecode.emitLabel());
-        bytecode.emitAD(opc, value, 0);
-        bytecode.emitAux(uint32_t(cid) | notFlag);
+        bytecode.emitAD(whenMatched ? LOP_JUMPIFEQ : LOP_JUMPIFNOTEQ, value, 0);
+        bytecode.emitAux(reg);
     }
 
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `library.function(value, argument)`, or
@@ -9274,8 +9377,16 @@ struct Compiler
             uint8_t subject = subjectReg >= 0 ? uint8_t(subjectReg) : allocReg(expr, 1u);
             if (subjectReg < 0)
             {
-                AstExprLocal read(expr->subject.value->location, expr->subject.local, /* upvalue= */ false);
-                compileExprTemp(&read, subject);
+                const Constant* cv = locstants.find(expr->subject.local);
+                if (cv && cv->type != Constant::Type_Unknown)
+                {
+                    compileExprConstant(expr, cv, subject);
+                }
+                else
+                {
+                    AstExprLocal read(expr->subject.value->location, expr->subject.local, /* upvalue= */ true);
+                    compileExprTemp(&read, subject);
+                }
             }
 
             size_t notOkLabel = compileOkTestJump(expr, subject, /* jumpWhenOk= */ false);
@@ -10749,6 +10860,22 @@ struct Compiler
 
         Constant cv = getConstant(expr->index);
 
+        // Luwu Destructuring (rfcs/destructuring.md): -O0 leaves the number the parser wrote unfolded: read the position from it
+        if (AstExprConstantNumber* number = expr->index->as<AstExprConstantNumber>(); number && expr->positional)
+        {
+            cv.type = Constant::Type_Number;
+            cv.valueNumber = number->value;
+        }
+
+        // Luwu Symbols (rfcs/symbols.md): `x.0` reads a symbol's field, which the VM finds
+        if (expr->positional && cv.type == Constant::Type_Number && cv.valueNumber == 0)
+        {
+            uint8_t rt = compileExprAuto(expr->expr, rs);
+            setDebugLine(expr);
+            bytecode.emitABC(LOP_GETPOSITIONAL, target, rt, LBC_POSITION_ZERO);
+            return;
+        }
+
         if (expr->positional)
         {
             // Luwu collections: an element of a bundle this code built and destructured is already in a register
@@ -10757,7 +10884,7 @@ struct Compiler
 
             // Luwu Destructuring (rfcs/destructuring.md): the parser writes the position as a constant, and a pattern has
             // fewer elements than a function has registers
-            LUAU_ASSERT(cv.type == Constant::Type_Number && cv.valueNumber >= 1 && cv.valueNumber <= 256);
+            LUAU_ASSERT(cv.type == Constant::Type_Number && cv.valueNumber >= 1 && cv.valueNumber <= 255);
             size_t position = size_t(cv.valueNumber) - 1;
 
             // Luwu try expressions: an element of a try result kept in registers
@@ -11987,7 +12114,9 @@ struct Compiler
             // it is sufficient to check this condition once, as if this holds for the first continue, it must hold for all subsequent continues.
             if (loops.back().continueUsed && !continueValidated)
             {
-                validateContinueUntil(loops.back().continueUsed, stat->condition, body, i + 1);
+                // Luwu: a `continue` can be inside this statement's own initializer (`local x = do ... continue ...`), which
+                // leaves this statement's locals unwritten too. Upstream's `continue` is a statement, so it starts at i + 1.
+                validateContinueUntil(loops.back().continueUsed, stat->condition, body, i);
                 continueValidated = true;
                 conditionLocals = localStack.size();
             }
@@ -14282,7 +14411,7 @@ struct Compiler
 
             AstExpr* classExpr = allocator.alloc<AstExprLocal>(loc, node->name, /* upvalue= */ true);
 
-            return SelfClassCheck{classExpr, method.functionName};
+            return SelfClassCheck{classExpr, method.functionName, node->symbolKind == AstSymbolKind::Class};
         }
 
         // Finds the primary constructor parameter a class member restates, if any. `class Card(hash:
@@ -14661,6 +14790,10 @@ struct Compiler
 
         bool visit(AstStatClass* node) override
         {
+            // Luwu Symbols (rfcs/symbols.md): a bodyless symbol is a constant, not a class
+            if (node->symbolKind == AstSymbolKind::Bodyless)
+                return false;
+
             // Luwu Traits (rfcs/classes/traits.md): a trait is never constructed and its members are copied into classes at
             // runtime, so none of the class paths below apply, and it is not a class for construction or isinstance.
             if (node->isTrait)
@@ -14896,6 +15029,13 @@ struct Compiler
         bool visit(AstExprFunction* node) override
         {
             // short-circuits the traversal to make it faster
+            return false;
+        }
+
+        // Luwu Classes (rfcs/classes): a class's field defaults and members compile into functions of their own, so their
+        // upvalue reads aren't this function's. A class is only declared in the main function, which has no upvalues.
+        bool visit(AstStatClass* node) override
+        {
             return false;
         }
 
@@ -15182,6 +15322,9 @@ struct Compiler
     DenseHashMap<AstStatClass*, std::vector<AstStatClass*>> traitCopyResolution{nullptr};
     // Luwu Traits (rfcs/classes/traits.md): each class's copies of its same-file traits' functions
     DenseHashMap<AstStatClass*, std::vector<TraitFunctionCopy>> classTraitCopies{nullptr};
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the classes and traits declared in each class's body, in
+    // declaration order (hoistNestedClasses)
+    DenseHashMap<AstStatClass*, std::vector<NestedClassMember>> nestedClassMembers{nullptr};
 
     // Luwu Traits (rfcs/classes/traits.md): a copy shares the trait function's body, so every function nested in it is copied too: otherwise the class's copy
     // would create closures from the trait's own protos, and luaR_stampownerclass would stamp those with the class. Each
@@ -15402,6 +15545,79 @@ static void setCompileOptionsForNativeCompilation(CompileOptions& options)
     options.typeInfoLevel = 1;
 }
 
+// Luwu Nested Declarations (rfcs/nested-declarations.md): adds `decl` to `body` as the statement it's compiled as, after
+// the classes and traits declared in its body. A class with nested classes is compiled as a copy without them, and
+// `nestedMembers` lists them for it, so the AST walks of compilation see each class once, at the top level.
+static AstStatClass* hoistNestedClasses(
+    AstStatClass* decl,
+    Allocator& allocator,
+    std::vector<AstStat*>& body,
+    DenseHashMap<AstStatClass*, std::vector<Compiler::NestedClassMember>>& nestedMembers
+)
+{
+    std::vector<Compiler::NestedClassMember> members;
+    std::vector<AstClassNestedDeclaration> memberTypes;
+
+    for (const AstClassNestedDeclaration& nested : decl->nestedDeclarations)
+    {
+        if (nested.classDecl)
+            members.push_back({&nested, hoistNestedClasses(nested.classDecl, allocator, body, nestedMembers)});
+        else
+            memberTypes.push_back(nested);
+    }
+
+    if (members.empty())
+    {
+        body.push_back(decl);
+        return decl;
+    }
+
+    AstStatClass* compiled = allocator.alloc<AstStatClass>(*decl);
+    AstClassNestedDeclaration* types = static_cast<AstClassNestedDeclaration*>(allocator.allocate(sizeof(AstClassNestedDeclaration) * memberTypes.size()));
+    std::uninitialized_copy(memberTypes.begin(), memberTypes.end(), types);
+    compiled->nestedDeclarations = AstArray<AstClassNestedDeclaration>{types, memberTypes.size()};
+
+    body.push_back(compiled);
+    nestedMembers[compiled] = std::move(members);
+    return compiled;
+}
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): `root` with every nested class hoisted (hoistNestedClasses), or
+// `root` itself when it has none
+static AstStatBlock* hoistNestedClasses(
+    AstStatBlock* root,
+    Allocator& allocator,
+    DenseHashMap<AstStatClass*, std::vector<Compiler::NestedClassMember>>& nestedMembers
+)
+{
+    bool anyNested = false;
+    for (AstStat* stat : root->body)
+    {
+        AstStatClass* decl = stat->as<AstStatClass>();
+        if (decl && decl->nestedDeclarations.size > 0)
+            anyNested = true;
+    }
+
+    if (!anyNested)
+        return root;
+
+    std::vector<AstStat*> body;
+    for (AstStat* stat : root->body)
+    {
+        if (AstStatClass* decl = stat->as<AstStatClass>())
+            hoistNestedClasses(decl, allocator, body, nestedMembers);
+        else
+            body.push_back(stat);
+    }
+
+    AstStat** statements = static_cast<AstStat**>(allocator.allocate(sizeof(AstStat*) * body.size()));
+    std::copy(body.begin(), body.end(), statements);
+
+    AstStatBlock* hoisted = allocator.alloc<AstStatBlock>(*root);
+    hoisted->body = AstArray<AstStat*>{statements, body.size()};
+    return hoisted;
+}
+
 void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, AstNameTable& names, const CompileOptions& inputOptions)
 {
     LUAU_TIMETRACE_SCOPE("compileOrThrow", "Compiler");
@@ -15430,7 +15646,13 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
             trustTypeAnnotations = true;
     }
 
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): backs the hoisted statements, which compilation uses until
+    // the end
+    Allocator nestedClassAllocator;
+    DenseHashMap<AstStatClass*, std::vector<Compiler::NestedClassMember>> nestedClassMembers{nullptr};
     AstStatBlock* root = parseResult.root;
+    if (FFlag::LuwuClasses)
+        root = hoistNestedClasses(root, nestedClassAllocator, nestedClassMembers);
 
     // gathers all functions with the invariant that all function references are to functions earlier in the list
     // for example, function foo() return function() end end will result in two vector entries, [0] = anonymous and [1] = foo
@@ -15443,6 +15665,7 @@ void compileOrThrow(BytecodeBuilder& bytecode, const ParseResult& parseResult, A
 
     Compiler compiler(bytecode, options, names);
     compiler.trustTypeAnnotations = trustTypeAnnotations;
+    compiler.nestedClassMembers = std::move(nestedClassMembers);
     compiler.nativeModule = (mainFlags & LPF_NATIVE_MODULE) != 0;
 
     // Backing storage for AstExprFunction/AstStatBlock/AstStatReturn/AstStatAssign nodes synthesized

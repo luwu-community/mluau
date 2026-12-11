@@ -22,10 +22,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 luau-codegen = []
 luau-vector4 = []
-# Luau's user-defined classes support is experimental upstream (gated behind
-# fastflags prefixed `Debug*`) and its shape may still change, so bindings for it
-# are opt-in.
-luwu-classes = []
+# The Luwu language: classes, traits, builtin classes and the other Luwu libraries. Parts of it are still behind
+# `Debug*` fastflags and may change, so bindings for it are opt-in.
+luwu = ["none-primitive"]
 # Luwu's type checker and linter (luaanalysis.h). Analysis nearly doubles the C++ compiled, so it's opt-in.
 luwu-analysis = []
 none-primitive = []

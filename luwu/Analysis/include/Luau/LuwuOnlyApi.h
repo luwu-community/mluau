@@ -1,6 +1,9 @@
 // This file is part of the Luwu programming language and is licensed under MIT License; see LICENSE.txt for details
 #pragma once
 
+#include "Luau/TypesLibraryNames.h"
+
+#include <string>
 #include <string_view>
 
 namespace Luau
@@ -43,7 +46,8 @@ inline bool isLuwuOnlyMember(std::string_view library, std::string_view member)
 {
     // Upstream's `class` library has `isinstance` too, and `classof` where Luwu has `of`
     if (library == "class")
-        return member == "of" || member == "name" || member == "implements" || member == "fields" || member == "Opaque";
+        return member == "of" || member == "name" || member == "implements" || member == "fields" || member == "Opaque" || member == "parent" ||
+               member == "children";
     if (library == "table")
         return member == "discard";
     if (library == "buffer" && isBatchedBufferMember(member))
@@ -54,15 +58,18 @@ inline bool isLuwuOnlyMember(std::string_view library, std::string_view member)
     if (library == "string")
         return member == "trim" || member == "trimstart" || member == "trimend" || member == "startswith" || member == "endswith" ||
                member == "contains" || member == "replace" || member == "text";
+    // Luwu runtime types library: the runtime `types` library's members that type functions' `types` lacks, and
+    // `debug.fflags`
+    if (library == "types" && isRuntimeTypesName(std::string(member).c_str()))
+        return true;
+    if (library == "debug")
+        return member == "fflags";
     // Luwu try expressions
     if (library == "types")
         return member == "raises";
     // Luwu Integers (rfcs/integers.md): the members upstream Luau 0.730's `integer` library didn't have
     if (library == "integer")
         return isLuwuOnlyIntegerMember(member);
-    // Luwu object notation: a library of its own, which upstream doesn't have at all
-    if (library == "luwon")
-        return true;
     return false;
 }
 
@@ -76,7 +83,7 @@ inline bool isLuwuOnlyGlobal(std::string_view name)
     // Luwu structured runtime errors: the error variants and the globals that raise them
     if (name == "Error" || name == "unreachable" || name == "todo")
         return true;
-    return name == "collections" || name == "bundle" || name == "serialization";
+    return name == "collections" || name == "bundle" || name == "serialization" || name == "ast";
 }
 
 } // namespace Luau

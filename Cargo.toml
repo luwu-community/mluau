@@ -25,12 +25,13 @@ members = ["mlua-sys"]
 default = ["dynamic-userdata", "bytes", "none-primitive", "serde"]
 luau-jit = ["ffi/luau-codegen"]
 luau-vector4 = ["ffi/luau-vector4"]
-# Luwu's user-defined classes (luwu rfcs/classes.md), which diverge from upstream Luau's. Still
-# experimental (gated behind fastflags prefixed `Debug*`) and its shape may still change, so this is opt-in.
-luwu-classes = ["ffi/luwu-classes"]
+# The Luwu language and its libraries (classes, traits, builtin classes, `try`, the runtime `types` library, ...),
+# with `none` and `None` in scope. Parts of it are still behind `Debug*` fastflags and may change, so it's opt-in.
+luwu = ["ffi/luwu", "none-primitive"]
 # Luwu's type checker and linter, through `mluau::ffi`'s luwu_analysis_* functions
 luwu-analysis = ["ffi/luwu-analysis"]
-# Custom `none` primitive in mluau/luau
+# The `none` primitive, for values like JSON's null. Without the `luwu` feature it isn't a global: the embedder exposes
+# it if scripts should name it.
 none-primitive = ["ffi/none-primitive"]
 
 serde = ["dep:serde", "bstr/serde", "none-primitive"]

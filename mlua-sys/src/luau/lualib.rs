@@ -15,14 +15,14 @@ pub const LUA_MATHLIBNAME: *const c_char = cstr!("math");
 pub const LUA_DBLIBNAME: *const c_char = cstr!("debug");
 pub const LUA_VECLIBNAME: *const c_char = cstr!("vector");
 pub const LUA_INTLIBNAME: *const c_char = cstr!("integer");
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
+pub const LUA_TYPESLIBNAME: *const c_char = cstr!("types");
+#[cfg(feature = "luwu")]
 pub const LUA_CLASSLIBNAME: *const c_char = cstr!("class");
-#[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+#[cfg(feature = "luwu")]
 pub const LUA_COLLECTIONSLIBNAME: *const c_char = cstr!("collections");
-#[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+#[cfg(feature = "luwu")]
 pub const LUA_BUNDLELIBNAME: *const c_char = cstr!("bundle");
-#[cfg(feature = "luwu-classes")]
-pub const LUA_LUWONLIBNAME: *const c_char = cstr!("luwon");
 
 unsafe extern "C-unwind" {
     pub fn luaopen_base(L: *mut lua_State) -> c_int;
@@ -37,22 +37,26 @@ unsafe extern "C-unwind" {
     pub fn luaopen_debug(L: *mut lua_State) -> c_int;
     pub fn luaopen_vector(L: *mut lua_State) -> c_int;
     pub fn luaopen_integer(L: *mut lua_State) -> c_int;
-    #[cfg(feature = "luwu-classes")]
+    // Luwu runtime types library: the values `v.type` gives for primitive types
+    #[cfg(feature = "luwu")]
+    pub fn luaopen_types(L: *mut lua_State) -> c_int;
+    #[cfg(feature = "luwu")]
     pub fn luaopen_class(L: *mut lua_State) -> c_int;
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn luaopen_collections(L: *mut lua_State) -> c_int;
     // Luwu bundles: `bundle.pack`, `bundle.unpack` and `bundle.concat`, which `.(a, b)` calls
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn luaopen_bundle(L: *mut lua_State) -> c_int;
     // Luwu try expressions: the `Ok`, `Err`, `Some` and `None` globals
-    #[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+    #[cfg(feature = "luwu")]
     pub fn luaopen_result(L: *mut lua_State) -> c_int;
-    // Luwu object notation: lives in luwu's Config library, next to the parser it reads `.luwon` text with
-    #[cfg(feature = "luwu-classes")]
-    pub fn luaopen_luwon(L: *mut lua_State) -> c_int;
     // Luwu serialization: in luwu's Serialization library, which sets the `serialization` global itself
-    #[cfg(feature = "luwu-classes")]
+    #[cfg(feature = "luwu")]
     pub fn luaopen_serialization(L: *mut lua_State) -> c_int;
+
+    // Luwu ast library: in luwu's AstLib library, which sets the `ast` global itself
+    #[cfg(feature = "luwu")]
+    pub fn luaopen_ast(L: *mut lua_State) -> c_int;
 
     // open all builtin libraries
     pub fn luaL_openlibs(L: *mut lua_State);

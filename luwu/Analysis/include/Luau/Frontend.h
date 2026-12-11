@@ -227,7 +227,9 @@ struct Frontend
         std::string_view source,
         const std::string& packageName,
         bool captureComments,
-        bool typeCheckForAutocomplete = false
+        bool typeCheckForAutocomplete = false,
+        // Luwu: the language the definitions are written in
+        Language language = Language::Luwu
     );
 
     // Batch module checking. Queue modules and check them together, retrieve results with 'getCheckResult'
@@ -340,5 +342,9 @@ ModulePtr check(
     Frontend::Stats& stats,
     std::function<void(const ModuleName&, std::string)> writeJsonLog
 );
+
+// Luwu: parses a definition source the way loadDefinitionFile does, with its comments, for reading the doc comments of
+// a module registerBuiltinGlobals declared (GlobalTypes::builtinModules)
+SourceModule parseDefinitionSource(const ModuleName& name, std::string_view source);
 
 } // namespace Luau

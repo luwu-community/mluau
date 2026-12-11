@@ -2174,6 +2174,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         if (knownTag && tagOp(OP_A(inst)) != LUA_TOBJECT)
             break;
 
+        // Every operand is loaded before the tag branch. A spilled one restored after it would be restored on the object
+        // path alone, while the allocator counts it as restored on both, so later uses would read a stale register.
+        RegisterX64 value = regOp(OP_B(inst));
+        RegisterX64 classdef = regOp(OP_C(inst));
         Label done;
 
         if (!knownTag)
@@ -2182,7 +2186,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.jcc(ConditionX64::NotEqual, done);
         }
 
-        build.cmp(regOp(OP_C(inst)), qword[regOp(OP_B(inst)) + offsetof(LuauObject, lclass)]);
+        build.cmp(classdef, qword[value + offsetof(LuauObject, lclass)]);
         build.setcc(ConditionX64::Equal, byteReg(inst.regX64));
 
         build.setLabel(done);
@@ -2616,7 +2620,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         tmp1.free();
 
-        if (OP_C(inst).kind == IrOpKind::Undef || isGCO(tagOp(OP_C(inst))))
+        if (OP_C(inst).kind == IrOpKind::Undef || needsBarrier(tagOp(OP_C(inst))))
         {
             callBarrierObject(
                 regs, build, tmp2.release(), {}, regOp(OP_B(inst)), OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst))
@@ -2639,6 +2643,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             // Fail to fallback on 'nil' (falsy)
             build.cmp(memRegTagOp(OP_A(inst)), LUA_TNIL);
+            jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
+
+            // Luwu: `none` is falsy (l_isfalse)
+            build.cmp(memRegTagOp(OP_A(inst)), LUA_TSYMNONE);
             jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
 
             // Skip value test if it's not a boolean (truthy)
@@ -2862,6 +2870,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ScopedRegX64 tmp{regs, SizeX64::qword};
         build.mov(tmp.reg, qword[regOp(OP_A(inst)) + offsetof(LuauObject, lclass)]);
         build.cmp(tmp.reg, regOp(OP_B(inst)));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        break;
+    }
+    case IrCmd::CHECK_SYMBOL_CLASS:
+    {
+        ScopedRegX64 tmp{regs, SizeX64::dword};
+        build.mov(tmp.reg, regOp(OP_A(inst)));
+        build.shr(tmp.reg, LUAY_ID_SHIFT);
+        build.cmp(tmp.reg, dword[regOp(OP_B(inst)) + offsetof(LuauClass, symbolid)]);
         jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         break;
     }
@@ -3176,6 +3193,13 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         Label fresh;
         Label matched;
         ScopedRegX64 tmp{regs, SizeX64::qword};
+        bool mayBeObject = OP_B(inst).kind != IrOpKind::Constant || tagOp(OP_B(inst)) == LUA_TOBJECT;
+
+        // Every operand is loaded before the first branch. A spilled one restored after `matched`'s branch would be
+        // restored on the object path alone, while the allocator counts it as restored on both.
+        RegisterX64 object = noreg;
+        if (mayBeObject)
+            object = regOp(OP_C(inst));
 
         if (OP_B(inst).kind == IrOpKind::Constant)
             build.mov(dwordReg(tmp.reg), tagOp(OP_B(inst)));
@@ -3184,11 +3208,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.cmp(byte[storage + offsetof(LuauStorage, elementtag)], byteReg(tmp.reg));
         jumpOrAbortOnUndefNoFinalize(ConditionX64::NotEqual, OP_D(inst), index, next, fresh);
 
-        if (OP_B(inst).kind != IrOpKind::Constant || tagOp(OP_B(inst)) == LUA_TOBJECT)
+        if (mayBeObject)
         {
             build.cmp(dwordReg(tmp.reg), LUA_TOBJECT);
             build.jcc(ConditionX64::NotEqual, matched);
-            build.mov(tmp.reg, qword[regOp(OP_C(inst)) + offsetof(LuauObject, lclass)]);
+            build.mov(tmp.reg, qword[object + offsetof(LuauObject, lclass)]);
             build.cmp(tmp.reg, qword[storage + offsetof(LuauStorage, elementclass)]);
             jumpOrAbortOnUndefNoFinalize(ConditionX64::NotEqual, OP_D(inst), index, next, fresh);
             build.setLabel(matched);
@@ -3213,6 +3237,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // after a branch to it would be stored only on the path that skipped it
         ScopedRegX64 flags{regs, SizeX64::qword};
         ScopedRegX64 offset{regs, SizeX64::qword};
+
+        // Luwu Symbols (rfcs/symbols.md): a symbol class's values are symbols, which the fallback builds
+        build.cmp(dword[classReg + offsetof(LuauClass, symbolid)], -1);
+        build.jcc(ConditionX64::NotEqual, fail);
 
         // Luwu Traits (rfcs/classes/traits.md): ALLOC keeps the constant defaults, but needs the traits implemented
         if (inst.cmd == IrCmd::CHECK_CLASS_ALLOCATABLE)
@@ -3437,12 +3465,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // such as SET_UPVALUE. This is the same code as BARRIER_TABLE_FORWARD except for the barrier
         // function it calls.
         Label skip;
+        Label symbol;
+        int ratag = OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst));
 
         ScopedRegX64 tmp{regs, SizeX64::qword};
 
-        checkObjectBarrierConditions(
-            build, tmp.reg, regOp(OP_A(inst)), noreg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)), skip
-        );
+        checkObjectBarrierConditions(build, tmp.reg, regOp(OP_A(inst)), noreg, OP_B(inst), ratag, skip, symbol);
 
         {
             ScopedSpills spillGuard(regs);
@@ -3454,6 +3482,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             callWrap.call(qword[rNativeContext + offsetof(NativeContext, luaC_barrierf)]);
         }
 
+        callBarrierSymbol(regs, build, noreg, OP_B(inst), ratag, skip, symbol);
         build.setLabel(skip);
         break;
     }
@@ -3463,12 +3492,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::BARRIER_TABLE_FORWARD:
     {
         Label skip;
+        Label symbol;
+        int ratag = OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst));
 
         ScopedRegX64 tmp{regs, SizeX64::qword};
 
-        checkObjectBarrierConditions(
-            build, tmp.reg, regOp(OP_A(inst)), noreg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)), skip
-        );
+        checkObjectBarrierConditions(build, tmp.reg, regOp(OP_A(inst)), noreg, OP_B(inst), ratag, skip, symbol);
 
         {
             ScopedSpills spillGuard(regs);
@@ -3480,6 +3509,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             callWrap.call(qword[rNativeContext + offsetof(NativeContext, luaC_barriertable)]);
         }
 
+        callBarrierSymbol(regs, build, noreg, OP_B(inst), ratag, skip, symbol);
         build.setLabel(skip);
         break;
     }

@@ -66,11 +66,11 @@ mod macros;
 
 mod buffer;
 mod chunk;
-#[cfg(any(feature = "luwu-classes", doc))]
+#[cfg(any(feature = "luwu", doc))]
 mod class;
-#[cfg(any(feature = "luwu-classes", doc))]
+#[cfg(any(feature = "luwu", doc))]
 mod native;
-#[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+#[cfg(feature = "luwu")]
 mod collections;
 mod conversion;
 mod debug;
@@ -129,15 +129,15 @@ pub use crate::{
     vector::Vector,
 };
 
-#[cfg(any(feature = "luwu-classes", doc))]
-#[cfg_attr(docsrs, doc(cfg(feature = "luwu-classes")))]
+#[cfg(any(feature = "luwu", doc))]
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu")))]
 pub use crate::class::{Class, Object};
-#[cfg(any(feature = "luwu-classes", doc))]
-#[cfg_attr(docsrs, doc(cfg(feature = "luwu-classes")))]
+#[cfg(any(feature = "luwu", doc))]
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu")))]
 pub use crate::native::{NativeClass, NativeClassBuilder, NativeRef, NativeRefMut, NativeTraitBuilder};
 
-#[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "luwu-classes", feature = "none-primitive"))))]
+#[cfg(feature = "luwu")]
+#[cfg_attr(docsrs, doc(cfg(feature = "luwu")))]
 pub use crate::collections::{LuwuOption, LuwuResult};
 
 #[cfg(feature = "serde")]

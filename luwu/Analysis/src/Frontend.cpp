@@ -163,11 +163,18 @@ static void generateDocumentationSymbols(TypeId ty, const std::string& rootName)
     }
 }
 
-static ParseResult parseSourceForModule(std::string_view source, Luau::SourceModule& sourceModule, bool captureComments)
+static ParseResult parseSourceForModule(
+    std::string_view source,
+    Luau::SourceModule& sourceModule,
+    bool captureComments,
+    Language language = Language::Luwu
+)
 {
     ParseOptions options;
     options.allowDeclarationSyntax = true;
     options.captureComments = captureComments;
+    options.language = language;
+    sourceModule.language = language;
 
     Luau::ParseResult parseResult = Luau::Parser::parse(source.data(), source.size(), *sourceModule.names, *sourceModule.allocator, options);
     sourceModule.root = parseResult.root;
@@ -181,6 +188,15 @@ static ParseResult parseSourceForModule(std::string_view source, Luau::SourceMod
     }
 
     return parseResult;
+}
+
+SourceModule parseDefinitionSource(const ModuleName& name, std::string_view source)
+{
+    SourceModule sourceModule;
+    sourceModule.name = name;
+    sourceModule.humanReadableName = name;
+    parseSourceForModule(source, sourceModule, /* captureComments */ true);
+    return sourceModule;
 }
 
 static void persistCheckedTypes(ModulePtr checkedModule, GlobalTypes& globals, ScopePtr targetScope, const std::string& packageName)
@@ -239,7 +255,8 @@ LoadDefinitionFileResult Frontend::loadDefinitionFile(
     std::string_view source,
     const std::string& packageName,
     bool captureComments,
-    bool typeCheckForAutocomplete
+    bool typeCheckForAutocomplete,
+    Language language
 )
 {
     LUAU_TIMETRACE_SCOPE("loadDefinitionFile", "Frontend");
@@ -248,7 +265,7 @@ LoadDefinitionFileResult Frontend::loadDefinitionFile(
     sourceModule.name = packageName;
     sourceModule.humanReadableName = packageName;
 
-    Luau::ParseResult parseResult = parseSourceForModule(source, sourceModule, captureComments);
+    Luau::ParseResult parseResult = parseSourceForModule(source, sourceModule, captureComments, language);
     if (parseResult.errors.size() > 0)
         return LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), nullptr};
 
@@ -2018,6 +2035,10 @@ ModulePtr Frontend::check(
                 prepareModuleScope(name, scope, forAutocomplete);
         };
 
+        // Upstream 0.742 (LuauSplitIceHandler): each check gets its own reporter. Modules are checked on several threads,
+        // and the reporter stores the name of the module it reports for.
+        InternalErrorReporter moduleIceHandler{iceHandler.onInternalError, sourceModule.name};
+
         try
         {
             return Luau::check(
@@ -2025,7 +2046,7 @@ ModulePtr Frontend::check(
                 mode,
                 requireCycles,
                 builtinTypes,
-                NotNull{&iceHandler},
+                NotNull{&moduleIceHandler},
                 NotNull{forAutocomplete ? &moduleResolverForAutocomplete : &moduleResolver},
                 NotNull{fileResolver},
                 environmentScope ? *environmentScope : globals.globalScope,
@@ -2047,11 +2068,12 @@ ModulePtr Frontend::check(
     }
     else
     {
+        InternalErrorReporter moduleIceHandler{iceHandler.onInternalError, sourceModule.name};
         TypeChecker typeChecker(
             forAutocomplete ? globalsForAutocomplete.globalScope : globals.globalScope,
             forAutocomplete ? &moduleResolverForAutocomplete : &moduleResolver,
             builtinTypes,
-            &iceHandler
+            &moduleIceHandler
         );
 
         if (prepareModuleScope)

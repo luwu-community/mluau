@@ -39,6 +39,9 @@ enum MismatchNotation : uint8_t
 // The legend for `notation`, a help; an empty string when it uses none of the notation or help is off.
 std::string mismatchNotationLegend(uint8_t notation, const Helpifier& helpifier);
 
+// Luwu builtin classes: the message for a builtin library or library member `name` that `flags` turn on
+std::string disabledBuiltinMessage(const std::string& name, const std::vector<std::string>& flags, bool showHelp);
+
 // Luwu (helpful subtyping errors): the `TypeMismatch::contextVerb` phrases for a mismatch in a function's
 // parameters and in its return values. The renderer words the rest of the message by which one it is.
 inline constexpr const char* mismatchContextFunctionTakes = "this function to take";
@@ -153,6 +156,13 @@ struct UnknownSymbol
         NotAModule,
         // `x` is a required module that exports no type `A`
         NotExported,
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): `x` is a type with no member type `A`
+        NoMemberType,
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): `x.A` is a private member type of the class `x`
+        PrivateMemberType,
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): `A` alone in a class's body, where its member type is
+        // `Self.A`
+        SelfMemberType,
     };
     Qualifier qualifier = Qualifier::Unknown;
     Name module;
@@ -192,6 +202,8 @@ struct UnknownSymbol
         }
     };
     std::optional<TraitQualifier> traitQualifier;
+    // Luwu builtin classes: the fast flags still off for a builtin library this names (`collections`)
+    std::vector<std::string> disabledFlags;
     // Luwu: whether the message carries help (see Helpifier)
     bool showHelp = true;
 
@@ -215,6 +227,10 @@ struct UnknownProperty
     // Luwu Traits (rfcs/classes/traits.md): `key` names a trait the object's class implements (`cat.Animal`), so the help
     // suggests a trait-scoped read (`cat:Animal.species`)
     bool traitScoped = false;
+    // Luwu builtin classes: the fast flags still off for a builtin library member this names (`collections.Text`), and
+    // that library
+    std::vector<std::string> disabledFlags;
+    Name library;
     // Luwu: whether the message carries help (see Helpifier)
     bool showHelp = true;
 
@@ -620,6 +636,8 @@ struct PrivatePropertyAccess
     bool isFunction = false;
     // the class that declares the member, which may be an ancestor of `table`'s class
     Name className;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): "class" or "trait" for a nested class or trait, or nullptr
+    const char* nestedKind = nullptr;
 
     bool operator==(const PrivatePropertyAccess& rhs) const;
 };

@@ -75,17 +75,22 @@ LUAU_FASTFLAGVARIABLE(DebugLuwuIntegers)
 // bytecode (version 200) with OKTEST.
 LUAU_FASTFLAGVARIABLE(DebugLuwuOkOperators)
 
+// Luwu Symbols (rfcs/symbols.md): `symbol Name(field: T)` and `symbol class Name`, values that compare by declaration and
+// payload and live in the TValue. A Debug flag while it's in progress. The parser gates the syntax, and while it is on
+// the compiler emits WIP bytecode (version 200), whose constants include symbol declarations. Needs LuwuClasses.
+LUAU_FASTFLAGVARIABLE(DebugLuwuSymbols)
+
 // Luwu bundles: the `bundle` library, its classes, and the compiler's fastcalls and unfolding for it. A prototype whose
 // API can still change. Needs LuwuClasses.
 LUAU_FASTFLAGVARIABLE(DebugLuwuBundles)
 
 // Luwu Unicode text handling: string.lowercase, uppercase, casefold, encoding, transcode, textsub and textlen, and
 // utf8.graphemes, normalize, sub and reverse. In progress, and off means the libraries are exactly upstream's.
-LUAU_FASTFLAGVARIABLE(LuwuUnicodeText)
+LUAU_FASTFLAGVARIABLE(DebugLuwuUnicodeText)
 
 // Luwu Unicode Identifiers (rfcs/unicode-identifiers.md): names in .luwu files may use XID_Start and XID_Continue
 // characters and are normalized to NFC. In progress; off, a non-ASCII name is a syntax error as upstream.
-LUAU_FASTFLAGVARIABLE(LuwuUnicodeIdentifiers)
+LUAU_FASTFLAGVARIABLE(DebugLuwuUnicodeIdentifiers)
 
 // Luwu: hashes strings longer than 16 bytes with Luau::fastStringHash (Luau/StringHash.h) instead of upstream's hash, in
 // the VM and in the slot hints the compiler writes into bytecode. A VM reads it once when it's created. Turning it off
@@ -96,10 +101,33 @@ LUAU_FASTFLAGVARIABLE(LuwuFastStringHash)
 // and a call it still can't inline is a compile error at the call. In progress, so a Debug flag.
 LUAU_FASTFLAGVARIABLE(DebugLuwuEncourageInline)
 
+// Luwu Serialization (rfcs/serialization.md): the `serialization` library (`Codec`, `serialization.Json`) and its
+// builtin definitions. A prototype whose API can still change. Needs LuwuClasses and LuwuTraits.
+LUAU_FASTFLAGVARIABLE(DebugLuwuSerialization)
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): types, classes and traits declared inside class and trait
+// bodies, type entries in table types and dotted type declarations. In progress, so a Debug flag; while it is on, the
+// compiler emits WIP bytecode (version 200) for nested classes.
+LUAU_FASTFLAGVARIABLE(DebugLuwuNestedDeclarations)
+
 // Luwu: string.format and interpolated strings compile to a fastcall (LBF_STRING_FORMAT). While it is on, the compiler
 // emits WIP bytecode (version 200), which a VM without the builtin can't run.
 LUAU_FASTFLAGVARIABLE(LuwuStringFormatFastcall)
 
-// Luwu Serialization (rfcs/serialization.md): the `serialization` library (`Codec`, `serialization.Json`) and its
-// builtin definitions. A prototype whose API can still change. Needs LuwuClasses and LuwuTraits.
-LUAU_FASTFLAGVARIABLE(DebugLuwuSerialization)
+// Luwu runtime types library: opens the `types` global at runtime with the values `v.type` gives for primitive types.
+// In progress, so a Debug flag. Off, `types` is nil at runtime as it is in upstream Luau.
+LUAU_FASTFLAGVARIABLE(DebugLuwuRuntimeTypesLibrary)
+
+// Luwu runtime types library: gates type checking from a runtime. That is the Analysis C API (luaanalysis.h) now, and
+// the `types` library's checker functions (`types.check`, `types.parse`, `types.analyze`) later. In progress, so a
+// Debug flag. Off, `luwu_analysis_new` gives NULL.
+LUAU_FASTFLAGVARIABLE(DebugLuwuRuntimeAnalysis)
+
+// Luwu: `debug.fflags`, which lists the boolean fast flags and whether each is on. In progress, so a Debug flag; off,
+// `debug` has no `fflags` as in upstream Luau.
+LUAU_FASTFLAGVARIABLE(DebugLuwuFFlagsReflection)
+
+// Luwu ast library: the `ast` library, which parses Luwu source into syntax tree nodes Luwu code can read and query.
+// A prototype whose API can still change. Needs LuwuClasses, LuwuTraits, DebugLuwuBuiltinClasses for its NodeList and
+// DebugLuwuTryExpressions for the Ok and Err its parse functions give.
+LUAU_FASTFLAGVARIABLE(DebugLuwuAstLibrary)

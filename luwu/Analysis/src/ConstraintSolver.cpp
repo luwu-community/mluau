@@ -310,8 +310,25 @@ struct InstantiationQueuer : IterativeTypeVisitor
     {
     }
 
+    // Luwu: skip types that another module's solver made. That module finished solving, and this solver can't expand
+    // or reduce its types. Upstream walks them on every call. On large imported types that walk dominated solving.
+    // Persistent types are still walked: global definitions (the type function `types` library among them) hold
+    // aliases that are expanded where they're used.
+    bool isLocal(TypeId ty) const
+    {
+        return ty->owningArena == solver->arena || ty->persistent;
+    }
+
+    bool visit(TypeId ty) override
+    {
+        return isLocal(ty);
+    }
+
     bool visit(TypeId ty, const PendingExpansionType& petv) override
     {
+        if (!isLocal(ty))
+            return false;
+
         if (FFlag::LuwuGenericNominals)
             solver->queueExpansion(ty, scope, location);
         else
@@ -321,6 +338,9 @@ struct InstantiationQueuer : IterativeTypeVisitor
 
     bool visit(TypeId ty, const TypeFunctionInstanceType&) override
     {
+        if (!isLocal(ty))
+            return false;
+
         if (!solver->typeFunctionsToFinalize.contains(ty))
             solver->typeFunctionsToFinalize[ty] = solver->pushConstraint(scope, location, ReduceConstraint{ty});
         return true;
@@ -331,7 +351,7 @@ struct InstantiationQueuer : IterativeTypeVisitor
         // Luwu Generic Nominals (rfcs/generics-on-extern-types.md): an instantiation is walked through its type arguments, where a pending alias
         // reference can be. A class's template is not: its own references were queued when it was declared.
         if (FFlag::LuwuGenericNominals && etv.genericTemplate && etv.hasUnresolvedGenerics)
-            return true;
+            return isLocal(ty);
 
         return false;
     }
@@ -857,7 +877,7 @@ void ConstraintSolver::initFreeTypeTracking()
         unsolvedConstraints.emplace_back(c);
         NotNull<const Constraint> borrow{c.get()};
 
-        auto [types, typePacks] = c->getMaybeMutatedTypes();
+        auto [types, typePacks] = c->getMaybeMutatedTypes(arena);
 
         for (auto ty : types)
         {
@@ -1495,14 +1515,22 @@ bool ConstraintSolver::tryDispatch(const NameConstraint& c, NotNull<const Constr
         if (c.synthetic && !utv->name)
             utv->syntheticName = c.name;
         else
+        {
             utv->name = c.name;
+            utv->instantiatedTypeParams = c.typeParameters;
+            utv->instantiatedTypePackParams = c.typePackParameters;
+        }
     }
     else if (IntersectionType* itv = getMutable<IntersectionType>(target))
     {
         if (c.synthetic && !itv->name)
             itv->syntheticName = c.name;
         else
+        {
             itv->name = c.name;
+            itv->instantiatedTypeParams = c.typeParameters;
+            itv->instantiatedTypePackParams = c.typePackParameters;
+        }
     }
     else if (FunctionType* ftv = getMutable<FunctionType>(target))
     {
@@ -1928,6 +1956,8 @@ static bool fitsExpectedType(NotNull<Subtyping> subtyping, NotNull<Scope> scope,
     return true;
 }
 
+static std::optional<TypeId> selectExpectedNominal(const FunctionType* ftv, TypeId expectedType);
+
 // Argument matching alone often leaves a generic nominal type's type argument totally
 // unconstrained (e.g. `E` in `function ok<T, E>(value: T): Result<T, E>` -- nothing about the
 // call site's arguments says anything about `E`). Left alone, that generic defaults to
@@ -1945,10 +1975,14 @@ static void patchUnconstrainedGenericsFromExpectedType(
     NotNull<Scope> scope
 )
 {
-    const ExternType* retEt = returnedNominal(get<FunctionType>(overloadFn));
-    const ExternType* expectedEt = get<ExternType>(follow(expectedType));
-    if (!namesSameNominal(retEt, expectedEt))
+    // `Ok(nil)` returned as an `Ok<T?> | Err<E>` takes the union's `Ok<T?>`
+    const FunctionType* overload = get<FunctionType>(overloadFn);
+    std::optional<TypeId> expected = selectExpectedNominal(overload, expectedType);
+    if (!expected)
         return;
+
+    const ExternType* retEt = returnedNominal(overload);
+    const ExternType* expectedEt = get<ExternType>(*expected);
 
     for (size_t i = 0; i < retEt->instantiatedTypeParams.size(); ++i)
     {
@@ -2032,7 +2066,6 @@ static void patchUnconstrainedGenericsFromDefaults(TypeId overloadFn, NotNull<Sc
     }
 }
 
-static std::optional<TypeId> selectExpectedNominal(const FunctionType* ftv, TypeId expectedType);
 
 // Luwu: the first type function in an argument the solver hasn't reduced yet (`Same<'a>` in `Box<Same<'a>>`)
 struct PendingTypeFunctionFinder : TypeOnceVisitor
@@ -4202,6 +4235,19 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
         else
             unpack(builtinTypes->errorType);
     }
+    else if (const ExternType* bundle = get<ExternType>(iteratorTy); bundle && isBundle(bundle) && bundle->indexer)
+    {
+        // Luwu bundles: iterating a bundle gives each position's index and the type any position holds, which is the
+        // bundle's indexer. `BigBundle`'s `__iter` can't spell that type. A position can hold nil, so unlike a table's
+        // values these aren't refined to exclude it.
+        const TypeId expectedVariables[] = {builtinTypes->numberType, bundle->indexer->indexResultType};
+        for (size_t i = 0; i < c.variables.size(); ++i)
+        {
+            TypeId expected = i < std::size(expectedVariables) ? expectedVariables[i] : builtinTypes->nilType;
+            unify(constraint, c.variables[i], expected);
+            bind(constraint, c.variables[i], expected);
+        }
+    }
     else if (std::optional<TypeId> iterFn = findMetatableEntry(builtinTypes, errors, iteratorTy, "__iter", Location{}))
     {
         if (isBlocked(*iterFn))
@@ -4803,6 +4849,10 @@ bool ConstraintSolver::isBlocked(TypeId ty) const
 
     if (auto tfit = get<TypeFunctionInstanceType>(ty))
     {
+        // Luwu: an instance another module's solver made never blocks anything. Nothing in this module can reduce it or
+        // change its state.
+        if (ty->owningArena != arena && !ty->persistent)
+            return false;
         if (tfit->state != TypeFunctionInstanceState::Unsolved)
             return false;
         return uninhabitedTypeFunctions.contains(ty) == false;
@@ -4816,7 +4866,7 @@ bool ConstraintSolver::isBlocked(TypePackId tp) const
     tp = follow(tp);
 
     if (get<TypeFunctionInstanceTypePack>(tp))
-        return uninhabitedTypeFunctions.contains(tp) == false;
+        return (tp->owningArena == arena || tp->persistent) && uninhabitedTypeFunctions.contains(tp) == false;
 
     return nullptr != get<BlockedTypePack>(tp);
 }

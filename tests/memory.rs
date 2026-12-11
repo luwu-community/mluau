@@ -31,10 +31,12 @@ fn test_memory_limit() -> Result<()> {
     lua.set_memory_limit(0)?;
     f.call::<()>(()).expect("should trigger no memory limit");
 
-    // Test memory limit during chunk loading
+    // Test memory limit during chunk loading. A small chunk can load into free blocks of pages Luau already holds
+    // without calling the allocator. This chunk's 4 KiB string constant is bigger than Luau's largest page block
+    // (1024 bytes).
     lua.set_memory_limit(1024)?;
     match lua
-        .load("local t = {}; for i = 1,10000 do t[i] = i end")
+        .load(format!("return '{}'", "x".repeat(4096)))
         .into_function()
     {
         Err(Error::MemoryError(_)) => {}

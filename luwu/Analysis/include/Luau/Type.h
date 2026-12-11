@@ -822,6 +822,9 @@ struct ExternType
     std::shared_ptr<ClassUserData> userData;
     ModuleName definitionModuleName;
     std::optional<Location> definitionLocation;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the declarations of the classes and traits nested in this
+    // class or trait. Code in them isn't the class's code (isInsideClassDeclaration).
+    std::vector<Location> nestedDefinitionLocations;
 
     /*
         If this ExternType is a class, contains the location of the class's `__init` method
@@ -926,6 +929,14 @@ struct ExternType
         // `class<Trait>`: the class value of any class implementing the trait. Callable when the trait expects `__init`,
         // and carrying the trait's functions, expected ones included. Implementing classes' values are subtypes of it.
         std::optional<TypeId> implementorClass;
+        // Whether one of the trait's members that implementing classes get needs an object: a field of each object, a
+        // member only objects read or a method taking `self`. When neither this trait nor a trait it needs has one,
+        // implementing classes' values implement the trait too (`class.implements(Cat, Trait)`).
+        bool needsObject = false;
+        // Whether one of the trait's members isn't copied onto the values of traits needing it: anything placed other
+        // than `inherit(traits)` or `own`, or a method taking `self`. When neither this trait nor a trait it needs has one,
+        // the values of traits needing it implement it too (`class.implements(Json, Codec)`).
+        bool notOnTraitValues = false;
         // `Self` in the trait's fields. The fields themselves (props) read `Self` as the trait. `selfFieldTemplates` has
         // each field that names `Self` with `selfMarker` in its place, which an implementing class replaces with itself.
         std::optional<TypeId> selfMarker;
@@ -1098,7 +1109,7 @@ struct PendingExpansionType
     // in `type Nums = Vec<number>`. An instantiation of a generic class it expands to prints as the alias's name.
     std::optional<std::string> aliasName;
 
-    static size_t nextIndex;
+    static std::atomic<size_t> nextIndex;
 };
 
 // Anything!  All static checking is off.
@@ -1119,6 +1130,9 @@ struct UnionType
     // Set when this union type is the target of a `type X = ... | ...` alias. See TableType::name/syntheticName.
     std::optional<std::string> name;
     std::optional<std::string> syntheticName;
+    // Luwu: the type arguments of a generic alias's name (`Result<number>`), as in TableType
+    std::vector<TypeId> instantiatedTypeParams;
+    std::vector<TypePackId> instantiatedTypePackParams;
 };
 
 // `T & U`
@@ -1129,6 +1143,9 @@ struct IntersectionType
     // Set when this intersection type is the target of a `type X = ... & ...` alias. See TableType::name/syntheticName.
     std::optional<std::string> name;
     std::optional<std::string> syntheticName;
+    // Luwu: the type arguments of a generic alias's name, as in TableType
+    std::vector<TypeId> instantiatedTypeParams;
+    std::vector<TypePackId> instantiatedTypePackParams;
 };
 
 struct LazyType
@@ -1591,6 +1608,10 @@ struct BundleShape
     // The type of the value at 0-based `index`, or nullopt past the end of a bundle without a rest. A rest gives its
     // variadic type, or `unknown` when it's a generic pack.
     std::optional<TypeId> at(NotNull<BuiltinTypes> builtinTypes, size_t index) const;
+
+    // The union of every position's type: the type any position can hold. nullopt for a bundle without positions, and
+    // for a rest that's a generic pack, whose types the checker doesn't know.
+    std::optional<TypeId> anyPosition(NotNull<TypeArena> arena) const;
 };
 
 // Luwu bundles: the positions of the bundle `etv`, or nullopt when it isn't one
@@ -1605,6 +1626,12 @@ std::optional<size_t> bundlePositionOfName(const std::string& name);
 // Luwu Traits (rfcs/classes/traits.md): a trait, or an intersection of traits. Two of these may share instances even when neither is a subtype
 // of the other, unlike two classes, which are final.
 bool isTraitLike(const ExternType* ty);
+// Luwu Traits (rfcs/classes/traits.md): whether implementing classes' values implement the trait `trait` too: neither it
+// nor a trait it needs has a member that needs an object (TraitInfo::needsObject)
+bool traitDescribesClassValues(const ExternType* trait);
+// Luwu Traits (rfcs/classes/traits.md): whether the values of traits needing `trait` implement it too: neither it nor a
+// trait it needs has a member those values don't get (TraitInfo::notOnTraitValues)
+bool traitDescribesTraitValues(const ExternType* trait);
 
 // Luwu Traits (rfcs/classes/traits.md): a member of a class or trait type: a field or function on the type itself, or a
 // function in its metatable

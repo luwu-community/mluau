@@ -15,7 +15,7 @@
 #include <stdio.h>
 
 LUAU_FASTFLAG(LuwuStringExtensions)
-LUAU_FASTFLAG(LuwuUnicodeText)
+LUAU_FASTFLAG(DebugLuwuUnicodeText)
 
 // macro to `unsign' a character
 #define uchar(c) ((unsigned char)(c))
@@ -1080,9 +1080,11 @@ static void addformattedinteger(lua_State* L, luaL_Strbuf* b, int arg, const cha
 static void addquotedinteger(lua_State* L, luaL_Strbuf* b, int arg)
 {
     const TValue* value = luaA_toobject(L, arg);
+    // pushing the digits can move the stack `value` is on, so the suffix is read first
+    const char* suffix = luaZ_modename(integermode(value));
     luaZ_pushstring(L, value);
     luaL_addvalue(b);
-    luaL_addstring(b, luaZ_modename(integermode(value)));
+    luaL_addstring(b, suffix);
 }
 
 static int str_format(lua_State* L)
@@ -1142,14 +1144,14 @@ static int str_format(lua_State* L)
             {
             case 'c':
             {
-                int count = snprintf(buff, sizeof(buff), form, (int)luaL_checknumber(L, arg));
+                int count = snprintf(buff, sizeof(buff), form, luaL_checkinteger(L, arg));
                 luaL_addlstring(&b, buff, count);
                 continue; // skip the 'luaL_addlstring' at the end
             }
             case 'd':
             case 'i':
             {
-                long long value = lua_isinteger64(L, arg) ? luaL_checkinteger64(L, arg) : (int64_t)luaL_checknumber(L, arg);
+                long long value = lua_isinteger64(L, arg) ? luaL_checkinteger64(L, arg) : luai_num2int64(luaL_checknumber(L, arg));
                 if (formatItemSize == 1)
                 {
                     char* end = luai_int2str(buff, value);
@@ -1172,8 +1174,7 @@ static int str_format(lua_State* L)
                 }
                 else
                 {
-                    double argValue = luaL_checknumber(L, arg);
-                    v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
+                    v = luai_num2uint64(luaL_checknumber(L, arg));
                 }
                 addInt64Format(form, formatIndicator, formatItemSize);
                 snprintf(buff, sizeof(buff), form, v);
@@ -1609,7 +1610,12 @@ static int mapasciicase(lua_State* L, const char* text, size_t length, bool uppe
     return 1;
 }
 
-static int mapcase(lua_State* L, CaseFunction map, bool upper)
+static int mapcase(
+    lua_State* L,
+    CaseFunction map,
+    const char* name,
+    bool upper
+)
 {
     size_t length;
     bool ascii;
@@ -1617,6 +1623,8 @@ static int mapcase(lua_State* L, CaseFunction map, bool upper)
     Luau::Unicode::CaseLocale locale = luaU_optcaselocale(L, 2);
     if (ascii && locale == Luau::Unicode::CaseLocale::Default)
         return mapasciicase(L, text, length, upper);
+    if (!Luau::Unicode::kFullUnicode)
+        luaU_nofullunicode(L, name);
 
     std::string result;
     map(result, text, length, locale);
@@ -1626,17 +1634,17 @@ static int mapcase(lua_State* L, CaseFunction map, bool upper)
 
 static int str_lowercase(lua_State* L)
 {
-    return mapcase(L, Luau::Unicode::lowercase, /* upper */ false);
+    return mapcase(L, Luau::Unicode::lowercase, "string.lowercase", /* upper */ false);
 }
 
 static int str_uppercase(lua_State* L)
 {
-    return mapcase(L, Luau::Unicode::uppercase, /* upper */ true);
+    return mapcase(L, Luau::Unicode::uppercase, "string.uppercase", /* upper */ true);
 }
 
 static int str_casefold(lua_State* L)
 {
-    return mapcase(L, Luau::Unicode::casefold, /* upper */ false);
+    return mapcase(L, Luau::Unicode::casefold, "string.casefold", /* upper */ false);
 }
 
 // The names string.encoding returns and string.transcode takes, in the order of Luau::Unicode::Encoding.
@@ -2090,7 +2098,7 @@ static int str_pack(lua_State* L)
         {
         case Kint:
         { // signed integers
-            long long n = (long long)luaL_checknumber(L, arg);
+            long long n = luai_num2int64(luaL_checknumber(L, arg));
             if (size < SZINT)
             { // need overflow check?
                 long long lim = (long long)1 << ((size * NB) - 1);
@@ -2101,10 +2109,10 @@ static int str_pack(lua_State* L)
         }
         case Kuint:
         { // unsigned integers
-            long long n = (long long)luaL_checknumber(L, arg);
+            unsigned long long n = luai_num2uint64(luaL_checknumber(L, arg));
             if (size < SZINT) // need overflow check?
-                luaL_argcheck(L, (unsigned long long)n < ((unsigned long long)1 << (size * NB)), arg, "unsigned overflow");
-            packint(&b, (unsigned long long)n, h.islittle, size, 0);
+                luaL_argcheck(L, n < ((unsigned long long)1 << (size * NB)), arg, "unsigned overflow");
+            packint(&b, n, h.islittle, size, 0);
             break;
         }
         case Kfloat:
@@ -2348,7 +2356,7 @@ int luaopen_string(lua_State* L)
     luaL_register(L, LUA_STRLIBNAME, strlib);
     if (FFlag::LuwuStringExtensions)
         luaL_register(L, NULL, strlibextensions);
-    if (FFlag::LuwuUnicodeText)
+    if (FFlag::DebugLuwuUnicodeText)
         luaL_register(L, NULL, strlibunicode);
     createmetatable(L);
 

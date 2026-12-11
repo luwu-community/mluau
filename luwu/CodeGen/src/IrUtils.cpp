@@ -363,6 +363,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_NODE_NO_NEXT:
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_OBJECT_CLASS:
+    case IrCmd::CHECK_SYMBOL_CLASS:
     case IrCmd::CHECK_STORAGE:
     case IrCmd::CHECK_STORAGE_ELEMENT:
     case IrCmd::TEXT_PUSH:
@@ -534,6 +535,16 @@ bool isGCO(uint8_t tag)
 
     // mirrors iscollectable(o) from VM/lobject.h
     return tag >= LUA_TSTRING;
+}
+
+bool needsBarrier(uint8_t tag)
+{
+    return isGCO(tag) || tag == LUA_TSYMBOL;
+}
+
+bool maybeSymbol(int tag)
+{
+    return tag == -1 || tag == LUA_TSYMBOL || tag == LUA_TGCSYMBOL;
 }
 
 bool isUserdataBytecodeType(uint8_t ty)
@@ -1316,7 +1327,8 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
     case IrCmd::CHECK_TRUTHY:
         if (OP_A(inst).kind == IrOpKind::Constant)
         {
-            if (function.tagOp(OP_A(inst)) == LUA_TNIL)
+            // Luwu: `none` is falsy (l_isfalse)
+            if (function.tagOp(OP_A(inst)) == LUA_TNIL || function.tagOp(OP_A(inst)) == LUA_TSYMNONE)
             {
                 replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}}); // Shows a conflict in assumptions on this path
             }

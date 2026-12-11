@@ -7,6 +7,7 @@
 
 #include "Luau/ApplyTypeFunction.h"
 #include "Luau/Ast.h"
+#include "Luau/NativeNames.h"
 #include "Luau/AstUtils.h"
 #include "Luau/AstQuery.h"
 #include "Luau/Parser.h"
@@ -27,6 +28,7 @@
 #include "Luau/Normalize.h"
 #include "Luau/BuiltinTypeFunctions.h"
 #include "Luau/OverloadResolver.h"
+#include "Luau/PrettyPrinter.h"
 #include "Luau/Subtyping.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
@@ -532,16 +534,27 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
     DenseHashSet<TypePackId> internalPackFunctions{nullptr};
     DenseHashSet<TypeId> mentionedFunctions{nullptr};
     DenseHashSet<TypePackId> mentionedFunctionPacks{nullptr};
+    // The mentioned functions are only consulted for an instance with a generic argument.
+    const std::vector<TypeId>* unscannedDeclStack = nullptr;
 
-    explicit InternalTypeFunctionFinder(std::vector<TypeId>& declStack)
+    explicit InternalTypeFunctionFinder(const std::vector<TypeId>& declStack)
         : TypeOnceVisitor("InternalTypeFunctionFinder", /* skipBoundTypes */ true)
+        , unscannedDeclStack(&declStack)
     {
+    }
+
+    void ensureMentionedFunctions()
+    {
+        if (!unscannedDeclStack)
+            return;
+
         TypeFunctionFinder f;
-        for (TypeId fn : declStack)
+        for (TypeId fn : *unscannedDeclStack)
             f.traverse(fn);
 
         mentionedFunctions = std::move(f.mentionedFunctions);
         mentionedFunctionPacks = std::move(f.mentionedFunctionPacks);
+        unscannedDeclStack = nullptr;
     }
 
     bool visit(TypeId ty, const TypeFunctionInstanceType& tfit) override
@@ -568,6 +581,7 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
 
         if (hasGeneric)
         {
+            ensureMentionedFunctions();
             for (TypeId mentioned : mentionedFunctions)
             {
                 const TypeFunctionInstanceType* mentionedTfit = get<TypeFunctionInstanceType>(mentioned);
@@ -608,6 +622,7 @@ struct InternalTypeFunctionFinder : TypeOnceVisitor
 
         if (hasGeneric)
         {
+            ensureMentionedFunctions();
             for (TypePackId mentioned : mentionedFunctionPacks)
             {
                 const TypeFunctionInstanceTypePack* mentionedTfitp = get<TypeFunctionInstanceTypePack>(mentioned);
@@ -868,7 +883,7 @@ TypeId TypeChecker2::checkForTypeFunctionInhabitance(TypeId instance, Location l
     };
     context.reportedApplications = &reportedTypeFunctionApplications;
 
-    ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true).errors;
+    ErrorVec errors = reduceTypeFunctions(instance, location, NotNull{&context}, true, &typeFunctionAbsenceCache).errors;
     if (!isErrorSuppressing(location, instance))
         reportErrors(std::move(errors));
     return instance;
@@ -1561,6 +1576,200 @@ static std::string notIterableMessage(TypeId iteratorTy, const char* kind)
     return "Cannot iterate over " + describeLuwuNominalValue(iteratorTy) + " itself; only objects can be iterated, when their class defines '__iter'";
 }
 
+static std::optional<std::string> bindingName(AstExpr* expr);
+
+// Luwu: a quote longer than this reads worse in a loop error than the message's generic wording.
+constexpr size_t kMaxQuotedIterateeLength = 60;
+
+// Luwu: an argument as the user wrote it, when it's a name or a short constant.
+static std::optional<std::string> quotedArgument(AstExpr* arg)
+{
+    if (std::optional<std::string> name = bindingName(arg))
+        return name;
+    if (arg->is<AstExprConstantNil>())
+        return "nil";
+    if (AstExprConstantBool* boolean = arg->as<AstExprConstantBool>())
+        return boolean->value ? "true" : "false";
+    if (AstExprConstantString* text = arg->as<AstExprConstantString>())
+        return "\"" + std::string(text->value.data, text->value.size) + "\"";
+    return std::nullopt;
+}
+
+// Luwu: the code a for-in loop iterates over as the user wrote it (`stream:messages()`, `io.lines(path)`), for
+// quoting in an error. Arguments that aren't names or simple constants print as `...`. Anything else has no quote.
+static std::optional<std::string> quotedIteratee(AstExpr* expr)
+{
+    if (AstExprGroup* group = expr->as<AstExprGroup>())
+        return quotedIteratee(group->expr);
+    if (std::optional<std::string> name = bindingName(expr))
+        return name;
+
+    AstExprCall* call = expr->as<AstExprCall>();
+    if (!call)
+        return std::nullopt;
+
+    // A method's receiver can be a call too: `io.popen(command):lines()`.
+    std::optional<std::string> callee = bindingName(call->func);
+    AstExprIndexName* method = call->self ? call->func->as<AstExprIndexName>() : nullptr;
+    if (method)
+    {
+        std::optional<std::string> receiver = quotedIteratee(method->expr);
+        if (receiver)
+            callee = *receiver + ":" + method->index.value;
+    }
+    if (!callee)
+        return std::nullopt;
+
+    std::string arguments;
+    for (AstExpr* arg : call->args)
+    {
+        std::optional<std::string> quoted = quotedArgument(arg);
+        if (!quoted)
+        {
+            arguments = "...";
+            break;
+        }
+        arguments += (arguments.empty() ? "" : ", ") + *quoted;
+    }
+
+    std::string quote = *callee + "(" + arguments + ")";
+    if (quote.size() > kMaxQuotedIterateeLength)
+        return std::nullopt;
+    return quote;
+}
+
+// Luwu: every value after `in` as the user wrote it (`next, t`), when each one can be quoted.
+static std::optional<std::string> quotedIteratees(const AstArray<AstExpr*>& values)
+{
+    std::string quote;
+    for (AstExpr* value : values)
+    {
+        std::optional<std::string> quoted = quotedIteratee(value);
+        if (!quoted)
+            return std::nullopt;
+        quote += (quote.empty() ? "" : ", ") + *quoted;
+    }
+    return quote;
+}
+
+// Luwu: the name of the iteratee's table type, when it has one: `Bag` for a `local bag: Bag`.
+static std::optional<std::string> iterateeTableName(TypeId iteratee)
+{
+    iteratee = follow(iteratee);
+    if (const MetatableType* mtv = get<MetatableType>(iteratee))
+    {
+        if (mtv->syntheticName)
+            return mtv->syntheticName;
+        iteratee = follow(mtv->table);
+    }
+
+    const TableType* ttv = get<TableType>(iteratee);
+    if (!ttv)
+        return std::nullopt;
+    if (ttv->name)
+        return ttv->name;
+    return ttv->syntheticName;
+}
+
+// Luwu: what a for-in loop iterates over, for the subject of an error: an object, class or trait, or a named table type
+// when the loop goes through its indexer or `__iter`, else the code after `in` as written. Empty when neither has a short name.
+static std::string describeIteratee(TypeId iteratee, const AstArray<AstExpr*>& values, bool throughTable)
+{
+    if (throughTable)
+    {
+        // Luwu Classes (rfcs/classes): an object, class or trait value is named by its declaration.
+        if (luwuNominalKind(iteratee))
+            return describeLuwuNominalValue(iteratee);
+        if (std::optional<std::string> name = iterateeTableName(iteratee))
+            return "table '" + *name + "'";
+    }
+
+    if (std::optional<std::string> quote = quotedIteratees(values))
+        return "'" + *quote + "'";
+    return "";
+}
+
+// Luwu Destructuring (rfcs/destructuring.md): loop variable `i` as written, which is its pattern when it has one. None
+// for a pattern written over several lines, which doesn't fit in a message.
+static std::optional<std::string> loopVariableSource(AstStatForIn* forIn, size_t i)
+{
+    if (i >= forIn->destructure.size || !forIn->destructure.data[i])
+        return std::string(forIn->vars.data[i]->name.value);
+
+    const AstDestructurePattern& pattern = *forIn->destructure.data[i];
+    bool oneLine = !pattern.location || pattern.local->location.begin.line == pattern.location->end.line;
+    if (!oneLine)
+        return std::nullopt;
+    return toString(pattern);
+}
+
+// The loop's variables as written, without its first `extra` placeholders. None when one of them can't be quoted.
+static std::optional<std::string> keptLoopVariables(AstStatForIn* forIn, size_t extra)
+{
+    std::string kept;
+    size_t dropped = 0;
+    for (size_t i = 0; i < forIn->vars.size; i++)
+    {
+        if (forIn->vars.data[i]->name == "_" && dropped < extra)
+        {
+            ++dropped;
+            continue;
+        }
+
+        std::optional<std::string> var = loopVariableSource(forIn, i);
+        if (!var)
+            return std::nullopt;
+        kept += (kept.empty() ? "" : ", ") + *var;
+    }
+    return kept;
+}
+
+static std::string countOfValues(size_t count)
+{
+    if (count == 1)
+        return "1 value";
+    return std::to_string(count) + " values";
+}
+
+// Luwu: upstream says "next() does not return enough values" (or "__iter metamethod's next() function ...") when a
+// for-in loop binds more variables than its iteratee produces. That blames a `next` the user usually never wrote and
+// hides the fix, which is most often dropping a `_` placeholder written out of `for _, v in t` habit.
+static TypeError tooManyLoopVariablesError(AstStatForIn* forIn, size_t produced, const std::string& iteratee)
+{
+    const AstArray<AstLocal*>& vars = forIn->vars;
+    size_t extra = vars.size - produced;
+
+    std::string subject = iteratee.empty() ? "Its iterator" : "Iterating over " + iteratee;
+    std::string counts = " but you bound " + std::to_string(vars.size) + ".";
+
+    size_t placeholders = 0;
+    for (AstLocal* var : vars)
+    {
+        if (var->name == "_")
+            ++placeholders;
+    }
+
+    // Dropping the first `extra` placeholders keeps every named variable, so it's the fix to suggest.
+    std::optional<std::string> quote = quotedIteratees(forIn->values);
+    std::optional<std::string> kept;
+    if (placeholders >= extra && quote)
+        kept = keptLoopVariables(forIn, extra);
+
+    if (kept)
+    {
+        std::string message = "Did you mean 'for " + *kept + " in " + *quote + "' without the placeholder" + (extra == 1 ? "" : "s") + "? " +
+                              subject + " only produces " + countOfValues(produced) + counts;
+        Location header{forIn->location.begin, forIn->values.data[forIn->values.size - 1]->location.end};
+        return TypeError{header, GenericError{message}};
+    }
+
+    std::string extraValues = extra == 1 ? "an extra value" : std::to_string(extra) + " extra values";
+    std::string produces = produced == 0 ? " produces no values" : " produces only " + countOfValues(produced);
+    std::string message = "This loop unexpectedly binds " + extraValues + ". " + subject + produces + counts;
+    Location extraVars{vars.data[produced]->location.begin, vars.data[vars.size - 1]->location.end};
+    return TypeError{extraVars, GenericError{message}};
+}
+
 void TypeChecker2::visit(AstStatForIn* forInStatement)
 {
     for (AstLocal* local : forInStatement->vars)
@@ -1641,7 +1850,7 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
     }
     TypeId iteratorTy = follow(iteratorTypes.head[0]);
 
-    auto checkFunction = [this, &arena, &forInStatement, &variableTypes](const FunctionType* iterFtv, std::vector<TypeId> iterTys, bool isMm)
+    auto checkFunction = [this, &arena, &forInStatement, &variableTypes, iteratorTy](const FunctionType* iterFtv, std::vector<TypeId> iterTys, bool isMm)
     {
         if (iterTys.size() < 1 || iterTys.size() > 3)
         {
@@ -1657,11 +1866,8 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
         TypePack expectedVariableTypes = extendTypePack(arena, builtinTypes, iterFtv->retTypes, variableTypes.size());
         if (expectedVariableTypes.head.size() < variableTypes.size())
         {
-            if (isMm)
-                reportError(GenericError{"__iter metamethod's next() function does not return enough values"}, getLocation(forInStatement->values));
-            else
-                reportError(GenericError{"next() does not return enough values"}, forInStatement->values.data[0]->location);
-
+            std::string iteratee = describeIteratee(iteratorTy, forInStatement->values, isMm);
+            reportError(tooManyLoopVariablesError(forInStatement, expectedVariableTypes.head.size(), iteratee));
             return;
         }
 
@@ -1764,6 +1970,12 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
             if (variableTypes.size() == 2)
                 testIsSubtype(variableTypes[1], ttv->indexer->indexResultType, forInStatement->vars.data[1]->location);
         }
+        else if (ttv->indexer)
+        {
+            // Luwu: upstream reports "Cannot iterate over a table without indexer" here, though the table has one.
+            std::string iteratee = describeIteratee(iteratorTy, forInStatement->values, true);
+            reportError(tooManyLoopVariablesError(forInStatement, 2, iteratee));
+        }
         else
             reportError(GenericError{"Cannot iterate over a table without indexer"}, forInStatement->values.data[0]->location);
     }
@@ -1774,6 +1986,14 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
     else if (isOptional(iteratorTy) && !(iteratorNorm && iteratorNorm->shouldSuppressErrors()))
     {
         reportError(OptionalValueAccess{iteratorTy}, forInStatement->values.data[0]->location);
+    }
+    else if (const ExternType* bundle = get<ExternType>(iteratorTy); bundle && isBundle(bundle) && bundle->indexer)
+    {
+        // Luwu bundles: the loop's variables are each position's index and the type any position holds (the bundle's
+        // indexer), as the solver gives them. `BigBundle`'s `__iter` can't spell that type.
+        testIsSubtype(builtinTypes->numberType, variableTypes[0], forInStatement->vars.data[0]->location);
+        if (variableTypes.size() >= 2)
+            testIsSubtype(bundle->indexer->indexResultType, variableTypes[1], forInStatement->vars.data[1]->location);
     }
     else if (std::optional<TypeId> iterMmTy =
                  findMetatableEntry(builtinTypes, module->errors, iteratorTy, "__iter", forInStatement->values.data[0]->location))
@@ -2076,6 +2296,7 @@ void TypeChecker2::visit(AstStatDeclareClass* stat)
 {
     AstStatClass* shape = stat->shape;
     visitGenerics(shape->generics, shape->genericPacks);
+    checkSerializationTag(shape);
 
     if (shape->primaryConstructor)
     {
@@ -2263,6 +2484,58 @@ static std::string extraRequiredParameterMessage(const Name& function, const std
     );
 }
 
+// Luwu Traits (rfcs/classes/traits.md): the first parameter of `traitFunction` (`self` aside) that `function` doesn't take,
+// as "name: type". Luau's subtyping lets a function that takes fewer parameters stand in for one called with more, but a
+// class leaving out a parameter of the trait's signature has the wrong signature.
+std::optional<std::string> TypeChecker2::missingParameter(TypeId function, TypeId traitFunction)
+{
+    const FunctionType* fn = get<FunctionType>(follow(withoutSelfParameter(function)));
+    const FunctionType* traitFn = get<FunctionType>(follow(withoutSelfParameter(traitFunction)));
+    if (!fn || !traitFn)
+        return std::nullopt;
+
+    // A method's signature ends in an implicit `...any`; only a `...` the function writes takes the rest
+    auto [params, tail] = flatten(fn->argTypes);
+    bool writesVararg = fn->definition && fn->definition->varargLocation;
+    bool takesAnyMore = tail && (writesVararg || get<GenericTypePack>(follow(*tail)));
+    auto [traitParams, _] = flatten(traitFn->argTypes);
+    if (takesAnyMore || params.size() >= traitParams.size())
+        return std::nullopt;
+
+    size_t i = params.size();
+    bool named = i < traitFn->argNames.size() && traitFn->argNames[i];
+    std::string name = named ? traitFn->argNames[i]->name : "#" + std::to_string(i + 1);
+    return name + ": " + toString(traitParams[i]);
+}
+
+static std::string missingParameterMessage(const Name& function, const std::string& parameter, const std::string& trait)
+{
+    return format("'%s' must take parameter '%s' that trait '%s' passes to it", function.c_str(), parameter.c_str(), trait.c_str());
+}
+
+// Luwu Traits (rfcs/classes/traits.md): checks a class's or trait's version of `name` against trait `traitName`'s version
+void TypeChecker2::checkTraitFunctionSignature(
+    const Name& name,
+    TypeId function,
+    TypeId traitFunction,
+    const std::string& traitName,
+    Location location
+)
+{
+    if (std::optional<std::string> extra = requiredExtraParameter(function, traitFunction))
+    {
+        reportError(GenericError{extraRequiredParameterMessage(name, *extra, traitName)}, location);
+        return;
+    }
+
+    // a wrong parameter type is reported before a missing parameter
+    if (!testIsSubtype(withoutSelfParameter(function), withoutSelfParameter(traitFunction), location))
+        return;
+
+    if (std::optional<std::string> missing = missingParameter(function, traitFunction))
+        reportError(GenericError{missingParameterMessage(name, *missing, traitName)}, location);
+}
+
 // Luwu Traits (rfcs/classes/traits.md): traits whose versions of a function can't be called each other's way, which no
 // function in the class can stand in for
 static std::string conflictingTraitFunctionsMessage(
@@ -2339,6 +2612,19 @@ static const Property* classValueMember(const ExternType* objectType, const Name
     const Klass* klass = objectType->relation ? get_if<Klass>(&*objectType->relation) : nullptr;
     const ExternType* classValue = klass ? get<ExternType>(follow(klass->ty)) : nullptr;
     return classValue ? findNominalMember(classValue, name) : nullptr;
+}
+
+// Luwu Traits (rfcs/classes/traits.md): the static member `name` of trait `traitType`. An expected one, or one only
+// implementing classes' values have (`static`), isn't on the trait's value but is on `class<Trait>`.
+static const Property* traitStaticMember(const ExternType* traitType, const Name& name)
+{
+    if (const Property* onValue = classValueMember(traitType, name))
+        return onValue;
+    if (!traitType->traitInfo || !traitType->traitInfo->implementorClass)
+        return nullptr;
+
+    const ExternType* implementor = get<ExternType>(follow(*traitType->traitInfo->implementorClass));
+    return implementor ? findNominalMember(implementor, name) : nullptr;
 }
 
 // Luwu Traits (rfcs/classes/traits.md): whether a trait `classType` implements, other than `expecting`, defines `name` as its own
@@ -2449,7 +2735,7 @@ void TypeChecker2::checkTraitFieldExpectations(AstStatClass* stat)
             const Property* expected = findNominalMember(traitType, name);
             bool isStatic = !expected && name != "__init";
             if (isStatic)
-                expected = classValueMember(traitType, name);
+                expected = traitStaticMember(traitType, name);
             const Property* found = isStatic ? classValueMember(classType, name) : findNominalMember(classType, name);
             // a static field's type is the only thing that tells it from a static function
             bool isStaticField = isStatic && expected && expected->readTy && !get<FunctionType>(follow(*expected->readTy));
@@ -2475,7 +2761,7 @@ void TypeChecker2::checkTraitFieldExpectations(AstStatClass* stat)
             TypeId expectedFunction = expectedTraitFunction(*expected->readTy);
             bool bothFunctions = get<FunctionType>(expectedFunction) && get<FunctionType>(follow(*found->readTy));
             if (bothFunctions && !containsErrorType(expectedFunction))
-                testIsSubtype(withoutSelfParameter(*found->readTy), withoutSelfParameter(expectedFunction), location);
+                checkTraitFunctionSignature(name, *found->readTy, expectedFunction, traitType->name, location);
         }
     }
 
@@ -2594,7 +2880,7 @@ void TypeChecker2::checkTraitFunctionOverride(
     std::vector<const OverriddenTraitFunction*> unfit;
     for (const OverriddenTraitFunction& version : versions)
     {
-        if (!worksAsTraitFunction(override, version.function, scope))
+        if (!worksAsTraitFunction(override, version.function, scope) || missingParameter(override, version.function))
             unfit.push_back(&version);
     }
     if (unfit.empty())
@@ -2636,10 +2922,7 @@ void TypeChecker2::checkTraitFunctionOverride(
             continue;
         reported.push_back(version->function);
 
-        if (std::optional<std::string> extra = requiredExtraParameter(override, version->function))
-            reportError(GenericError{extraRequiredParameterMessage(name, *extra, version->trait->name)}, location);
-        else
-            testIsSubtype(withoutSelfParameter(override), withoutSelfParameter(version->function), location);
+        checkTraitFunctionSignature(name, override, version->function, version->trait->name, location);
     }
 }
 
@@ -3027,7 +3310,7 @@ void TypeChecker2::checkTraitOverrides(AstStatClass* stat)
             else if (mine.isField && myProp && myProp->readTy && theirs->readTy && !containsErrorType(*theirs->readTy))
                 testIsSubtype(*myProp->readTy, *theirs->readTy, mine.location);
             else if (!mine.isField && myProp && myProp->readTy && theirs->readTy && !containsErrorType(*theirs->readTy))
-                testIsSubtype(withoutSelfParameter(*myProp->readTy), withoutSelfParameter(*theirs->readTy), mine.location);
+                checkTraitFunctionSignature(mine.name, *myProp->readTy, *theirs->readTy, other->name, mine.location);
         }
     }
 }
@@ -3064,9 +3347,9 @@ void TypeChecker2::addMissingTraitMember(
     // the member as the trait declares it: `name: type` for a field, a signature for a function, on the trait's value for
     // a static one
     const Property* expected = findNominalMember(traitType, name);
-    bool isStatic = !expected && classValueMember(traitType, name);
+    bool isStatic = !expected && traitStaticMember(traitType, name);
     if (isStatic)
-        expected = classValueMember(traitType, name);
+        expected = traitStaticMember(traitType, name);
     std::optional<TypeId> expectedTy = expected ? expected->readTy : std::nullopt;
     const FunctionType* expectedFn = expectedTy ? get<FunctionType>(follow(*expectedTy)) : nullptr;
 
@@ -3109,11 +3392,95 @@ void TypeChecker2::reportMissingTraitMembers(const ExternType* classType, const 
     reportError(GenericError{message}, group.location);
 }
 
+// Luwu Serialization (rfcs/serialization.md): whether `cls` implements `serialization.Codec`, which every format needs,
+// directly or through the traits it implements and those need
+static bool implementsCodec(const ExternType* cls)
+{
+    std::vector<const ExternType*> pending{cls};
+    DenseHashSet<const ExternType*> visited{nullptr};
+    while (!pending.empty())
+    {
+        const ExternType* current = pending.back();
+        pending.pop_back();
+        for (TypeId implemented : current->implementedTraits)
+        {
+            const ExternType* trait = get<ExternType>(follow(implemented));
+            if (!trait || visited.contains(trait))
+                continue;
+            if (trait->name == "Codec" && trait->definitionModuleName == "@luau/serialization")
+                return true;
+            visited.insert(trait);
+            pending.push_back(trait);
+        }
+    }
+    return false;
+}
+
+void TypeChecker2::checkSerializationTag(AstStatClass* stat)
+{
+    const AstClassProperty* tag = nullptr;
+    for (const AstClassMember& member : stat->members)
+    {
+        const AstClassProperty* property = member.get_if<AstClassProperty>();
+        if (property && property->name == "__tag")
+            tag = property;
+    }
+    if (!tag)
+        return;
+
+    // A class's tag is a string it gives, or a declaration's singleton type
+    const char* text = nullptr;
+    size_t length = 0;
+    if (const AstExprConstantString* given = tag->defaultValue ? tag->defaultValue->as<AstExprConstantString>() : nullptr)
+    {
+        text = given->value.data;
+        length = given->value.size;
+    }
+    else if (const AstTypeSingletonString* declared = !tag->defaultValue && tag->ty ? tag->ty->as<AstTypeSingletonString>() : nullptr)
+    {
+        text = declared->value.data;
+        length = declared->value.size;
+    }
+    const char* className = stat->name->name.value;
+    size_t nameStart = 0;
+    if (!text)
+        reportError(GenericError{format("Write '__tag' as a string, like 'static __tag = \"my_lib.%s\"'", className)}, tag->nameLocation);
+    else if (!isValidNativeClassName(text, length) && !isValidNativeTypeName(text, length, nameStart))
+        reportError(
+            GenericError{format(
+                "Write '__tag' as a class name, or a namespace, '.' and a class name, like \"my_lib.%s\": '%.*s' isn't one",
+                className,
+                int(length),
+                text
+            )},
+            tag->nameLocation
+        );
+
+    NotNull<Scope> scope{findInnermostScope(stat->location)};
+    std::optional<TypeFun> classType = scope->lookupType(className);
+    const ExternType* object = classType ? get<ExternType>(follow(classType->type)) : nullptr;
+    if (object && !implementsCodec(object))
+        reportError(
+            GenericError{format("Implement a serialization format, like 'serialization.Luwon', for '%s' to be written with its '__tag'", className)},
+            tag->nameLocation
+        );
+}
+
 void TypeChecker2::visit(AstStatClass* stat)
 {
     LUAU_ASSERT(FFlag::LuwuClasses);
 
     visitGenerics(stat->generics, stat->genericPacks);
+    checkSerializationTag(stat);
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the member types, classes and traits declared in the body
+    for (const AstClassNestedDeclaration& nested : stat->nestedDeclarations)
+    {
+        if (nested.typeAlias)
+            visit(nested.typeAlias);
+        else if (nested.classDecl)
+            visit(nested.classDecl);
+    }
 
     // Luwu Classes (rfcs/classes): a primary constructor's parameters are checked like default
     // function arguments -- annotation resolved, default checked against it.
@@ -4891,10 +5258,11 @@ TypeId TypeChecker2::stripFromNilAndReport(TypeId ty, const Location& location)
 bool TypeChecker2::checkPositionalElement(AstExprIndexExpr* indexExpr)
 {
     const AstExprConstantNumber* number = indexExpr->index->as<AstExprConstantNumber>();
-    if (!number || number->value < 1)
+    if (!number || number->value < 0)
         return false;
 
-    size_t position = size_t(number->value) - 1;
+    // Luwu Symbols (rfcs/symbols.md): `.0` reads a symbol's field, its first position
+    size_t position = number->value >= 1 ? size_t(number->value) - 1 : 0;
 
     std::vector<TypeId> options;
     TypeId exprType = follow(lookupType(indexExpr->expr));
@@ -4981,7 +5349,14 @@ void TypeChecker2::checkPrivatePropertyAccess(TypeId tableTy, const std::string&
             // a class's functions are its only read-only members; its fields are always read-write,
             // even `const` ones (see ConstraintGenerator)
             if (found->isPrivate && !isInsideClassDeclaration(cls, module->name, location))
-                reportError(PrivatePropertyAccess{tableTy, prop, found->isReadOnly(), cls->name}, location);
+            {
+                PrivatePropertyAccess error{tableTy, prop, found->isReadOnly(), cls->name};
+                // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class or trait is a read-only member too
+                const char* kind = found->readTy ? luwuNominalKind(*found->readTy) : nullptr;
+                if (kind && (strcmp(kind, "class") == 0 || strcmp(kind, "trait") == 0))
+                    error.nestedKind = kind;
+                reportError(std::move(error), location);
+            }
             return;
         }
 
@@ -5379,6 +5754,25 @@ void TypeChecker2::checkPrivateConstructorAccess(TypeId classTy, const Location&
         reportError(PrivateConstructorAccess{classTy}, location);
 }
 
+// Luwu builtin classes: `collections.Text` while a flag `Text` needs is off names the flags
+bool TypeChecker2::reportDisabledLibraryMember(AstExpr* expr, const std::string& propName, const Location& location)
+{
+    AstExprGlobal* library = expr->as<AstExprGlobal>();
+    if (!library)
+        return false;
+
+    std::vector<const char*> off = disabledBuiltinFlags(std::string(library->name.value) + "." + propName);
+    if (off.empty())
+        return false;
+
+    UnknownProperty error{lookupType(expr), propName};
+    error.library = library->name.value;
+    error.disabledFlags.assign(off.begin(), off.end());
+    error.showHelp = helpifier.enabled;
+    reportError(std::move(error), location);
+    return true;
+}
+
 void TypeChecker2::visitExprName(
     AstExpr* expr,
     Location location,
@@ -5392,6 +5786,9 @@ void TypeChecker2::visitExprName(
     TypeId leftType = stripWeakUnknown(stripFromNilAndReport(lookupType(expr), location));
     if (reportImproperUse(expr, leftType, ImproperUse::Index))
         return;
+    if (reportDisabledLibraryMember(expr, propName, location))
+        return;
+
     std::string receiver;
     if (std::optional<std::string> name = separator ? bindingName(expr) : std::nullopt)
         receiver = *name + separator;
@@ -7231,7 +7628,11 @@ void TypeChecker2::visit(AstTypeReference* ty)
         return;
     }
 
-    for (const AstTypeOrPack& param : ty->parameters)
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): `Response<T>.Success` passes `T` to `Success` too
+    std::vector<AstTypeOrPack> qualifiedParameters;
+    AstArray<AstTypeOrPack> parameters = ty->allParameters(qualifiedParameters);
+
+    for (const AstTypeOrPack& param : parameters)
     {
         if (param.type)
             visit(param.type);
@@ -7239,7 +7640,7 @@ void TypeChecker2::visit(AstTypeReference* ty)
             visit(param.typePack);
     }
 
-    std::optional<TypeFun> alias = (ty->prefix) ? scope->lookupImportedType(ty->prefix->value, ty->name.value) : scope->lookupType(ty->name.value);
+    std::optional<TypeFun> alias = (ty->prefix) ? scope->lookupImportedType(ty->prefixKey(), ty->name.value) : scope->lookupType(ty->name.value);
 
     if (alias.has_value())
     {
@@ -7250,7 +7651,7 @@ void TypeChecker2::visit(AstTypeReference* ty)
         size_t extraTypes = 0;
         size_t packsProvided = 0;
 
-        for (const AstTypeOrPack& p : ty->parameters)
+        for (const AstTypeOrPack& p : parameters)
         {
             if (p.type)
             {
@@ -7318,14 +7719,16 @@ void TypeChecker2::visit(AstTypeReference* ty)
         }
 
         // If the type parameter list is explicitly provided, allow an empty type pack to satisfy the expected pack count.
-        if (extraTypes == 0 && packsProvided + 1 == packsRequired && ty->hasParameterList)
+        if (extraTypes == 0 && packsProvided + 1 == packsRequired && ty->hasAnyParameterList())
             packsProvided += 1;
 
         if (typesProvided != typesRequired || packsProvided != packsRequired)
         {
+            // Luwu Nested Declarations (rfcs/nested-declarations.md): a member type is named with its outer types
+            std::string name = ty->qualifiers.size > 0 ? ty->prefixKey() + "." + ty->name.value : ty->name.value;
             reportError(
                 IncorrectGenericParameterCount{
-                    /* name */ ty->name.value,
+                    /* name */ std::move(name),
                     /* typeFun */ *alias,
                     /* actualParameters */ typesProvided,
                     /* actualPackParameters */ packsProvided,
@@ -7359,6 +7762,10 @@ void TypeChecker2::visit(AstTypeTable* table)
 
     for (const AstTableProp& prop : table->props)
         visit(prop.type);
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): `type Slot = T` entries
+    for (AstStatTypeAlias* declaration : table->declarations)
+        visit(declaration);
 
     if (table->indexer)
     {
@@ -8623,6 +9030,44 @@ static std::optional<std::string> destinationName(const SourceModule& sourceModu
     return std::nullopt;
 }
 
+// Luwu try expressions: "Wrap this in 'Ok(...)' to make it fit 'Ok<T>'" when `given` fits the value of an `Ok`, `Err` or
+// `Some` that `expected` has as a member, and nullopt otherwise. A variant given as another variant is a real mismatch.
+std::optional<std::string> TypeChecker2::variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope)
+{
+    if (!resultLibraryEnabled() || builtinVariant(scope, given))
+        return std::nullopt;
+
+    expected = follow(expected);
+    std::vector<TypeId> options;
+    if (const UnionType* union_ = get<UnionType>(expected))
+        options.assign(begin(union_), end(union_));
+    else
+        options.push_back(expected);
+
+    std::vector<std::string> wrappers;
+    std::vector<std::string> wrapped;
+    for (TypeId option : options)
+    {
+        std::optional<BuiltinVariant> variant = builtinVariant(scope, option);
+        bool fits = variant && variant->value && subtyping->isSubtype(given, *variant->value, scope).isSubtype;
+        if (!fits)
+            continue;
+
+        wrappers.push_back("'" + std::string(variant->name) + "(...)'");
+        wrapped.push_back("'" + toString(option) + "'");
+    }
+
+    if (wrappers.empty())
+        return std::nullopt;
+    if (wrappers.size() == 1)
+        return "Wrap this in " + wrappers[0] + " to make it fit " + wrapped[0] + ".";
+
+    std::string choices = wrappers[0];
+    for (size_t i = 1; i < wrappers.size(); ++i)
+        choices += (i + 1 == wrappers.size() ? " or " : ", ") + wrappers[i];
+    return "Wrap this in " + choices + ": it fits " + MismatchWording::joinedWithAnd(wrapped) + ".";
+}
+
 void TypeChecker2::explainError(
     TypeId subTy,
     TypeId superTy,
@@ -8745,6 +9190,17 @@ void TypeChecker2::explainError(
             GenericError{"Expected this to be anything but '" + toString(negation->ty) + "', got '" + toString(subTy) + "'"},
             location
         );
+        return;
+    }
+
+    // Luwu try expressions: a value that fits the `T` of an expected `Ok<T>`, `Err<E>` or `Some<T>` only needs wrapping
+    if (std::optional<std::string> wrap = variantWrapHint(subTy, superTy, scope))
+    {
+        TypeMismatch tm{superTy, subTy, MismatchWording::paragraph(*wrap)};
+        tm.givenVariable = variable;
+        tm.explained = TypeMismatch::Explained{};
+        tm.contextVerb = contextVerb;
+        reportError(std::move(tm), location);
         return;
     }
 

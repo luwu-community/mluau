@@ -10,6 +10,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::raw::{c_int, c_void};
 use std::ptr::NonNull;
 
+use crate::chunk::Language;
 use crate::error::{Error, Result};
 use crate::function::Function;
 use crate::state::Lua;
@@ -246,6 +247,12 @@ impl MemberList {
         self.members.push(PendingMember { name, flags, function });
     }
 
+    // Compiles `source`, a Luwu chunk that returns a function, into the member `name`
+    fn add_luwu(&mut self, lua: &Lua, name: &str, flags: c_int, source: &str) {
+        let function = lua.load(source).set_language(Language::Luwu).set_name(format!("={name}")).eval::<Function>();
+        self.add(name, flags, Some(function));
+    }
+
     fn add_default(&mut self, lua: &Lua, name: &str, value: impl IntoLua) {
         let name = self.cstring(name);
         match value.into_lua(lua) {
@@ -414,6 +421,36 @@ impl<T: NativeClass> NativeClassBuilder<T> {
         self
     }
 
+    /// Adds a method whose function you already have, written in Luwu or Rust. A Luwu function is the class's own, so it
+    /// reads private fields like a method in a class body. Give each class its own function: one function has one owner.
+    pub fn method_from(&mut self, name: &str, function: Function) -> &mut Self {
+        self.list.add(name, ffi::LUA_CLASSMEMBER_METHOD, Some(Ok(function)));
+        self
+    }
+
+    /// Adds a method written in Luwu: `source` is a chunk that returns the function, `self` first. Like a method in a
+    /// class body, it reads the class's private fields.
+    ///
+    /// ```ignore
+    /// class.luwu_method("next", "return function(self) return self.count + 1 end");
+    /// ```
+    pub fn luwu_method(&mut self, name: &str, source: &str) -> &mut Self {
+        self.list.add_luwu(&self.lua, name, ffi::LUA_CLASSMEMBER_METHOD, source);
+        self
+    }
+
+    /// Adds a static function written in Luwu: `source` is a chunk that returns the function
+    pub fn luwu_function(&mut self, name: &str, source: &str) -> &mut Self {
+        self.list.add_luwu(&self.lua, name, ffi::LUA_CLASSMEMBER_FUNCTION, source);
+        self
+    }
+
+    /// Adds a static function whose function you already have, written in Luwu or Rust
+    pub fn function_from(&mut self, name: &str, function: Function) -> &mut Self {
+        self.list.add(name, ffi::LUA_CLASSMEMBER_FUNCTION, Some(Ok(function)));
+        self
+    }
+
     /// Adds a metamethod of the objects, like `__tostring` or `__add`, with a shared borrow of the receiver's value
     pub fn meta_method<A, R>(&mut self, name: &str, method: impl Fn(&Lua, &T, A) -> Result<R> + 'static) -> &mut Self
     where
@@ -509,12 +546,31 @@ impl Lua {
         let mut builder = NativeTraitBuilder {
             lua: self.clone(),
             list: MemberList::new(),
+            needs: Vec::new(),
         };
         build(&mut builder);
 
-        builder.list.build(self, |state, members, count| unsafe {
+        let NativeTraitBuilder { list, needs, .. } = builder;
+        let trait_ = list.build(self, |state, members, count| unsafe {
             ffi::lua_newtrait(state, namespace.as_ptr(), name.as_ptr(), members, count);
-        })
+        })?;
+        if needs.is_empty() {
+            return Ok(trait_);
+        }
+
+        let raw = self.lock();
+        let state = raw.state();
+        unsafe {
+            let _sg = StackGuard::new(state);
+            let n = needs.len() as c_int;
+            check_stack(state, n + 2)?;
+            raw.push_ref_at(&trait_.0, state);
+            for needed in &needs {
+                raw.push_ref_at(&needed.0, state);
+            }
+            protect_lua!(state, n + 1, 1, |state| ffi::lua_traitneeds(state, -(n + 1), n))?;
+        }
+        Ok(trait_)
     }
 }
 
@@ -522,6 +578,7 @@ impl Lua {
 pub struct NativeTraitBuilder {
     lua: Lua,
     list: MemberList,
+    needs: Vec<Class>,
 }
 
 impl NativeTraitBuilder {
@@ -615,11 +672,45 @@ impl NativeTraitBuilder {
         self
     }
 
-    /// Makes every class that implements this trait implement `traits` too, as a trait's `needs` list does
+    /// Makes the trait need `traits`, as a trait's `needs` list does: every class that implements it implements them too
     pub fn needs(&mut self, traits: Vec<Class>) -> &mut Self {
-        let function = self.lua.create_function(move |_, ()| Ok(MultiValue::from_iter(traits.iter().cloned().map(Value::Class))));
-        let flags = ffi::LUA_CLASSMEMBER_FUNCTION | ffi::LUA_CLASSMEMBER_OWN;
-        self.list.add("__needs", flags, Some(function));
+        self.needs.extend(traits);
+        self
+    }
+
+    /// Adds a function every trait that needs this one gets on its value, like `inherit(traits) function` in Luwu
+    pub fn traits_function<A, R>(&mut self, name: &str, function: impl Fn(&Lua, A) -> Result<R> + 'static) -> &mut Self
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+    {
+        let function = self.lua.create_function(move |lua, args: A| function(lua, args));
+        self.list.add(name, ffi::LUA_CLASSMEMBER_FUNCTION | ffi::LUA_CLASSMEMBER_TRAITS, Some(function));
+        self
+    }
+
+    /// Adds a method whose function you already have, written in Luwu or Rust. Implementing classes share it, and a
+    /// class may override it.
+    pub fn method_from(&mut self, name: &str, function: Function) -> &mut Self {
+        self.list.add(name, ffi::LUA_CLASSMEMBER_METHOD, Some(Ok(function)));
+        self
+    }
+
+    /// Adds a method written in Luwu: `source` is a chunk that returns the function, `self` first
+    pub fn luwu_method(&mut self, name: &str, source: &str) -> &mut Self {
+        self.list.add_luwu(&self.lua, name, ffi::LUA_CLASSMEMBER_METHOD, source);
+        self
+    }
+
+    /// Adds a static function whose function you already have, written in Luwu or Rust
+    pub fn function_from(&mut self, name: &str, function: Function) -> &mut Self {
+        self.list.add(name, ffi::LUA_CLASSMEMBER_FUNCTION, Some(Ok(function)));
+        self
+    }
+
+    /// Adds a class method (`Class:name(...)`) whose function you already have, written in Luwu or Rust
+    pub fn class_method_from(&mut self, name: &str, function: Function) -> &mut Self {
+        self.list.add(name, ffi::LUA_CLASSMEMBER_CLASSMETHOD, Some(Ok(function)));
         self
     }
 }

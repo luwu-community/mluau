@@ -868,6 +868,36 @@ impl Lua {
         Self::set_fflag_inner(name, enabled)
     }
 
+    /// Turns on every Luau feature flag of a Luwu preset (global setting): `"fixes"`, `"recommended"`, `"new"` or
+    /// `"workinprogress"`. Each preset holds the flags of the ones before it, and Luwu's FLAGS.md lists them.
+    ///
+    /// The flags mluau sets itself for soundness keep their values. Returns `Err` for a name that isn't a preset.
+    #[allow(clippy::result_unit_err)]
+    pub fn set_fflag_preset(preset: &str) -> StdResult<(), ()> {
+        let cpreset = std::ffi::CString::new(preset).map_err(|_| ())?;
+        let restricted = RESTRICTED_FFLAGS
+            .iter()
+            .filter_map(|name| std::ffi::CString::new(*name).ok())
+            .map(|name| {
+                let value = unsafe { ffi::luau_getfflag(name.as_ptr()) };
+                (name, value)
+            })
+            .collect::<Vec<_>>();
+
+        let turned_on = unsafe { ffi::luau_setfflagpreset(cpreset.as_ptr()) };
+        for (name, value) in &restricted {
+            // A flag this build doesn't have reads as -1 and is left alone
+            if *value >= 0 {
+                unsafe { ffi::luau_setfflag(name.as_ptr(), *value) };
+            }
+        }
+
+        if turned_on < 0 {
+            return Err(());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::result_unit_err)]
     #[inline(always)]
     pub(crate) fn set_fflag_inner(name: &str, enabled: bool) -> StdResult<(), ()> {

@@ -8,6 +8,7 @@
 #include "Luau/NotNull.h"
 #include "Luau/Subtyping.h"
 #include "Luau/Type.h"
+#include "Luau/TypeFunction.h"
 #include "Luau/TypeFwd.h"
 #include "Luau/TypeUtils.h"
 #include "Luau/UnknownVariable.h"
@@ -116,6 +117,7 @@ struct TypeChecker2
     mutable DenseHashMap<const AstExprFunction*, DenseHashSet<const AstLocal*>> initSelfAliases{nullptr};
 
     DenseHashSet<TypeId> seenTypeFunctionInstances{nullptr};
+    TypeFunctionAbsenceCache typeFunctionAbsenceCache;
     // Luwu: see requiredProperties
     DenseHashMap<const TableType*, std::vector<std::string>> requiredPropertiesCache{nullptr};
     // Luwu: see TypeFunctionContext::reportedApplications
@@ -281,6 +283,8 @@ private:
     void visit(AstStatDeclareGlobal* stat);
     void visit(AstStatDeclareExternType* stat);
     void visit(AstStatClass* stat);
+    // Luwu Serialization (rfcs/serialization.md): a class's `static __tag`
+    void checkSerializationTag(AstStatClass* stat);
     bool worksAsTraitFunction(TypeId function, TypeId as, NotNull<Scope> scope);
     void checkTraitFunctionOverride(
         const ExternType* classType,
@@ -291,6 +295,15 @@ private:
     );
     // Luwu Traits (rfcs/classes/traits.md): the first parameter an override requires that the overridden function lacks
     std::optional<std::string> requiredExtraParameter(TypeId override, TypeId overridden);
+    // Luwu Traits (rfcs/classes/traits.md): the first parameter of a trait's function that a class's version leaves out
+    std::optional<std::string> missingParameter(TypeId function, TypeId traitFunction);
+    void checkTraitFunctionSignature(
+        const Name& name,
+        TypeId function,
+        TypeId traitFunction,
+        const std::string& traitName,
+        Location location
+    );
     // Luwu Traits (rfcs/classes/traits.md): a trait function as a class has it, with the class for `Self`
     TypeId traitFunctionFor(const ExternType* traitType, TypeId classTy, const Name& name, TypeId function, bool scoped = false);
     // Luwu Traits (rfcs/classes/traits.md): a class's or trait's `function Trait.name` has to work as the trait's scoped
@@ -471,6 +484,8 @@ private:
     );
     // Luwu (helpful subtyping errors): reports `error` for a property `tableTy` doesn't have, or a typo when it has one
     // spelled almost the same.
+    bool reportDisabledLibraryMember(AstExpr* expr, const std::string& propName, const Location& location);
+    std::optional<std::string> variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope);
     void reportMissingProperty(TypeErrorData error, TypeId tableTy, const std::string& prop, const std::string& receiver, const Location& location);
     // If the named property is `private` on some user-defined class in tableTy's hierarchy, and
     // `location` falls outside of that class's own definition block, report an error.

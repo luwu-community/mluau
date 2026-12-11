@@ -706,13 +706,33 @@ static int resume_start(lua_State* L, lua_State* from, int nargs)
     return LUA_OK;
 }
 
+// Luwu try expressions: defined with the rest of the catch below
+static bool catchinsuspendedtry(lua_State* L, int status, CallInfo* handler, int nCcalls);
+
+// Continues a coroutine from the handler catchinsuspendedtry resumed a frame at
+static void resume_aftertry(lua_State* L, void* ud)
+{
+    resume_continue(L);
+}
+
 // Finishes a resume. With `keeprecord`, an error that leaves the coroutine stays recorded (coroutine.wrap raises it
 // again); otherwise it's formatted, like every error a pcall in the coroutine catches.
 static int resume_finish(lua_State* L, int status, int oldnCcalls, bool keeprecord)
 {
-    CallInfo* ch = NULL;
-    while (status != LUA_OK && (ch = resume_findhandler(L)) != NULL)
+    while (status != LUA_OK)
     {
+        CallInfo* ch = resume_findhandler(L);
+
+        // Luwu try expressions: a protected range in a suspended frame above the handler catches the error first
+        if (catchinsuspendedtry(L, status, ch, oldnCcalls))
+        {
+            status = luaD_rawrunprotectedrecorded(L, resume_aftertry, NULL);
+            continue;
+        }
+
+        if (!ch)
+            break;
+
         // Luwu structured runtime errors: formatting the error can reallocate the CallInfo array. The handler is found
         // again by its offset.
         ptrdiff_t handler = saveci(L, ch);
@@ -797,7 +817,14 @@ int lua_resumeerror(lua_State* L, lua_State* from)
 
     int status = LUA_ERRRUN;
 
-    if (CallInfo* ci = resume_findhandler(L))
+    CallInfo* ci = resume_findhandler(L);
+
+    // Luwu try expressions: a protected range around the yield catches the error before a handler below it
+    if (catchinsuspendedtry(L, status, ci, oldnCcalls))
+    {
+        status = luaD_rawrunprotectedrecorded(L, resume_aftertry, NULL);
+    }
+    else if (ci)
     {
         L->status = cast_byte(status);
         status = luaD_rawrunprotectedrecorded(L, resume_handle, ci);
@@ -841,21 +868,48 @@ int lua_isyieldable(lua_State* L)
 // What a run restores when it resumes at a handler
 struct TryRun
 {
-    // the first frame the run owns (saveci)
-    ptrdiff_t start;
     unsigned short nCcalls;
     unsigned short baseCcalls;
     bool isactive;
 };
 
-// The first frame of the run starting at L->ci: the frame a C caller entered (flagged LUA_CALLINFO_RETURN), or, when
-// the run resumes a coroutine's frames, the lowest Lua frame above a C one
-static CallInfo* runstart(lua_State* L)
+// The first frame of the run that owns the Lua frame ci: the frame a C caller entered (flagged LUA_CALLINFO_RETURN), or
+// the lowest Lua frame above a C one
+static CallInfo* runstart(lua_State* L, CallInfo* ci)
 {
-    CallInfo* ci = L->ci;
     while (!(ci->flags & LUA_CALLINFO_RETURN) && ci - 1 > L->base_ci && isLua(ci - 1))
         ci--;
     return ci;
+}
+
+// The frames the catching run owns: the topmost Lua frames whose first frame is flagged LUA_CALLINFO_TRYRUN. A run
+// flags its first frame when it starts and clears the flag when it rethrows. Frames above the catching run's belong to
+// runs that rethrew or to a run that hasn't started yet. A run resuming a coroutine starts at the coroutine's top frame,
+// and searching down to its first frame on every resume would cost time linear in the stack depth. The search happens
+// here instead, when an error reaches the catch.
+static bool findrunframes(lua_State* L, CallInfo** start, CallInfo** last)
+{
+    CallInfo* ci = L->ci;
+    while (ci > L->base_ci)
+    {
+        if (!isLua(ci))
+        {
+            ci--;
+            continue;
+        }
+
+        CallInfo* first = runstart(L, ci);
+        if (first->flags & LUA_CALLINFO_TRYRUN)
+        {
+            *start = first;
+            *last = ci;
+            return true;
+        }
+
+        ci = first - 1;
+    }
+
+    return false;
 }
 
 // The innermost protected range around pc
@@ -932,6 +986,9 @@ static void resumeintry(lua_State* L, CallInfo* ci, const LuauTryRange& range, c
 
     ci->savedpc = clvalue(ci->func)->l.p->code + range.handlerpc;
 
+    // a frame that yielded in a generic `for` continues at the handler instead of finishing the loop instruction
+    ci->flags &= ~LUA_CALLINFO_OPYIELD;
+
     L->nCcalls = run.nCcalls;
     L->baseCcalls = run.baseCcalls;
     L->isactive = run.isactive;
@@ -945,14 +1002,10 @@ static bool catchintry(lua_State* L, const TryRun& run, int status)
     if (status != LUA_ERRRUN)
         return false;
 
-    CallInfo* start = restoreci(L, run.start);
-    if (start > L->ci)
+    CallInfo* start = NULL;
+    CallInfo* last = NULL;
+    if (!findrunframes(L, &start, &last))
         return false;
-
-    // the run owns the frames up to the first one another run or a C function owns
-    CallInfo* last = start;
-    while (last < L->ci && isLua(last + 1) && !((last + 1)->flags & LUA_CALLINFO_RETURN))
-        last++;
 
     for (CallInfo* ci = last; ci >= start; ci--)
     {
@@ -961,6 +1014,40 @@ static bool catchintry(lua_State* L, const TryRun& run, int status)
         if (range)
         {
             resumeintry(L, ci, *range, run);
+            return true;
+        }
+    }
+
+    // the catch below this run skips its frames once the flag is gone
+    start->flags &= ~LUA_CALLINFO_TRYRUN;
+    return false;
+}
+
+// Resumes a suspended coroutine frame at the handler of the innermost range around the error, when that frame is above
+// the handler resume_findhandler found. After a resume, only the coroutine's top run is on the C stack. The frames below
+// it continue from resume_continue, so no catch in luaD_executetry reaches them. The frames of runs whose catch
+// rethrew have no range around the error, so searching them again finds nothing.
+static bool catchinsuspendedtry(lua_State* L, int status, CallInfo* handler, int nCcalls)
+{
+    if (status != LUA_ERRRUN)
+        return false;
+
+    CallInfo* floor = handler ? handler : L->base_ci;
+    for (CallInfo* ci = L->ci; ci > floor; ci--)
+    {
+        if (!isLua(ci))
+            continue;
+
+        Proto* p = clvalue(ci->func)->l.p;
+        const LuauTryRange* range = p->tryranges ? findtryrange(p, pcRel(ci->savedpc, p)) : NULL;
+        if (range)
+        {
+            // resume_start made the coroutine yieldable at nCcalls
+            TryRun run = {(unsigned short)nCcalls, (unsigned short)nCcalls, true};
+            resumeintry(L, ci, *range, run);
+
+            // lua_resumeerror raises into a coroutine that's still marked as yielded
+            L->status = LUA_OK;
             return true;
         }
     }
@@ -982,7 +1069,11 @@ static void runexecute(lua_State* L, void* ud)
 
 void luaD_executetry(lua_State* L, void (*execute)(lua_State* L))
 {
-    TryRun run = {saveci(L, runstart(L)), L->nCcalls, L->baseCcalls, L->isactive};
+    // A run a C caller entered starts at its first frame. A run resuming a coroutine finds the flag its first run set.
+    if (L->ci->flags & LUA_CALLINFO_RETURN)
+        L->ci->flags |= LUA_CALLINFO_TRYRUN;
+
+    TryRun run = {L->nCcalls, L->baseCcalls, L->isactive};
 
     for (;;)
     {

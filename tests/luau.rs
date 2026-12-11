@@ -101,11 +101,26 @@ fn test_vectors() -> Result<()> {
 fn test_int64() -> Result<()> {
     let lua = Lua::new();
 
-    let v: i64 = lua.load("return 123i").eval()?;
-    assert_eq!(v, 123);
+    // An `Int64` reaches Luau code as Luwu's dynamically-sized `int`
+    let v: i64 = lua.load("return ...").call(Value::Int64(10))?;
+    assert_eq!(v, 10);
 
-    let v: i64 = lua.load("return integer.add(..., 1i)").call(Value::Int64(10))?;
-    assert_eq!(v, 11);
+    // Luwu refuses Luau's `123i` literals in Luau modules
+    let err = lua.load("return 123i").eval::<i64>().unwrap_err();
+    assert!(matches!(err, Error::SyntaxError { .. }), "unexpected error: {err}");
+
+    // Luwu's integer literals and arithmetic need DebugLuwuIntegers, which mluau enables with the `luwu` feature
+    #[cfg(feature = "luwu")]
+    {
+        let v: i64 = lua.load("return 123i64").set_language(mluau::Language::Luwu).eval()?;
+        assert_eq!(v, 123);
+
+        let v: i64 = lua
+            .load("return ... + 1int")
+            .set_language(mluau::Language::Luwu)
+            .call(Value::Int64(10))?;
+        assert_eq!(v, 11);
+    }
 
     Ok(())
 }
@@ -375,7 +390,7 @@ fn test_fflags() {
 // `DebugLuauUserDefinedClasses` is on, and mluau's own bootstrap chunk (loaded during
 // `configure_luau`) got misclassified as text by a byte-sniffing heuristic that assumed
 // bytecode version numbers would never collide with common leading whitespace bytes.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 #[test]
 fn test_classes_fflag_does_not_panic() -> Result<()> {
     // This used to panic with:
@@ -389,10 +404,10 @@ fn test_classes_fflag_does_not_panic() -> Result<()> {
     Ok(())
 }
 
-// With the `luwu-classes` feature enabled and the runtime fastflag on, mluau should
+// With the `luwu` feature enabled and the runtime fastflag on, mluau should
 // register Luau's `class` global table (mirroring what Luau's own `luaL_openlibs` does
 // internally), so `class.isinstance`/`class.of` are available to scripts.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 #[test]
 fn test_classes_lib_registered_when_fflag_enabled() -> Result<()> {
     let lua = Lua::new();
@@ -414,7 +429,7 @@ fn test_classes_lib_registered_when_fflag_enabled() -> Result<()> {
 // through Rust functions (typed as `mluau::Class`/`mluau::Object`), and checks that identity,
 // `class.isinstance`/`class.of`, and field access all still work afterwards -- i.e. that our
 // `LUA_TCLASS`/`LUA_TOBJECT` push/pop plumbing doesn't corrupt or misidentify the values.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 #[test]
 fn test_classes_instantiate_and_roundtrip_through_rust() -> Result<()> {
     let lua = Lua::new();
@@ -461,7 +476,7 @@ fn test_classes_instantiate_and_roundtrip_through_rust() -> Result<()> {
 // Same roundtrip as above, but going through the untyped `Value` enum instead of the typed
 // `Class`/`Object` wrappers, exercising `Value::is_class`/`as_class`/`is_object`/`as_object`
 // and `Value::type_name` along the way.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 #[test]
 fn test_classes_value_enum_roundtrip() -> Result<()> {
     let lua = Lua::new();
@@ -531,7 +546,7 @@ fn test_classes_value_enum_roundtrip() -> Result<()> {
 // is visible back in Luau, then read it back through `Object::get`. Also checks that indexing
 // a member that doesn't exist on the class raises a Lua error rather than returning nil (unlike
 // tables), and that mluau surfaces that as `Err` instead of panicking.
-#[cfg(feature = "luwu-classes")]
+#[cfg(feature = "luwu")]
 #[test]
 fn test_classes_get_set_object_field_from_rust() -> Result<()> {
     let lua = Lua::new();
@@ -788,10 +803,10 @@ fn test_thread_state_change_event() -> Result<()> {
 #[path = "luau/require.rs"]
 mod require;
 
-// Options and results built in Rust are the `collections` library's own values, and read back into Rust
-#[cfg(all(feature = "luwu-classes", feature = "none-primitive"))]
+// Options and results built in Rust are the result library's `Some`, `Ok` and `Err`, and read back into Rust
+#[cfg(feature = "luwu")]
 #[test]
-fn test_collections_option_and_result_roundtrip() -> Result<()> {
+fn test_option_and_result_roundtrip() -> Result<()> {
     use mluau::{IntoLua, LuwuOption, LuwuResult};
 
     let lua = Lua::new();
@@ -815,22 +830,22 @@ fn test_collections_option_and_result_roundtrip() -> Result<()> {
     lua.load(
         r#"
         const parsed = parse("1.5")
-        assert(class.isinstance(parsed, collections.result.ok))
+        assert(class.isinstance(parsed, Ok))
         assert(parsed:ok() == 1.5)
-        assert(parsed:err() == none)
+        assert(parsed:err() == None)
 
         const failed = parse("nope")
-        assert(class.isinstance(failed, collections.result.err))
+        assert(class.isinstance(failed, Err))
         assert(failed:err() == "invalid float literal")
 
-        assert(class.isinstance(find("here"), collections.option.some))
+        assert(class.isinstance(find("here"), Some))
         assert(find("here"):get() == 42)
-        assert(find("gone") == none)
+        assert(find("gone") == None)
 
-        assert(ok_or_default(collections.result.ok(2)) == 2)
-        assert(ok_or_default(collections.result.err("no")) == -1)
-        assert(option_or_default(collections.option.some(3)) == 3)
-        assert(option_or_default(none) == -1)
+        assert(ok_or_default(Ok(2)) == 2)
+        assert(ok_or_default(Err("no")) == -1)
+        assert(option_or_default(Some(3)) == 3)
+        assert(option_or_default(None) == -1)
         "#,
     )
     .set_language(mluau::Language::Luwu)
@@ -840,12 +855,23 @@ fn test_collections_option_and_result_roundtrip() -> Result<()> {
     let err = lua.load("ok_or_default({})").eval::<()>().unwrap_err().to_string();
     assert!(err.contains("table") && err.contains("result"), "unexpected error: {err}");
 
-    // `some` needs a value
-    let some_nil = LuwuOption(Some(Value::Nil)).into_lua(&lua).unwrap_err().to_string();
-    assert!(some_nil.contains("option.some needs a value, but you passed nil"), "unexpected error: {some_nil}");
+    // `Some` can hold nil
+    let some_nil = LuwuOption(Some(Value::Nil)).into_lua(&lua)?;
+    let read_back: LuwuOption<Value> = lua.unpack(some_nil)?;
+    assert_eq!(read_back, LuwuOption(Some(Value::Nil)));
 
     let none = LuwuOption::<i64>(None).into_lua(&lua)?;
     assert_eq!(none, Value::None);
 
+    Ok(())
+}
+
+// Without the `luwu` feature, the `none` primitive works but isn't a global: the embedder exposes it
+#[cfg(all(feature = "none-primitive", not(feature = "luwu")))]
+#[test]
+fn test_none_is_not_a_global_without_luwu() -> Result<()> {
+    let lua = Lua::new();
+    assert!(lua.globals().get::<Value>("none")?.is_nil());
+    assert!(lua.globals().get::<Value>("None")?.is_nil());
     Ok(())
 }

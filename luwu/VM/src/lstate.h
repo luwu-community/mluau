@@ -76,6 +76,8 @@ typedef struct CallInfo
 #define LUA_CALLINFO_HANDLE (1 << 1) // should the error thrown during execution get handled by continuation from this callinfo? func must be C
 #define LUA_CALLINFO_NATIVE (1 << 2) // should this function be executed using execution callback for native code
 #define LUA_CALLINFO_OPYIELD (1 << 3) // call frame has yielded on a non-call opcode and requires luaV_finishop
+// Luwu try expressions: the first frame of a luau_execute run that hasn't rethrown the error being raised
+#define LUA_CALLINFO_TRYRUN (1 << 4)
 
 #define curr_func(L) (clvalue(L->ci->func))
 #define ci_func(ci) (clvalue((ci)->func))
@@ -362,7 +364,7 @@ typedef struct global_State
     struct lua_State* mainthread;
     UpVal uvhead; // head of double-linked list of all open upvalues
     struct LuaTable* mt[LUA_T_COUNT]; // metatables for basic types
-    TString* ttname[LUA_T_COUNT]; // names for basic types, as returned by tostring()/error messages (LUA_TSYMNONE reports as "none")
+    TString* ttname[LUA_T_COUNT]; // names for basic types, as returned by tostring()/error messages
     TString* ttypename[LUA_T_COUNT]; // names for basic types, as returned by type() (matches luaT_typenames verbatim)
     TString* traittypename;          // Luwu Traits (rfcs/classes/traits.md): "trait", which type() and typeof() give for a trait
     TString* integermodename[IntegerMode_U64 + 1]; // Luwu Integers (rfcs/integers.md): "int", "u8", ..., which typeof() gives
@@ -372,6 +374,14 @@ typedef struct global_State
     // Luwu Integers (rfcs/integers.md): the `integer.Mode` object of each mode once the integer library has built them,
     // NULL until then. A GC root, like builtinclasses.
     struct LuauObject* integermodes[IntegerMode_U64 + 1];
+    // Luwu Symbols (rfcs/symbols.md): the symbol declarations, indexed by the id in a symbol's `extra`. A symbol value
+    // doesn't reference its declaration, so the GC marks an id when it reaches a value, class or constant of it
+    // (luaC_marksymbol), and the atomic phase frees the ids it didn't reach.
+    struct LuwuSymbolInfo* symbols;
+    uint32_t* symbolmarks; // one bit per id, set once this cycle's marking reached it
+    int symbolcount;
+    int symbolcapacity;
+    int symbolfree; // the first freed id, or -1
     LuwuErrorRecord errorrecord; // Luwu structured runtime errors: the error in flight, see LuwuErrorRecord
     LuaTable* opaqueplaceholder; // Luwu opaque values: what an error record holds in place of an opaque value
     TString* tmname[TM_N]; // array with tag-method names

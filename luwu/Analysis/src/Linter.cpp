@@ -4,6 +4,7 @@
 #include "Luau/AstQuery.h"
 #include "Luau/AstUtils.h"
 #include "Luau/BuiltinDefinitions.h"
+#include "Luau/Helpifier.h"
 #include "Luau/IntegerBuiltins.h"
 #include "Luau/IntegerModes.h"
 #include "Luau/LinterConfig.h"
@@ -42,7 +43,7 @@ LUAU_FASTFLAG(DebugLuwuIntegers)
 LUAU_FASTFLAG(LuwuNonePrimitive)
 LUAU_FASTFLAG(DebugLuwuMatchExpressions)
 LUAU_FASTFLAG(DebugLuwuTryExpressions)
-LUAU_FASTFLAG(LuwuUnicodeText)
+LUAU_FASTFLAG(DebugLuwuUnicodeText)
 
 namespace Luau
 {
@@ -3775,9 +3776,9 @@ private:
     static const LuwuStringDeprecation* findLuwuStringDeprecation(const char* name)
     {
         static const LuwuStringDeprecation deprecations[] = {
-            {"lower", "Consider 'lowercase': 'lower' only changes the letters A to Z"},
-            {"upper", "Consider 'uppercase': 'upper' only changes the letters a to z"},
-            {"reverse", "Consider 'utf8.reverse': 'string.reverse' reverses bytes and breaks characters longer than one byte"},
+            {"lower", "Consider using 'lowercase' or 'casefold' to handle all Unicode text: 'lower' only handles ASCII letters A to Z"},
+            {"upper", "Consider using 'uppercase' or 'casefold' to handle all Unicode text: 'upper' only handles ASCII letters a to z"},
+            {"reverse", "Consider 'utf8.reverse': 'string.reverse' only reverses the bytes in a string and mangles non-ASCII text"},
         };
         for (const LuwuStringDeprecation& deprecation : deprecations)
         {
@@ -3793,7 +3794,7 @@ private:
     bool reportsLuwuStringDeprecations() const
     {
         bool luwuFile = !context->module || context->module->language == Language::Luwu;
-        return FFlag::LuwuUnicodeText && luwuFile;
+        return FFlag::DebugLuwuUnicodeText && luwuFile;
     }
 
     // Whether the expression reads a function from the string library, as `string.name` or as a method on a string.
@@ -3834,7 +3835,7 @@ private:
             *context,
             LintWarning::Code_DeprecatedApi,
             node->location,
-            "Consider 'casefold' on both sides to compare text without case; '%s' only changes the letters %s",
+            "Consider 'casefold' on both sides to compare text without case; '%s' only handles ASCII letters %s",
             left->index.value,
             left->index == "lower" ? "A to Z" : "a to z"
         );
@@ -7981,37 +7982,30 @@ private:
             return;
 
         std::string callee = toString(call->func);
+        std::string message;
+        constexpr std::string_view inlinesOneValue = "The compiler only inlines calls proven to return 1 value";
+        constexpr std::string_view truncates = "Parentheses truncate calls to their first value at runtime";
         switch (use)
         {
         case AllValuesUse::Return:
-            emitWarning(
-                *context,
-                LintWarning::Code_MethodsNotInlined,
-                call->location,
-                "Write 'return (%s(...))' so the compiler can inline this call: the parentheses keep only its first value",
-                callee.c_str()
-            );
+            message = format("Wrap this return in parentheses so the compiler can inline the call: 'return (%s(...))'", callee.c_str());
+            Helpifier{}.appendTo(message, "return not inlined", {inlinesOneValue, truncates});
             break;
         case AllValuesUse::Argument:
-            emitWarning(
-                *context,
-                LintWarning::Code_MethodsNotInlined,
-                call->location,
-                "Write '(%s(...))' or pass another argument after it so the compiler can inline this call: the parentheses "
-                "keep only its first value",
-                callee.c_str()
+            message = format("Wrap this argument in parentheses so the compiler can inline the call: '(%s(...))'", callee.c_str());
+            Helpifier{}.appendTo(
+                message,
+                "argument not inlined",
+                {inlinesOneValue, truncates, "Passing another argument after the call also truncates it"}
             );
             break;
         case AllValuesUse::TableItem:
-            emitWarning(
-                *context,
-                LintWarning::Code_MethodsNotInlined,
-                call->location,
-                "Write '(%s(...))' so the compiler can inline this call: the parentheses keep only its first value",
-                callee.c_str()
-            );
+            message = format("Wrap this item in parentheses so the compiler can inline the call: '(%s(...))'", callee.c_str());
+            Helpifier{}.appendTo(message, "table item not inlined", {inlinesOneValue, truncates});
             break;
         }
+
+        emitWarning(*context, LintWarning::Code_MethodsNotInlined, call->location, "%s", message.c_str());
     }
 
     // `self.pos:add(...)` several times in one function: a field can't be proven in place, so none of the calls are
@@ -8111,6 +8105,7 @@ public:
         pass.concat = context.warningEnabled(LintWarning::Code_LoopConcat);
         pass.tableInsert = context.warningEnabled(LintWarning::Code_InefficientTableInsert);
         pass.tableRemove = context.warningEnabled(LintWarning::Code_InefficientTableRemove);
+        pass.vecDeque = hasVecDeque(context);
 
         context.root->visit(&pass);
     }
@@ -8120,6 +8115,18 @@ private:
     bool concat = false;
     bool tableInsert = false;
     bool tableRemove = false;
+    // Whether the builtin `collections` library has `VecDeque`, which adds and removes at its front without moving
+    // anything
+    bool vecDeque = false;
+
+    static bool hasVecDeque(LintContext& context)
+    {
+        // `builtinGlobals` only has the globals the module names, and a module can need a VecDeque without naming
+        // `collections` yet
+        std::optional<Binding> collections = context.scope ? context.scope->linearSearchForBinding("collections") : std::nullopt;
+        const TableType* library = collections ? get<TableType>(follow(collections->typeId)) : nullptr;
+        return library && library->props.count("VecDeque") > 0;
+    }
 
     // The loops around the code being visited in the function being visited, outermost first
     std::vector<AstStat*> loops;
@@ -8299,9 +8306,25 @@ private:
             context->result.back().hint = true;
     }
 
-    void reportConcat(AstExpr* target, const Location& location)
+    // Whether `ty` is never a string: its `..` calls a `__concat` metamethod, which can append in place
+    // (`collections.Text` does)
+    static bool neverString(TypeId ty)
+    {
+        ty = follow(ty);
+        if (const UnionType* options = get<UnionType>(ty))
+            return std::all_of(begin(options), end(options), neverString);
+
+        return get<ExternType>(ty) || get<TableType>(ty) || get<MetatableType>(ty);
+    }
+
+    // `read` is where the concatenation reads `target`, whose type says whether it's a string
+    void reportConcat(AstExpr* target, AstExpr* read, const Location& location)
     {
         if (!concat || !outlivesInnermostLoop(target) || silencedByBinding(target, LintWarning::Code_LoopConcat))
+            return;
+
+        std::optional<TypeId> readType = context->getType(read);
+        if (readType && neverString(*readType))
             return;
 
         size_t warningsBefore = context->result.size();
@@ -8324,7 +8347,7 @@ private:
     bool visit(AstStatCompoundAssign* node) override
     {
         if (node->op == AstExprBinary::Concat)
-            reportConcat(node->var, node->location);
+            reportConcat(node->var, node->var, node->location);
         return true;
     }
 
@@ -8336,7 +8359,7 @@ private:
 
         AstExprBinary* value = unwrapGroup(node->values.data[0])->as<AstExprBinary>();
         if (value && value->op == AstExprBinary::Concat && sameTarget(value->left, node->vars.data[0]))
-            reportConcat(node->vars.data[0], node->location);
+            reportConcat(node->vars.data[0], value->left, node->location);
 
         return true;
     }
@@ -8373,10 +8396,12 @@ private:
                 node->location,
                 "Inserting at the front of %s in a loop is %s because it moves every element every iteration\n\n"
                 "Help (expensive loop insert):\n"
+                "%s"
                 "  - Append to the end instead, then loop backwards (`for i = #%s, 1, -1`) or reverse the table once at the end\n"
                 "%s",
                 describe(target, "the table").c_str(),
                 cost(target).c_str(),
+                vecDeque ? "  - Use a `collections.VecDeque` instead: its `pushfront` adds to the front without moving anything\n" : "",
                 name.c_str(),
                 silenceHint(target, "InefficientTableInsert").c_str()
             );
@@ -8388,12 +8413,14 @@ private:
                 node->location,
                 "Removing the first element of %s in a loop is %s because it moves every other element every iteration\n\n"
                 "Help (expensive loop remove):\n"
+                "%s"
                 "  - Keep the index of the next item instead of removing it: `local item = %s[head]; head += 1`\n"
                 "  - Leave taken items in place: nils at the start of a table break `#%s`\n"
                 "  - For a queue that keeps filling: push onto `inbox`, pop from the end of `outbox`, refill `outbox` from `inbox` reversed\n"
                 "%s",
                 describe(target, "the table").c_str(),
                 cost(target).c_str(),
+                vecDeque ? "  - Use a `collections.VecDeque` instead: its `popfront` removes the first element without moving anything\n" : "",
                 name.c_str(),
                 name.c_str(),
                 silenceHint(target, "InefficientTableRemove").c_str()
@@ -10825,6 +10852,62 @@ private:
     }
 };
 
+// Luwu Symbols (rfcs/symbols.md): a class member indented under a bodyless symbol declared in the class body, which reads
+// as the symbol's own when only a symbol class (`symbol Name() ... end`) has a body
+class LintMisleadingIndentation : AstVisitor
+{
+public:
+    LUAU_NOINLINE static void process(LintContext& context)
+    {
+        LintMisleadingIndentation pass;
+        pass.context = &context;
+
+        context.root->visit(&pass);
+    }
+
+private:
+    LintContext* context;
+
+    bool visit(AstStatClass* node) override
+    {
+        // every member's start, in source order
+        std::vector<Position> starts;
+        for (const AstClassMember& member : node->members)
+        {
+            // a member starts at its access specifier, when it has one
+            if (const AstClassProperty* prop = member.get_if<AstClassProperty>())
+                starts.push_back(prop->qualifierLocation ? prop->qualifierLocation->begin : prop->nameLocation.begin);
+            else if (const AstClassMethod* method = member.get_if<AstClassMethod>())
+                starts.push_back(method->qualifierLocation ? method->qualifierLocation->begin : method->keywordLocation.begin);
+        }
+        for (const AstClassNestedDeclaration& nested : node->nestedDeclarations)
+            starts.push_back(nested.location().begin);
+
+        std::sort(starts.begin(), starts.end());
+
+        for (const AstClassNestedDeclaration& nested : node->nestedDeclarations)
+        {
+            const AstStatClass* symbol = nested.classDecl;
+            if (!symbol || symbol->symbolKind != AstSymbolKind::Bodyless)
+                continue;
+
+            auto next = std::upper_bound(starts.begin(), starts.end(), symbol->location.end);
+            bool indentedUnder = next != starts.end() && next->line > symbol->location.end.line &&
+                                 next->column > symbol->keywordLocation.begin.column;
+            if (indentedUnder)
+                emitWarning(
+                    *context,
+                    LintWarning::Code_MisleadingIndentation,
+                    symbol->name->location,
+                    "Did you mean to make '%s' a symbol class?",
+                    symbol->declaredName()
+                );
+        }
+
+        return true;
+    }
+};
+
 class LintLuwuOnlyApi : AstVisitor
 {
 public:
@@ -11094,9 +11177,25 @@ private:
         return true;
     }
 
+    // `assert(string.find(s, x), "message")` tests the call's first value on purpose
+    bool assertsWithMessage(AstExprCall* call)
+    {
+        AstExprGlobal* callee = call->func->as<AstExprGlobal>();
+        if (!callee || callee->name != "assert" || call->args.size < 2)
+            return false;
+
+        AstExpr* message = call->args.data[1];
+        if (message->is<AstExprConstantString>() || message->is<AstExprInterpString>())
+            return true;
+
+        std::optional<TypeId> messageType = context->getType(message);
+        return messageType && isString(*messageType);
+    }
+
     bool visit(AstExprCall* node) override
     {
-        checkList(node->args, kEveryValue);
+        if (!assertsWithMessage(node))
+            checkList(node->args, kEveryValue);
         return true;
     }
 
@@ -13296,6 +13395,17 @@ private:
         return true;
     }
 
+    // `assert(s:find(x, 1, true), "message")` as a statement only reads whether the search found something. An assert
+    // whose result is used passes the search's position on.
+    bool visit(AstStatExpr* node) override
+    {
+        AstExprCall* call = node->expr->as<AstExprCall>();
+        AstExprGlobal* callee = call ? call->func->as<AstExprGlobal>() : nullptr;
+        if (callee && callee->name == "assert" && call->args.size > 0)
+            checkCondition(call->args.data[0]);
+        return true;
+    }
+
     bool visit(AstStatLocalFunction* node) override
     {
         checkHelperDefinition(node->name->name, node->name->location, node->func);
@@ -14030,6 +14140,9 @@ std::vector<LintWarning> lint(
 
     if (context.warningEnabled(LintWarning::Code_StringOperations))
         LintStringOperations::process(context);
+
+    if (context.warningEnabled(LintWarning::Code_MisleadingIndentation))
+        LintMisleadingIndentation::process(context);
 
     if (context.warningEnabled(LintWarning::Code_LuaIntegerUse))
         LintLuaIntegerUse::process(context);
