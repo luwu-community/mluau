@@ -249,7 +249,8 @@ impl<'de> serde::Deserializer<'de> for Deserializer {
     {
         let (variant, value, _guard) = match self.value {
             Value::Table(table) => {
-                let _guard = RecursionGuard::new(&table, &self.visited);
+                let _guard = RecursionGuard::enter(&table, &self.visited)
+                    .map_err(|err| Error::DeserializeError(err.to_string()))?;
 
                 let mut iter = table.pairs::<StdString, Value>();
                 let (variant, value) = match iter.next() {
@@ -305,7 +306,8 @@ impl<'de> serde::Deserializer<'de> for Deserializer {
                 visitor.visit_seq(&mut deserializer)
             }
             Value::Table(t) => {
-                let _guard = RecursionGuard::new(&t, &self.visited);
+                let _guard = RecursionGuard::enter(&t, &self.visited)
+                    .map_err(|err| Error::DeserializeError(err.to_string()))?;
 
                 let len = self.len.unwrap_or_else(|| t.raw_len());
                 let mut deserializer = SeqDeserializer {
@@ -351,7 +353,8 @@ impl<'de> serde::Deserializer<'de> for Deserializer {
     {
         match self.value {
             Value::Table(t) => {
-                let _guard = RecursionGuard::new(&t, &self.visited);
+                let _guard = RecursionGuard::enter(&t, &self.visited)
+                    .map_err(|err| Error::DeserializeError(err.to_string()))?;
 
                 let mut deserializer = MapDeserializer {
                     pairs: MapPairs::new(&t, self.options.sort_keys)?,
@@ -704,6 +707,10 @@ impl<'de> de::VariantAccess<'de> for VariantDeserializer {
     }
 }
 
+// The most tables a value being converted can nest. Converting recurses on the native stack once
+// per level. A script can nest tables far deeper than that stack holds.
+pub(crate) const MAX_TABLE_DEPTH: usize = 256;
+
 // Adds `ptr` to the `visited` map and removes on drop
 // Used to track recursive tables but allow to traverse same tables multiple times
 pub(crate) struct RecursionGuard {
@@ -712,8 +719,21 @@ pub(crate) struct RecursionGuard {
 }
 
 impl RecursionGuard {
+    // Enters `table`, or fails when it would be nested deeper than MAX_TABLE_DEPTH. `visited` holds
+    // the tables entered and not yet left: the levels above `table`.
     #[inline]
-    pub(crate) fn new(table: &Table, visited: &Rc<RefCell<FxHashSet<*const c_void>>>) -> Self {
+    pub(crate) fn enter(
+        table: &Table,
+        visited: &Rc<RefCell<FxHashSet<*const c_void>>>,
+    ) -> StdResult<Self, &'static str> {
+        if visited.borrow().len() >= MAX_TABLE_DEPTH {
+            return Err("table nested more than 256 levels deep");
+        }
+        Ok(Self::new(table, visited))
+    }
+
+    #[inline]
+    fn new(table: &Table, visited: &Rc<RefCell<FxHashSet<*const c_void>>>) -> Self {
         let visited = Rc::clone(visited);
         let ptr = table.to_pointer();
         visited.borrow_mut().insert(ptr);

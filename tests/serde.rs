@@ -631,6 +631,33 @@ fn test_from_value_with_options() -> Result<(), Box<dyn StdError>> {
 }
 
 #[test]
+fn test_deeply_nested_tables() -> Result<(), Box<dyn StdError>> {
+    let lua = Lua::new();
+
+    // Converting recurses once per level: past the limit it fails before the native stack overflows
+    let nested = |depth: usize| -> Result<Value, Box<dyn StdError>> {
+        let value = lua
+            .load(r#"local depth = ...; local t = {}; local c = t; for i = 1, depth do local n = {}; c[1] = n; c = n end; return t"#)
+            .call::<Value>(depth)?;
+        Ok(value)
+    };
+
+    let shallow = nested(200)?;
+    assert!(serde_json::to_string(&shallow).is_ok());
+    assert!(lua.from_value::<serde_json::Value>(shallow).is_ok());
+
+    let deep = nested(200_000)?;
+    let err = serde_json::to_string(&deep).unwrap_err().to_string();
+    assert!(err.contains("nested more than 256 levels"), "{err}");
+    match lua.from_value::<serde_json::Value>(deep) {
+        Ok(_) => panic!("expected a deserialization error"),
+        Err(err) => assert!(err.to_string().contains("nested more than 256 levels"), "{err}"),
+    }
+
+    Ok(())
+}
+
+#[test]
 fn test_from_value_empty_table() -> Result<(), Box<dyn StdError>> {
     let lua = Lua::new();
 

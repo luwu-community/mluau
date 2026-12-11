@@ -1032,7 +1032,7 @@ impl Serialize for SerializableTable<'_> {
 
         let options = self.options;
         let visited = &self.visited;
-        let _guard = RecursionGuard::new(self.table, visited);
+        let _guard = RecursionGuard::enter(self.table, visited).map_err(serde::ser::Error::custom)?;
 
         // Array
         if let Some(len) = self.table.encode_as_array(self.options) {
