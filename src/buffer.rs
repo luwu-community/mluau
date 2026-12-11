@@ -259,6 +259,21 @@ impl crate::types::LuaType for Buffer {
 /// and safe to be read by the Luau VM for the lifetime of this object. Note that implementing
 /// this trait by itself does not require the memory to be safe for mutation by the Luau VM;
 /// mutability safety is only a concern if the type also implements `ExternalBufferMut`.
+/// The memory must also stay where it is when the object moves. Every byte in it must be
+/// initialized, and Lua code can read all of them.
+///
+/// A `Vec<T>` is a backing store only when `T` is [`Primitive`]. Lua code could otherwise
+/// read a `String`'s heap pointer or a struct's padding:
+///
+/// ```
+/// let lua = mluau::Lua::new();
+/// lua.create_external_buffer(vec![1u32, 2, 3]).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// let lua = mluau::Lua::new();
+/// let _ = lua.create_external_buffer(vec![String::from("secret")]);
+/// ```
 pub unsafe trait ExternalBuffer: 'static {
     /// Returns a pointer to the buffer data.
     fn as_ptr(&self) -> *const u8;
@@ -299,8 +314,8 @@ unsafe impl Primitive for f64 {}
 
 // SAFETY: `Vec<T>` manages a heap allocation that will not move or be deallocated
 // as long as the `Vec` itself is alive. The pointer and length returned are valid
-// to safely read from.
-unsafe impl<T: 'static> ExternalBuffer for Vec<T> {
+// to safely read from. `T: Primitive` has no padding or pointers for Lua code to read.
+unsafe impl<T: Primitive + 'static> ExternalBuffer for Vec<T> {
     fn as_ptr(&self) -> *const u8 {
         self.as_slice().as_ptr() as *const u8
     }
