@@ -2,6 +2,7 @@
 //! its own. A native class's objects hold a Rust value inline, and a native trait's methods are Rust functions that every
 //! implementing class shares, whether it's written in Luwu or Rust.
 
+use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
@@ -128,6 +129,20 @@ impl<T: NativeClass> Drop for NativeRefMut<T> {
     }
 }
 
+// Whether the value at the top of `state`'s stack is an object of a class `register_native_class::<T>` made. The names
+// are checked first, which rules out every other kind of value cheaply.
+unsafe fn is_native_of<T: NativeClass>(lua: &RawLua, state: *mut ffi::lua_State) -> bool {
+    if ffi::lua_isnativeobject(state, -1, T::NAMESPACE.as_ptr(), T::NAME.as_ptr()) == 0 {
+        return false;
+    }
+    if ffi::lua_classof(state, -1) == 0 {
+        return false;
+    }
+    let class = ffi::lua_topointer(state, -1) as usize;
+    ffi::lua_pop(state, 1);
+    (*lua.extra()).native_classes.get(&class) == Some(&TypeId::of::<T>())
+}
+
 fn class_label<T: NativeClass>() -> String {
     format!("{}.{}", T::NAMESPACE.to_string_lossy(), T::NAME.to_string_lossy())
 }
@@ -140,10 +155,10 @@ impl Object {
         let state = lua.state();
         let data = unsafe {
             let _sg = StackGuard::new(state);
-            check_stack(state, 1)?;
+            check_stack(state, 2)?;
             lua.push_ref_at(&self.0, state);
 
-            if ffi::lua_isnativeobject(state, -1, T::NAMESPACE.as_ptr(), T::NAME.as_ptr()) == 0 {
+            if !is_native_of::<T>(&lua, state) {
                 return Err(Error::runtime(format!("expected an object of {}", class_label::<T>())));
             }
             ffi::lua_tonativeobject(state, -1)
@@ -197,11 +212,11 @@ impl Object {
         let state = lua.state();
         unsafe {
             let _sg = StackGuard::new(state);
-            if check_stack(state, 1).is_err() {
+            if check_stack(state, 2).is_err() {
                 return false;
             }
             lua.push_ref_at(&self.0, state);
-            ffi::lua_isnativeobject(state, -1, T::NAMESPACE.as_ptr(), T::NAME.as_ptr()) != 0
+            is_native_of::<T>(&lua, state)
         }
     }
 
@@ -523,6 +538,7 @@ impl Lua {
             let _sg = StackGuard::new(state);
             check_stack(state, traits.len() as c_int + 4)?;
             raw.push_ref_at(&class.0, state);
+            (*raw.extra()).native_classes.insert(ffi::lua_topointer(state, -1) as usize, TypeId::of::<T>());
 
             for (trait_, name, function) in qualified {
                 let function = function?;

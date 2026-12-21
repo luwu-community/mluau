@@ -69,6 +69,10 @@ pub(crate) struct ExtraData {
     // The userdata pointers of the external buffers mluau made that are still alive. Other code's external buffers hold
     // pointers that aren't an ErasedHeader, so `Buffer::with_data` only reads the ones listed here.
     pub(crate) external_buffers: std::collections::HashSet<usize>,
+
+    // The Rust type of each native class `register_native_class` made, by the class's pointer. A class's namespace and
+    // name don't tell two Rust types apart, so borrowing an object's value checks its class here too.
+    pub(crate) native_classes: std::collections::HashMap<usize, std::any::TypeId>,
 }
 
 impl Drop for ExtraData {
@@ -190,6 +194,7 @@ impl ExtraData {
                 tags
             },
             external_buffers: std::collections::HashSet::new(),
+            native_classes: std::collections::HashMap::new(),
         }));
 
         // Store it in the registry

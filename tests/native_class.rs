@@ -442,3 +442,43 @@ fn native_destructors_cant_call_into_lua() -> Result<()> {
     assert_eq!(LUA_CALLS_IN_DROP.with(|calls| calls.borrow().clone()), vec![false]);
     Ok(())
 }
+
+struct Small(u8);
+
+impl NativeClass for Small {
+    const NAMESPACE: &'static CStr = c"@test/clash";
+    const NAME: &'static CStr = c"Same";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class.constructor(|_, ()| Ok(Small(7)));
+    }
+}
+
+struct Large([u64; 16]);
+
+impl NativeClass for Large {
+    const NAMESPACE: &'static CStr = c"@test/clash";
+    const NAME: &'static CStr = c"Same";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class
+            .constructor(|_, ()| Ok(Large([1; 16])))
+            .method("sum", |_, this, ()| Ok(this.0.iter().sum::<u64>()));
+    }
+}
+
+#[test]
+fn native_classes_with_the_same_names_stay_apart() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("Small", lua.register_native_class::<Small>()?)?;
+
+    // both types are `@test/clash.Same`: the VM refuses the second class, and only the class tells the first one's
+    // objects from a Large
+    assert!(lua.register_native_class::<Large>().is_err());
+    let small: Object = run(&lua, "return Small()")?;
+    assert!(small.is_native::<Small>() && !small.is_native::<Large>());
+    assert!(small.borrow_native::<Large>().is_err());
+    assert!(small.borrow_native_mut::<Large>().is_err());
+    assert_eq!(small.borrow_native::<Small>()?.0, 7);
+    Ok(())
+}
