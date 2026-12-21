@@ -9,11 +9,12 @@ use std::mem::{align_of, size_of, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::os::raw::{c_int, c_void};
 use std::ptr::NonNull;
+use std::rc::Rc as XRc;
 
 use crate::chunk::Language;
 use crate::error::{Error, Result};
 use crate::function::Function;
-use crate::state::Lua;
+use crate::state::{Lua, RawLua};
 use crate::traits::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 use crate::util::{check_stack, StackGuard};
 use crate::value::Value;
@@ -76,6 +77,8 @@ pub struct NativeRef<T: NativeClass> {
     cell: NonNull<NativeCell<T>>,
     // keeps the object, and so its native data, alive
     _object: Object,
+    // keeps the Lua state open after every `Lua` is dropped. It is declared last so it drops after `_object`.
+    _lua: XRc<RawLua>,
 }
 
 impl<T: NativeClass> Deref for NativeRef<T> {
@@ -97,6 +100,8 @@ impl<T: NativeClass> Drop for NativeRef<T> {
 pub struct NativeRefMut<T: NativeClass> {
     cell: NonNull<NativeCell<T>>,
     _object: Object,
+    // see NativeRef
+    _lua: XRc<RawLua>,
 }
 
 impl<T: NativeClass> Deref for NativeRefMut<T> {
@@ -163,6 +168,7 @@ impl Object {
         Ok(NativeRef {
             cell,
             _object: self.clone(),
+            _lua: self.0.lua.lock().0,
         })
     }
 
@@ -177,6 +183,7 @@ impl Object {
         Ok(NativeRefMut {
             cell,
             _object: self.clone(),
+            _lua: self.0.lua.lock().0,
         })
     }
 

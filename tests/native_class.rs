@@ -86,6 +86,25 @@ fn native_objects_borrow_their_rust_value() -> Result<()> {
 }
 
 #[test]
+fn native_borrows_keep_the_lua_state_open() -> Result<()> {
+    DROPPED.with(|dropped| dropped.borrow_mut().clear());
+    let lua = Lua::new();
+    lua.globals().set("Duration", lua.register_native_class::<Duration>()?)?;
+
+    let d: Object = run(&lua, "return Duration(7)")?;
+    let shared = d.borrow_native::<Duration>()?;
+    drop(d);
+    drop(lua);
+    assert_eq!(shared.seconds, 7.0);
+    assert!(DROPPED.with(|dropped| dropped.borrow().is_empty()));
+
+    // the borrow was the last thing holding the state, which drops the value as it closes
+    drop(shared);
+    assert_eq!(DROPPED.with(|dropped| dropped.borrow().clone()), vec![7.0]);
+    Ok(())
+}
+
+#[test]
 fn native_objects_drop_their_rust_value() -> Result<()> {
     DROPPED.with(|dropped| dropped.borrow_mut().clear());
     {
