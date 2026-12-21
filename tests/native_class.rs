@@ -403,3 +403,42 @@ fn native_constructors_refuse_objects_of_other_classes() -> Result<()> {
     }
     Ok(())
 }
+
+thread_local! {
+    static LUA_CALLS_IN_DROP: RefCell<Vec<bool>> = RefCell::new(Vec::new());
+}
+
+struct Reentrant {
+    lua: mluau::WeakLua,
+}
+
+impl Drop for Reentrant {
+    fn drop(&mut self) {
+        let lua = self.lua.upgrade();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lua.create_table().is_ok())).unwrap_or(false);
+        LUA_CALLS_IN_DROP.with(|calls| calls.borrow_mut().push(ran));
+    }
+}
+
+impl NativeClass for Reentrant {
+    const NAMESPACE: &'static CStr = c"@test/gc";
+    const NAME: &'static CStr = c"Reentrant";
+
+    fn register(class: &mut NativeClassBuilder<Self>) {
+        class.constructor(|lua, ()| Ok(Reentrant { lua: lua.weak() }));
+    }
+}
+
+#[test]
+fn native_destructors_cant_call_into_lua() -> Result<()> {
+    LUA_CALLS_IN_DROP.with(|calls| calls.borrow_mut().clear());
+    let lua = Lua::new();
+    lua.globals().set("Reentrant", lua.register_native_class::<Reentrant>()?)?;
+
+    // the value is dropped in the middle of a sweep, where running Lua code would re-enter the collector
+    run::<()>(&lua, "local _ = Reentrant()")?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(LUA_CALLS_IN_DROP.with(|calls| calls.borrow().clone()), vec![false]);
+    Ok(())
+}

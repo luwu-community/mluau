@@ -63,11 +63,15 @@ struct NativeCell<T> {
 // Native data follows the object's members and a 16-byte header, so its alignment is 8
 const NATIVE_DATA_ALIGNMENT: usize = 8;
 
-unsafe extern "C" fn drop_native_cell<T>(_state: *mut ffi::lua_State, data: *mut c_void) {
+unsafe extern "C" fn drop_native_cell<T>(state: *mut ffi::lua_State, data: *mut c_void) {
     let cell = &*(data as *const NativeCell<T>);
     if cell.constructed.get() {
-        // A destructor runs during a sweep, so a panic can't unwind out of it
+        // A destructor runs during a sweep: Lua calls from it are refused (running_gc) and a panic can't unwind out of it
+        let extra = crate::state::ExtraData::get(state);
+        let prev_gc = (*extra).running_gc;
+        (*extra).running_gc = true;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*cell.value.get()).assume_init_drop()));
+        (*extra).running_gc = prev_gc;
         cell.constructed.set(false);
     }
 }
