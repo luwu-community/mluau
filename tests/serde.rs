@@ -757,6 +757,8 @@ fn test_deserialize_value() -> Result<(), Box<dyn StdError>> {
 
     lua.globals().set("streamed", streamed)?;
     lua.globals().set("through_value", through_value)?;
+    // without the `luwu` feature, `none` isn't a global until the embedder sets it
+    lua.globals().set("none", mluau::Value::None)?;
     lua.load(
         r#"
         local function same(a, b, path)
