@@ -1,7 +1,7 @@
 // This file is part of the Luwu programming language and is licensed under MIT License; see LICENSE.txt for details
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lstate.h"
-#include "lsymbol.h"
+#include "ltag.h"
 
 #include "ltable.h"
 #include "lstring.h"
@@ -46,6 +46,9 @@ static void stack_init(lua_State* L1, lua_State* L)
     // initialize first ci
     L1->ci->func = L1->top;
     L1->ci->p = nullptr;
+    L1->ci->tailp = nullptr;
+    L1->ci->tailsavedpc = nullptr;
+    L1->ci->flags = 0;
     setnilvalue(L1->top++); // `function' entry for this `ci'
     L1->base = L1->ci->base = L1->top;
     L1->ci->top = L1->top + LUA_MINSTACK;
@@ -101,12 +104,13 @@ static void preinit_state(lua_State* L, global_State* g)
     L->base_ci = L->ci = NULL;
     L->namecall = NULL;
     L->cachedslot = 0;
-    L->callboundary = 0;
+    L->sandboxboundary = 0;
     L->singlestep = false;
     L->isactive = false;
     L->activememcat = 0;
     L->userdata = NULL;
     L->statechangecb = NULL;
+    L->resumer = NULL;
 }
 
 static void close_state(lua_State* L)
@@ -170,6 +174,9 @@ void lua_resetthread(lua_State* L)
     // clear call frames
     CallInfo* ci = L->base_ci;
     ci->p = nullptr;
+    ci->tailp = nullptr;
+    ci->tailsavedpc = nullptr;
+    ci->flags = 0;
     ci->func = L->stack;
     ci->base = ci->func + 1;
     ci->top = ci->base + LUA_MINSTACK;
@@ -182,7 +189,7 @@ void lua_resetthread(lua_State* L)
     L->base = L->ci->base;
     L->top = L->ci->base;
     L->nCcalls = L->baseCcalls = 0;
-    L->callboundary = 0;
+    L->sandboxboundary = 0;
     // clear thread stack
     if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
         luaD_reallocstack(L, BASIC_STACK_SIZE, 0);
@@ -284,11 +291,12 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
     }
 
     g->nativeclassids = NULL;
-    g->symbols = NULL;
-    g->symbolmarks = NULL;
-    g->symbolcount = 0;
-    g->symbolcapacity = 0;
-    g->symbolfree = -1;
+    g->tags = NULL;
+    g->tagmarks = NULL;
+    g->tagcount = 0;
+    g->tagcapacity = 0;
+    g->tagfree = -1;
+    setnilvalue(&g->tagconstruct);
 
     for (i = 0; i < UTAG_INTERNAL_LIMIT; i++)
     {
@@ -321,6 +329,8 @@ lua_State* lua_newstate(lua_Alloc f, void* ud)
 
     g->gcstats = GCStats();
     g->lastprotoid = 1;
+    g->openingbuiltins = 0;
+    g->hasinlinedcode = false;
 
 #ifdef LUAI_GCMETRICS
     g->gcmetrics = GCMetrics();

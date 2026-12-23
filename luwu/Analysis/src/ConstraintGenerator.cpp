@@ -48,6 +48,7 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauConstraintGeneratorRecursionLimit, 300)
 LUAU_FASTINT(LuauCheckRecursionLimit)
 LUAU_FASTFLAG(DebugLuauLogSolverToJson)
 LUAU_FASTFLAG(DebugLuauMagicTypes)
+LUAU_FASTFLAG(DebugLuwuTags)
 LUAU_FASTINTVARIABLE(LuauPrimitiveInferenceInTableLimit, 500)
 LUAU_FASTFLAGVARIABLE(LuauDisallowRedefiningBuiltinTypes)
 LUAU_FASTFLAG(LuauTypeFunctionStructuredErrors)
@@ -66,6 +67,7 @@ LUAU_FASTFLAG(DebugLuwuUserDefinedRefinements)
 LUAU_FASTFLAGVARIABLE(DebugLuwuLiteralTypes)
 LUAU_FASTFLAG(DebugLuwuTryExpressions)
 LUAU_FASTFLAG(DebugLuwuBuiltinClasses)
+LUAU_FASTFLAG(DebugLuwuNestedDeclarations)
 
 namespace Luau
 {
@@ -77,6 +79,20 @@ static bool isTraitRecord(const ClassDeclRecord* record)
 {
     const ExternType* type = record ? get<ExternType>(follow(record->ty)) : nullptr;
     return type && type->traitInfo;
+}
+
+// Luwu Traits (rfcs/classes/traits.md): adds `decl` to `traits` when it's a trait. Luwu Nested Declarations
+// (rfcs/nested-declarations.md): so are the traits declared in its body, which the block prototypes with it.
+static void collectTraits(AstStatClass* decl, std::vector<AstStatClass*>& traits)
+{
+    if (decl->isTrait)
+        traits.push_back(decl);
+
+    for (const AstClassNestedDeclaration& nested : decl->nestedDeclarations)
+    {
+        if (nested.classDecl)
+            collectTraits(nested.classDecl, traits);
+    }
 }
 
 // Luwu Traits (rfcs/classes/traits.md): finds a `Self` in the annotations it visits
@@ -180,6 +196,9 @@ static bool needsOtherThan(uint8_t bits, bool takesSelf, uint8_t readers, uint8_
 static void recordTraitMemberReaders(const AstStatClass* trait, ExternType::TraitInfo& info)
 {
     const uint8_t classesAndObjects = AstClassInherit_Classes | AstClassInherit_Objects;
+    const uint8_t objectsAndTags = AstClassInherit_Objects | AstClassInherit_Tags;
+    // Luwu Tags (rfcs/tags.md): which of objects and tags read each name, over every member that has it
+    std::map<Name, uint8_t> valueReaders;
 
     for (const AstClassMember& member : trait->members)
     {
@@ -192,6 +211,29 @@ static void recordTraitMemberReaders(const AstStatClass* trait, ExternType::Trai
         bool takesSelf = method && hasSelfParameter(*method->function);
         info.needsObject |= needsOtherThan(bits, takesSelf, classesAndObjects, AstClassInherit_Classes);
         info.notOnTraitValues |= needsOtherThan(bits, takesSelf, classesAndObjects | AstClassInherit_Traits, AstClassInherit_Traits);
+
+        bool separate = method ? method->qualifiedTrait || method->scopedLocation : prop->qualifiedTrait || prop->scopedLocation;
+        if (FFlag::DebugLuwuTags && !separate && (bits & objectsAndTags))
+            valueReaders[method ? method->functionName.value : prop->name.value] |= bits & objectsAndTags;
+    }
+
+    for (const auto& [name, readers] : valueReaders)
+    {
+        if (!(readers & AstClassInherit_Objects))
+            info.notOnObjects.insert(name);
+        if (!(readers & AstClassInherit_Tags))
+            info.notOnTags.insert(name);
+    }
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class or trait is a member too
+    for (const AstClassNestedDeclaration& nested : trait->nestedDeclarations)
+    {
+        if (!nested.classDecl)
+            continue;
+
+        uint8_t bits = classPlacementBits(nested);
+        info.needsObject |= needsOtherThan(bits, /* takesSelf */ false, classesAndObjects, AstClassInherit_Classes);
+        info.notOnTraitValues |= needsOtherThan(bits, /* takesSelf */ false, classesAndObjects | AstClassInherit_Traits, AstClassInherit_Traits);
     }
 }
 
@@ -218,6 +260,57 @@ static bool onDeclaringValue(const AstStatClass* decl, uint8_t bits)
 {
     uint8_t words = decl->isTrait ? AstClassInherit_Own : AstClassInherit_Own | AstClassInherit_Classes;
     return (bits & words) != 0;
+}
+
+// Luwu Traits (rfcs/classes/traits.md): the names of the members a trait gives the classes implementing it. Members with
+// different placements can share a name.
+struct TraitMemberNames
+{
+    std::set<Name> onClassValues;
+    std::set<Name> onClassValuesOrObjects;
+
+    explicit TraitMemberNames(const AstStatClass& trait)
+    {
+        for (const AstClassMember& member : trait.members)
+        {
+            const AstClassProperty* field = member.get_if<AstClassProperty>();
+            const AstClassMethod* method = member.get_if<AstClassMethod>();
+            bool separate = field ? field->qualifiedTrait || field->scopedLocation : method->qualifiedTrait || method->scopedLocation;
+            if (!separate)
+                add(field ? field->name.value : method->functionName.value, field ? classPlacementBits(*field) : classPlacementBits(*method));
+        }
+
+        for (const AstClassNestedDeclaration& nested : trait.nestedDeclarations)
+        {
+            if (nested.classDecl)
+                add(nested.classDecl->memberName(), classPlacementBits(nested));
+        }
+    }
+
+private:
+    void add(const char* name, uint8_t bits)
+    {
+        if (bits & AstClassInherit_Classes)
+            onClassValues.insert(name);
+        // Luwu Tags (rfcs/tags.md): tags read a trait's members as objects do
+        if (bits & (AstClassInherit_Classes | AstClassInherit_Objects | AstClassInherit_Tags))
+            onClassValuesOrObjects.insert(name);
+    }
+};
+
+// Luwu Traits (rfcs/classes/traits.md): records a trait member that implementing classes' values don't read. Neither they nor
+// objects read an `own` member, and objects alone read an `inherit(objects)` one. Another member with the name can still give
+// it to them.
+static void recordTraitPlacement(ExternType::TraitInfo& info, const TraitMemberNames& names, const char* name, uint8_t bits)
+{
+    // Luwu Tags (rfcs/tags.md): tags read a trait's members as objects do
+    if (!(bits & (AstClassInherit_Classes | AstClassInherit_Objects | AstClassInherit_Tags)))
+    {
+        if (!names.onClassValuesOrObjects.count(name))
+            info.traitOnly.insert(name);
+    }
+    else if (!(bits & AstClassInherit_Classes) && !names.onClassValues.count(name))
+        info.notOnClassValues.insert(name);
 }
 
 
@@ -794,7 +887,8 @@ struct GlobalNameCollector : public AstVisitor
         return true;
     }
 
-    DenseHashSet<AstName> names;
+    // Luwu: the reads of each global name, for binding a type alias at every read
+    DenseHashMap<AstName, std::vector<AstExprGlobal*>> names;
 
     GlobalNameCollector()
         : names(AstName())
@@ -803,7 +897,7 @@ struct GlobalNameCollector : public AstVisitor
 
     bool visit(AstExprGlobal* node) override
     {
-        names.insert(node->name);
+        names[node->name].push_back(node);
         return true;
     }
 };
@@ -1146,7 +1240,7 @@ std::optional<TypeId> ConstraintGenerator::lookup(const ScopePtr& scope, Locatio
             if (!ty)
             {
                 ty = arena->addType(BlockedType{});
-                localTypes.try_insert(*ty, {});
+                localTypes.insert(*ty, {});
                 rootScope->lvalueTypes[operand] = *ty;
             }
 
@@ -1359,33 +1453,59 @@ namespace
  */
 struct FindSimplificationBlockers : IterativeTypeVisitor
 {
-    bool found = false;
+    // The unsolved type that blocks the simplification, or null if there is none
+    TypeId blocker = nullptr;
 
-    FindSimplificationBlockers()
+    // Luwu: the results of earlier searches (see mustDeferIntersection)
+    const DenseHashMap<TypeId, TypeId>& knownBlockers;
+
+    explicit FindSimplificationBlockers(const DenseHashMap<TypeId, TypeId>& knownBlockers)
         : IterativeTypeVisitor("FindSimplificationBlockers", /* skipBoundTypes */ true)
+        , knownBlockers(knownBlockers)
     {
     }
 
-    bool visit(TypeId) override
+    static bool isBlocker(TypeId ty)
     {
-        return !found;
+        ty = follow(ty);
+        return is<BlockedType>(ty) || is<FreeType>(ty) || is<PendingExpansionType>(ty);
     }
 
-    bool visit(TypeId, const BlockedType&) override
+    bool visit(TypeId ty) override
     {
-        found = true;
+        if (blocker)
+            return false;
+
+        const TypeId* known = knownBlockers.find(ty);
+        if (!known)
+            return true;
+
+        if (!*known)
+            return false;
+
+        // A blocker found earlier can be solved by now, and then the type has to be searched again for another one
+        if (!isBlocker(*known))
+            return true;
+
+        blocker = *known;
         return false;
     }
 
-    bool visit(TypeId, const FreeType&) override
+    bool visit(TypeId ty, const BlockedType&) override
     {
-        found = true;
+        blocker = ty;
         return false;
     }
 
-    bool visit(TypeId, const PendingExpansionType&) override
+    bool visit(TypeId ty, const FreeType&) override
     {
-        found = true;
+        blocker = ty;
+        return false;
+    }
+
+    bool visit(TypeId ty, const PendingExpansionType&) override
+    {
+        blocker = ty;
         return false;
     }
 
@@ -1402,11 +1522,21 @@ struct FindSimplificationBlockers : IterativeTypeVisitor
     }
 };
 
-bool mustDeferIntersection(TypeId ty)
+// Luwu: refining a value again wraps the type from its previous refinement: a type function instance or a union.
+// `knownBlockers` maps each of those types to the blocker found in it, or to null. A search stops at the previous
+// refinement instead of searching the whole type. Upstream searches the whole type for every refinement and takes cubic
+// time when a value is refined many times.
+bool mustDeferIntersection(TypeId ty, DenseHashMap<TypeId, TypeId>& knownBlockers)
 {
-    FindSimplificationBlockers bts;
+    ty = follow(ty);
+
+    FindSimplificationBlockers bts{knownBlockers};
     bts.run(ty);
-    return bts.found;
+
+    if (is<TypeFunctionInstanceType>(ty) || is<UnionType>(ty))
+        knownBlockers[ty] = bts.blocker;
+
+    return bts.blocker != nullptr;
 }
 } // namespace
 
@@ -1468,10 +1598,10 @@ void ConstraintGenerator::applyRefinements(const ScopePtr& scope, Location locat
             // the potentially expensive check on mustDeferIntersection
             std::vector<TypeId> discriminants;
             RefinementsOpKind kind = RefinementsOpKind::None;
-            bool mustDefer = mustDeferIntersection(ty);
+            bool mustDefer = mustDeferIntersection(ty, simplificationBlockers);
             for (TypeId dt : partition.discriminantTypes)
             {
-                mustDefer = mustDefer || mustDeferIntersection(dt);
+                mustDefer = mustDefer || mustDeferIntersection(dt, simplificationBlockers);
                 if (mustDefer)
                 {
                     if (kind == RefinementsOpKind::Intersect)
@@ -1517,15 +1647,12 @@ void ConstraintGenerator::applyRefinements(const ScopePtr& scope, Location locat
     {
         if (partition.propertyTests.empty())
             continue;
-        Scope::PropertyTests tests;
-        if (const Scope::PropertyTests* earlier = scope->lookupPropertyTests(def))
-            tests = *earlier;
         for (const auto& [path, discriminant] : partition.propertyTests)
         {
-            std::shared_ptr<const Scope::PropertyTest>& last = tests[path];
-            last = std::make_shared<const Scope::PropertyTest>(Scope::PropertyTest{discriminant, last, std::nullopt});
+            std::shared_ptr<const Scope::PropertyTest> previous = scope->lookupPropertyTest(def, path);
+            scope->propertyTests[def][path] =
+                std::make_shared<const Scope::PropertyTest>(Scope::PropertyTest{discriminant, std::move(previous), std::nullopt});
         }
-        scope->propertyTests[def] = std::move(tests);
     }
 
     for (auto& c : constraints)
@@ -1548,8 +1675,7 @@ TypeId ConstraintGenerator::refineUnlessContradicted(
 )
 {
     std::optional<TypeId> base = scope->lookupPropertyRefinementBase(def);
-    const Scope::PropertyTests* earlier = scope->lookupPropertyTests(def);
-    if (!base || !earlier)
+    if (!base)
     {
         scope->propertyRefinementBases[def] = unrefined;
         return refined;
@@ -1559,10 +1685,10 @@ TypeId ConstraintGenerator::refineUnlessContradicted(
     std::vector<TypeId> args{refined, refined};
     for (const auto& [path, discriminant] : partition.propertyTests)
     {
-        auto it = earlier->find(path);
-        if (it == earlier->end() || !it->second)
+        std::shared_ptr<const Scope::PropertyTest> earlier = scope->lookupPropertyTest(def, path);
+        if (!earlier)
             continue;
-        TypeId before = intersectPropertyTests(scope, location, *it->second);
+        TypeId before = intersectPropertyTests(scope, location, *earlier);
         args.push_back(createTypeFunctionInstance(builtinTypes->typeFunctions->intersectFunc, {before, discriminant}, {}, scope, location));
     }
     if (args.size() == 2)
@@ -1612,7 +1738,7 @@ TypeId ConstraintGenerator::intersectPropertyTests(const ScopePtr& scope, Locati
  * of ConstraintGenerator handles the second pass.
  */
 // Luwu Declare Statements (rfcs/declare-statements.md): a declaration's `__type` follows the rules an embedder's class
-// is held to (rfcs/native-classes.md): a string of a require-by-string namespace, `.` and the class's name
+// is held to (rfcs/classes/native-classes-and-traits.md): a string of a require-by-string namespace, `.` and the class's name
 void ConstraintGenerator::checkDeclaredTypeName(const AstClassProperty& property, const Name& className)
 {
     const AstTypeSingletonString* text = property.ty ? property.ty->as<AstTypeSingletonString>() : nullptr;
@@ -1643,6 +1769,32 @@ void ConstraintGenerator::checkDeclaredTypeName(const AstClassProperty& property
         reportError(location, GenericError{format("'__type' ends in '%s', but the class is '%s'; end it in '%s'", name.c_str(), className.c_str(), className.c_str())});
 }
 
+// Luwu Classes (rfcs/classes): gives every annotation in a class that gets no types the error type. Constraint generation
+// skips such a class's body, but TypeChecker2 still looks up each annotation in it.
+struct UncheckedClassAnnotations : AstVisitor
+{
+    Module& module;
+    NotNull<BuiltinTypes> builtinTypes;
+
+    UncheckedClassAnnotations(Module& module, NotNull<BuiltinTypes> builtinTypes)
+        : module(module)
+        , builtinTypes(builtinTypes)
+    {
+    }
+
+    bool visit(AstType* ty) override
+    {
+        module.astResolvedTypes[ty] = builtinTypes->errorType;
+        return true;
+    }
+
+    bool visit(AstTypePack* tp) override
+    {
+        module.astResolvedTypePacks[tp] = builtinTypes->errorTypePack;
+        return true;
+    }
+};
+
 // Luwu Classes (rfcs/classes): the types of a class, created before any statement of its block is checked so that code
 // above the class can refer to it. `declared` is a `declare class` (rfcs/declare-statements.md), which gets the same
 // types and no value.
@@ -1656,16 +1808,51 @@ std::vector<GenericTypePackDefinition> ClassDeclRecord::ownTypePackParams() cons
     return std::vector<GenericTypePackDefinition>(typePackParams.begin() + outerTypePackParamCount, typePackParams.end());
 }
 
+// Luwu Nested Declarations (rfcs/nested-declarations.md): the value of a nested class prototypeClass has prototyped. A
+// declared class has no binding, so its value is the one its object type relates to.
+std::optional<TypeId> ConstraintGenerator::nestedClassValue(const ScopePtr& scope, AstStatClass* inner, bool declared)
+{
+    if (!declared)
+    {
+        auto binding = scope->bindings.find(inner->name->name);
+        if (binding == scope->bindings.end())
+            return std::nullopt;
+        return binding->second.typeId;
+    }
+
+    std::optional<TypeFun> fun = scope->lookupType(inner->name->name.value);
+    const ExternType* object = fun ? get<ExternType>(follow(fun->type)) : nullptr;
+    const Klass* klass = object && object->relation ? get_if<Klass>(&*object->relation) : nullptr;
+    if (!klass)
+        return std::nullopt;
+    return klass->ty;
+}
+
 void ConstraintGenerator::prototypeNestedClasses(
     const ScopePtr& scope,
     const ScopePtr& defnScope,
     AstStatClass* classDecl,
+    bool declared,
     DenseHashMap<Name, Location>& typeNameLocations,
     TableType::Props& staticProps,
+    TypeId classInstanceTy,
     const std::vector<GenericTypeDefinition>& typeParams,
     const std::vector<GenericTypePackDefinition>& typePackParams
 )
 {
+    // each level of nesting recurses through prototypeClass
+    RecursionCounter counter{&recursionCount};
+    if (recursionCount >= DFInt::LuauConstraintGeneratorRecursionLimit)
+    {
+        reportCodeTooComplex(classDecl->location);
+        return;
+    }
+
+    ExternType* objectType = getMutable<ExternType>(classInstanceTy);
+    LUAU_ASSERT(objectType);
+    std::optional<ExternType::TraitInfo>& traitInfo = objectType->traitInfo;
+    const TraitMemberNames memberNames{*classDecl};
+
     for (const AstClassNestedDeclaration& nested : classDecl->nestedDeclarations)
     {
         AstStatClass* inner = nested.classDecl;
@@ -1675,19 +1862,41 @@ void ConstraintGenerator::prototypeNestedClasses(
         // The nested class's scope is the block's, so it doesn't see this class's `Self` or member types, and it gets
         // this class's generics from `typeParams`. The type checker finds a scope by where it's written, though, so it's
         // found through this class's scope too.
-        prototypeClass(scope, inner, typeNameLocations, /* declared= */ false, typeParams, typePackParams);
+        // A declared class's nested classes are declared too
+        prototypeClass(scope, inner, typeNameLocations, declared, typeParams, typePackParams);
         if (ScopePtr* innerScope = astClassDefiningScopes.find(inner); innerScope && defnScope != scope)
             defnScope->children.emplace_back(innerScope->get());
 
-        auto binding = scope->bindings.find(inner->name->name);
-        if (binding == scope->bindings.end())
+        std::optional<TypeId> classValue = nestedClassValue(scope, inner, declared);
+        if (!classValue)
             continue;
 
-        Property prop = Property::readonly(binding->second.typeId);
+        Property prop = nested.isConst ? Property::readonly(*classValue) : Property::rw(*classValue);
         prop.location = inner->name->location;
         prop.isPrivate = nested.visibility == AstClassMemberVisibility::Private;
-        prop.isConst = true;
-        staticProps[inner->declaredName()] = prop;
+        prop.isConst = nested.isConst;
+
+        // placed like a const field with a value (prototypeClass)
+        const char* name = inner->memberName();
+        uint8_t bits = classPlacementBits(nested);
+        if (onDeclaringValue(classDecl, bits))
+            staticProps[name] = prop;
+        else if (traitInfo && (bits & AstClassInherit_Classes))
+            traitInfo->classesOnlyProps[name] = prop;
+
+        if (bits & AstClassInherit_Objects)
+        {
+            Property objectProp = prop;
+            objectProp.isSharedField = true;
+            objectType->props()[name] = objectProp;
+        }
+
+        if (!traitInfo)
+            continue;
+
+        if (bits & AstClassInherit_Traits)
+            traitInfo->forTraitsProps[name] = prop;
+        recordTraitPlacement(*traitInfo, memberNames, name, bits);
     }
 }
 
@@ -1732,10 +1941,19 @@ void ConstraintGenerator::prototypeMemberTypes(const ScopePtr& scope, AstArray<A
     DenseHashMap<AstName, AstStatClass*> classesByName{AstName()};
     std::vector<AstStatTypeAlias*> dotted;
 
+    // Luwu Declare Statements (rfcs/declare-statements.md): a declared class's nested classes are member types too
+    auto declaredShape = [](AstStat* stat) -> AstStatClass*
+    {
+        AstStatDeclareClass* declared = stat->as<AstStatDeclareClass>();
+        return declared ? declared->shape : nullptr;
+    };
+
     for (AstStat* stat : statements)
     {
         if (AstStatClass* classDecl = stat->as<AstStatClass>())
             classesByName[classDecl->name->name] = classDecl;
+        else if (AstStatClass* shape = declaredShape(stat))
+            classesByName[shape->name->name] = shape;
     }
 
     for (AstStat* stat : statements)
@@ -1743,6 +1961,13 @@ void ConstraintGenerator::prototypeMemberTypes(const ScopePtr& scope, AstArray<A
         if (AstStatClass* classDecl = stat->as<AstStatClass>())
         {
             prototypeClassMemberTypes(scope, classDecl, classDecl->exported, classesByName, parents);
+            continue;
+        }
+
+        // a declaration is global, and so are its member types
+        if (AstStatClass* shape = declaredShape(stat))
+        {
+            prototypeClassMemberTypes(scope, shape, /* exported= */ true, classesByName, parents);
             continue;
         }
 
@@ -1801,6 +2026,44 @@ void ConstraintGenerator::prototypeMemberTypes(const ScopePtr& scope, AstArray<A
 
         prototypeMemberType(scope, scope, parentName, parent->second, member, member->exported, nullptr, parents);
     }
+
+    for (AstStat* stat : statements)
+    {
+        if (AstStatClass* classDecl = stat->as<AstStatClass>())
+            bindNestedNames(scope, classDecl, /* declared= */ false, /* enclosingBody= */ nullptr);
+        else if (AstStatClass* shape = declaredShape(stat))
+            bindNestedNames(scope, shape, /* declared= */ true, /* enclosingBody= */ nullptr);
+    }
+}
+
+void ConstraintGenerator::bindNestedNames(const ScopePtr& scope, AstStatClass* classDecl, bool declared, const Scope* enclosingBody)
+{
+    ScopePtr* bodyScope = astClassDefiningScopes.find(classDecl);
+    if (!bodyScope)
+        return;
+
+    (*bodyScope)->enclosingBody = enclosingBody;
+    const std::unordered_map<Name, TypeFun>& selfTypes = (*bodyScope)->importedTypeBindings["Self"];
+
+    for (const AstClassNestedDeclaration& nested : classDecl->nestedDeclarations)
+    {
+        AstStatClass* inner = nested.classDecl;
+        if (!inner && !nested.typeAlias)
+            continue;
+
+        Name name = inner ? inner->memberName() : nested.typeAlias->name.value;
+        auto type = selfTypes.find(name);
+        if (type != selfTypes.end())
+        {
+            Scope::NestedDeclaration declaration{std::string(classDecl->name->name.value) + "." + name, type->second, std::nullopt};
+            if (std::optional<TypeId> value = inner ? nestedClassValue(scope, inner, declared) : std::nullopt)
+                declaration.value = Binding{*value, inner->name->location};
+            (*bodyScope)->nestedDeclarations.emplace(name, std::move(declaration));
+        }
+
+        if (inner)
+            bindNestedNames(scope, inner, declared, bodyScope->get());
+    }
 }
 
 void ConstraintGenerator::prototypeClassMemberTypes(
@@ -1832,7 +2095,7 @@ void ConstraintGenerator::prototypeClassMemberTypes(
                 continue;
 
             const ScopePtr& bindingScope = isPrivate ? *defnScope : scope;
-            bindingScope->importedTypeBindings[className][inner->declaredName()] = *innerFun;
+            bindingScope->importedTypeBindings[className][inner->memberName()] = *innerFun;
 
             // in the body, `Self.Node` takes only the nested class's generics: this class's are in scope already
             std::unique_ptr<ClassDeclRecord>* innerRecord = classDeclRecords.find(inner->name);
@@ -1842,7 +2105,7 @@ void ConstraintGenerator::prototypeClassMemberTypes(
                 selfFun.typeParams = (*innerRecord)->ownTypeParams();
                 selfFun.typePackParams = (*innerRecord)->ownTypePackParams();
             }
-            (*defnScope)->importedTypeBindings["Self"][inner->declaredName()] = selfFun;
+            (*defnScope)->importedTypeBindings["Self"][inner->memberName()] = selfFun;
 
             bool innerExported = exported && !isPrivate;
             if (innerExported)
@@ -1872,8 +2135,29 @@ void ConstraintGenerator::prototypeClassMemberTypes(
             scope->privateMemberTypes.insert(member->qualifiedName);
     }
 
-    // Luwu Nested Declarations (rfcs/nested-declarations.md): a trait's `static` and `shared` member types are member types of the
-    // classes implementing it too. Only a trait from this module that has no generics gives them yet.
+    // The private types are bound in this class's scope, which the scopes of the classes nested in it aren't inside. All
+    // code in the body can name them, so each of those scopes gets them too.
+    std::unordered_map<Name, std::unordered_map<Name, TypeFun>>& bodyTypes = (*defnScope)->importedTypeBindings;
+    if (auto privateTypes = bodyTypes.find(className); privateTypes != bodyTypes.end())
+    {
+        std::vector<AstStatClass*> outers{classDecl};
+        for (size_t i = 0; i < outers.size(); ++i)
+        {
+            for (const AstClassNestedDeclaration& nested : outers[i]->nestedDeclarations)
+            {
+                if (!nested.classDecl)
+                    continue;
+
+                outers.push_back(nested.classDecl);
+                if (ScopePtr* nestedScope = astClassDefiningScopes.find(nested.classDecl))
+                    (*nestedScope)->importedTypeBindings[className] = privateTypes->second;
+            }
+        }
+    }
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the types, classes and traits a trait declares `static`, `shared`
+    // or with `classes` in their pattern are member types of the classes implementing it too. Only a trait from this module
+    // that has no generics gives them yet.
     for (const AstClassTraitRef& ref : classDecl->implements)
     {
         AstExprGlobal* traitName = ref.trait->as<AstExprGlobal>();
@@ -1883,14 +2167,29 @@ void ConstraintGenerator::prototypeClassMemberTypes(
 
         for (const AstClassNestedDeclaration& nested : (*trait)->nestedDeclarations)
         {
-            const MemberTypeDeclaration* member = nested.typeAlias ? memberTypeDeclarations.find(nested.typeAlias) : nullptr;
-            bool reachesClass = member && reachesImplementingClasses(nested) && nested.visibility == AstClassMemberVisibility::Public;
+            bool reachesClass = reachesImplementingClasses(nested) && nested.visibility == AstClassMemberVisibility::Public;
             if (!reachesClass)
                 continue;
 
-            TypeFun fun{member->typeParams, member->typePackParams, member->type, nested.typeAlias->location};
-            scope->importedTypeBindings[className][nested.typeAlias->name.value] = fun;
-            (*defnScope)->importedTypeBindings["Self"][nested.typeAlias->name.value] = fun;
+            std::optional<TypeFun> fun;
+            std::string name;
+            if (AstStatClass* inner = nested.classDecl)
+            {
+                fun = scope->lookupType(inner->name->name.value);
+                name = inner->memberName();
+            }
+            else if (const MemberTypeDeclaration* member = memberTypeDeclarations.find(nested.typeAlias))
+            {
+                fun = TypeFun{member->typeParams, member->typePackParams, member->type, nested.typeAlias->location};
+                name = nested.typeAlias->name.value;
+            }
+
+            // the class's own declaration of the name overrides the trait's
+            if (!fun || (*defnScope)->importedTypeBindings["Self"].count(name))
+                continue;
+
+            scope->importedTypeBindings[className][name] = *fun;
+            (*defnScope)->importedTypeBindings["Self"][name] = *fun;
         }
     }
 }
@@ -2022,6 +2321,10 @@ void ConstraintGenerator::prototypeClass(
     LUAU_ASSERT(FFlag::LuwuClasses);
 
     Name declName = classDecl->name->name.value;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class's type prints the class's name alone (`Node`),
+    // and its path (`List.Node`) is how code reaches it
+    Name typeName = classDecl->declaredName();
+    Name path = classDecl->outerClass ? declName : Name{};
 
     if (Location* loc = typeNameLocations.find(declName))
     {
@@ -2031,6 +2334,9 @@ void ConstraintGenerator::prototypeClass(
             scope->bindings[classDecl->name->name] = Binding{builtinTypes->errorType, classDecl->location};
             scope->lvalueTypes[dfg->getDef(classDecl->name)] = builtinTypes->errorType;
         }
+
+        UncheckedClassAnnotations unchecked{*module, builtinTypes};
+        classDecl->visit(&unchecked);
         return;
     }
     typeNameLocations[declName] = classDecl->location;
@@ -2041,10 +2347,13 @@ void ConstraintGenerator::prototypeClass(
     TypeId theTy = nullptr;
     if (!declared)
     {
+        // Luwu Tags (rfcs/tags.md): a tag declared in a function or block binds a local, and a class its global name
+        Symbol name = classDecl->isLocalTag ? Symbol{classDecl->name} : Symbol{classDecl->name->name};
         theTy = arena->addType(BlockedType{});
-        scope->bindings[classDecl->name->name] = Binding{theTy, classDecl->name->location};
+        scope->bindings[name] = Binding{theTy, classDecl->name->location};
         scope->lvalueTypes[dfg->getDef(classDecl->name)] = theTy;
-        classGlobalNames.insert(classDecl->name->name);
+        if (!classDecl->isLocalTag)
+            classGlobalNames.insert(classDecl->name->name);
     }
 
     // Under LuwuGenericNominals, property and method type annotations are resolved
@@ -2070,10 +2379,12 @@ void ConstraintGenerator::prototypeClass(
 
     DenseHashMap<AstName, TypeId> staticMemberTypes{AstName{""}};
     DenseHashMap<AstName, TypeId> scopedMemberTypes{AstName{""}};
-    DenseHashMap<AstName, TypeId> classValueMethodTypes{AstName{""}};
+    DenseHashMap<const AstExprFunction*, TypeId> classValueMethodTypes{nullptr};
     DenseHashMap<AstName, TypeId> valueMetamethodTypes{AstName{""}};
     // Luwu Traits (rfcs/classes/traits.md): a trait's members only implementing classes' values read (TraitInfo::classesOnlyProps)
     ExternType::Props classesOnlyProps;
+    // Luwu Traits (rfcs/classes/traits.md): a trait's metamethods implementing classes' values use (TraitInfo::classValueMetamethods)
+    TableType::Props classValueMetamethods;
     // Luwu Traits (rfcs/classes/traits.md): a trait's members the traits needing it get (TraitInfo::forTraitsProps). A copy
     // is the needing trait's value's, read but not written through it.
     ExternType::Props forTraitsProps;
@@ -2130,7 +2441,7 @@ void ConstraintGenerator::prototypeClass(
                         return;
 
                     bool scoped = classProp.scopedLocation.has_value();
-                    bool classOnly = isClassOnlyPlacement(classProp.placement, classProp.inheritPattern);
+                    bool classOnly = isClassOnlyPlacement(classPlacementBits(classProp));
                     DenseHashMap<AstName, TypeId>& types = memberTypesFor(classOnly, scoped, memberTypes, staticMemberTypes, scopedMemberTypes);
                     if (types.contains(classProp.name))
                         return;
@@ -2160,7 +2471,10 @@ void ConstraintGenerator::prototypeClass(
                         else if (!scoped && classDecl->isTrait && (bits & AstClassInherit_Classes))
                             classesOnlyProps[classProp.name.value] = classValueProp;
 
-                        if ((bits & AstClassInherit_Objects) && !classProp.scopedLocation)
+                        // Luwu Tags (rfcs/tags.md): a trait's member that only tags read is still the trait's
+                        // (TraitInfo::notOnObjects keeps it from classes whose values are objects)
+                        const uint8_t valueReaders = AstClassInherit_Objects | (classDecl->isTrait ? AstClassInherit_Tags : 0);
+                        if ((bits & valueReaders) && !classProp.scopedLocation)
                         {
                             Property objectProp = classValueProp;
                             objectProp.isSharedField = true;
@@ -2207,7 +2521,7 @@ void ConstraintGenerator::prototypeClass(
                 [&](const AstClassMethod& method)
                 {
                     // Luwu Traits (rfcs/classes/traits.md): the value's own metamethod is in the class value's metatable
-                    if (isValueMetamethod(method))
+                    if (isValueMetamethod(method, classDecl->isTrait))
                     {
                         if (!method.qualifiedTrait)
                             valueMetamethodTypes.try_insert(method.functionName, arena->addType(BlockedType{}));
@@ -2217,7 +2531,7 @@ void ConstraintGenerator::prototypeClass(
                     // Luwu Traits (rfcs/classes/traits.md): a qualified implementation isn't a member of the class
                     // (checkQualifiedImplementation)
                     bool scoped = method.scopedLocation.has_value();
-                    bool classOnly = isClassOnlyPlacement(method.placement, method.inheritPattern);
+                    bool classOnly = isClassOnlyPlacement(classPlacementBits(method));
                     DenseHashMap<AstName, TypeId>& types = memberTypesFor(classOnly, scoped, memberTypes, staticMemberTypes, scopedMemberTypes);
                     if (method.qualifiedTrait || types.contains(method.functionName))
                         return;
@@ -2256,8 +2570,10 @@ void ConstraintGenerator::prototypeClass(
                     if (readableAsMember && !readableThroughClass && classDecl->isTrait && (placementBits & AstClassInherit_Classes))
                         classesOnlyProps[method.functionName.value] = prop;
                     // Luwu Traits (rfcs/classes/traits.md): a method is shared, and a function without `self` static, unless
-                    // it says otherwise. Objects can't read a static, trait-only or scoped one.
-                    const bool readableThroughObjects = !scoped && (placementBits & AstClassInherit_Objects) != 0;
+                    // it says otherwise. Objects can't read a static, trait-only, or scoped one.
+                    // Luwu Tags (rfcs/tags.md): a trait's member that only tags read is still the trait's (TraitInfo::notOnObjects)
+                    const uint8_t valueReaders = AstClassInherit_Objects | (classDecl->isTrait ? AstClassInherit_Tags : 0);
+                    const bool readableThroughObjects = !scoped && (placementBits & valueReaders) != 0;
                     // Luwu Generic Nominals (rfcs/generics-on-extern-types.md): nothing instantiates a generic class's generics
                     // when a method is read through the class value, so it gets a type of its own that is generic over them
                     // (quantifyOverClassGenerics). A static (`function make(v: T): Box<T>`) needs it as much as a method does.
@@ -2267,7 +2583,7 @@ void ConstraintGenerator::prototypeClass(
                         Property classValueProp = prop;
                         TypeId classValueTy = arena->addType(BlockedType{});
                         classValueProp.readTy = classValueTy;
-                        classValueMethodTypes[method.functionName] = classValueTy;
+                        classValueMethodTypes[method.function] = classValueTy;
                         staticProps[method.functionName.value] = classValueProp;
                     }
                     else if (readableThroughClass)
@@ -2276,8 +2592,20 @@ void ConstraintGenerator::prototypeClass(
                     // The RFC also requires that it is a syntax error for methods to have __ in their name whos name is not in the
                     // validClassMetamethod set.
                     // Luwu Traits (rfcs/classes/traits.md): a scoped function is on the trait's value only
+                    // Luwu Traits (rfcs/classes/traits.md): a metamethod is its objects' unless its placement leaves them out,
+                    // and also every value its placement names (valueMetamethodBits)
+                    const uint8_t valueBits = valueMetamethodBits(method);
+                    const uint8_t declaringValueBits = classDecl->isTrait ? AstClassInherit_Own : AstClassInherit_Own | AstClassInherit_Classes;
+                    if (valueBits & declaringValueBits)
+                        valueMetamethodTypes.try_insert(method.functionName, propertyType);
+                    if (classDecl->isTrait && (valueBits & AstClassInherit_Classes))
+                        classValueMetamethods[method.functionName.value] = Property::readonly(propertyType);
+
                     if (isMetamethod)
-                        instanceMetatableProps[method.functionName.value] = prop;
+                    {
+                        if (valueBits == 0 || (placementBits & valueReaders))
+                            instanceMetatableProps[method.functionName.value] = prop;
+                    }
                     else if (readableThroughObjects)
                         props[method.functionName.value] = prop;
                 }
@@ -2320,20 +2648,38 @@ void ConstraintGenerator::prototypeClass(
     auto classFieldUserData = std::make_shared<ClassFieldUserData>();
     classFieldUserData->fieldNames = std::move(instanceFieldNames);
 
-    // Luwu Traits (rfcs/classes/traits.md): only a class is destructured by position (see compileClassDeclaration)
-    if (classDecl->primaryConstructor && !classDecl->isTrait)
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): a class's positions are
+    // its primary constructor's parameters unless it says otherwise. A trait's are the ones it expects of its classes,
+    // which may skip; a trait's parameters have none.
+    AstClassPositions positions(*classDecl);
+    auto positionNames = [](const std::vector<AstClassPosition>& list)
     {
-        std::vector<Name> positionalFields;
-        for (AstLocal* param : classDecl->primaryConstructor->args)
-            positionalFields.emplace_back(param->name.value);
-        classFieldUserData->positionalFields = std::move(positionalFields);
-    }
+        std::vector<Name> names;
+        for (const AstClassPosition& position : list)
+            names.emplace_back(position.name.value ? position.name.value : "");
+        return names;
+    };
 
+    bool hasPositions = !positions.objects.empty() || (classDecl->primaryConstructor && !classDecl->isTrait);
+    if (hasPositions)
+        classFieldUserData->positionalFields = positionNames(positions.objects);
+    // Luwu Tags (rfcs/tags.md): a tag's one field is its position, whether it's a parameter or declared in a tag class's body
+    if (classDecl->tagKind != AstTagKind::None && classFieldUserData->fieldNames.size() == 1)
+        classFieldUserData->positionalFields = std::vector<Name>{*classFieldUserData->fieldNames.begin()};
+    classFieldUserData->classValuePositionalFields = positionNames(positions.classValues);
+
+    // the positions the class or trait value reads, like its objects'
+    auto valueUserData = std::make_shared<ClassFieldUserData>();
+    if (!positions.values.empty())
+        valueUserData->positionalFields = positionNames(positions.values);
+
+    // Luwu Tags (rfcs/tags.md): a tag class's values, and a bodyless tag, are tags
+    bool isTag = classDecl->tagKind != AstTagKind::None;
     TypeId classInstanceTy = arena->addType(
         ExternType{
-            declName,
+            typeName,
             std::move(props),
-            builtinTypes->objectType,
+            isTag ? builtinTypes->tagType : builtinTypes->objectType,
             instanceMetatable,
             Tags{},
             std::move(classFieldUserData),
@@ -2347,6 +2693,8 @@ void ConstraintGenerator::prototypeClass(
     {
         ExternType::TraitInfo info;
         info.hasParameters = classDecl->primaryConstructor && classDecl->primaryConstructor->args.size > 0;
+        info.isEnum = classDecl->isEnum;
+        info.isSealed = classDecl->isSealed();
 
         if (const AstClassPrimaryConstructor* params = classDecl->primaryConstructor)
         {
@@ -2354,6 +2702,7 @@ void ConstraintGenerator::prototypeClass(
                 info.parameters.push_back({params->args.data[i]->name.value, params->argsDefaults.data[i] != nullptr});
         }
 
+        const TraitMemberNames memberNames{*classDecl};
         for (const AstClassMember& member : classDecl->members)
         {
             const AstClassProperty* written = member.get_if<AstClassProperty>();
@@ -2364,10 +2713,8 @@ void ConstraintGenerator::prototypeClass(
             AstName memberName = written ? written->name : writtenMethod->functionName;
             uint8_t bits = written ? classPlacementBits(*written) : classPlacementBits(*writtenMethod);
             bool qualified = written ? written->qualifiedTrait != nullptr : writtenMethod->qualifiedTrait != nullptr;
-            if (!qualified && !(bits & (AstClassInherit_Classes | AstClassInherit_Objects)))
-                info.traitOnly.insert(memberName.value);
-            else if (!qualified && (bits & AstClassInherit_Objects) && !(bits & AstClassInherit_Classes))
-                info.notOnClassValues.insert(memberName.value);
+            if (!qualified)
+                recordTraitPlacement(info, memberNames, memberName.value, bits);
 
             bool expected = written ? written->expectLocation.has_value() : writtenMethod->expectLocation.has_value();
             if (expected && (bits & AstClassInherit_Traits))
@@ -2426,7 +2773,8 @@ void ConstraintGenerator::prototypeClass(
         }
 
         info.classesOnlyProps = std::move(classesOnlyProps);
-        info.forTraitsProps = forTraitsProps;
+        info.classValueMetamethods = std::move(classValueMetamethods);
+        info.forTraitsProps = std::move(forTraitsProps);
         recordTraitMemberReaders(classDecl, info);
         getMutable<ExternType>(classInstanceTy)->traitInfo = std::move(info);
     }
@@ -2467,8 +2815,7 @@ void ConstraintGenerator::prototypeClass(
         instantiateWithOwnGenerics(*getMutable<ExternType>(classInstanceTy), classTypeParams, classTypePackParams);
     }
 
-    if (!declared)
-        prototypeNestedClasses(scope, defnScope, classDecl, typeNameLocations, staticProps, classTypeParams, classTypePackParams);
+    prototypeNestedClasses(scope, defnScope, classDecl, declared, typeNameLocations, staticProps, classInstanceTy, classTypeParams, classTypePackParams);
 
     // Luwu Traits (rfcs/classes/traits.md): `Self` in a class is the class's own object type (`Box<T>` in `class Box<T>`).
     // In a trait it is whichever class implements it. The trait itself stands in for that class here, which is what a
@@ -2479,7 +2826,39 @@ void ConstraintGenerator::prototypeClass(
 
     // A primary constructor counts here too: its `__init` is synthesized from the parameter
     // list, so neither it nor the constructor is the POD table constructor below.
-    bool hasCustomInit = memberIndex.hasConstructor;
+    // Luwu Tags (rfcs/tags.md): a tag class's `__wrap` is its constructor too, known once its signature is (visitClass)
+    bool hasCustomInit = memberIndex.hasConstructor || (classDecl->tagKind == AstTagKind::Class && memberIndex.definesWrap);
+
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the POD constructor's table
+    // may give a field with a position by name, as an array item or with a number key (`Edge { "a", 3 }`,
+    // `Name { [2] = "T" }`), so each such field is optional by name and the items have the union of their types
+    if (!hasCustomInit && !classDecl->primaryConstructor && !classDecl->isTrait)
+    {
+        std::vector<TypeId> positionTypes;
+        for (const AstClassPosition& position : AstClassPositions(*classDecl).objects)
+        {
+            auto prop = position.name.value ? ctorArgTable->props.find(position.name.value) : ctorArgTable->props.end();
+            if (prop == ctorArgTable->props.end() || !prop->second.readTy)
+                continue;
+
+            positionTypes.push_back(*prop->second.readTy);
+            prop->second = Property::readonly(makeOption(builtinTypes, *arena, *prop->second.readTy));
+        }
+
+        if (!positionTypes.empty())
+        {
+            TypeId items = positionTypes.size() == 1 ? positionTypes[0] : arena->addType(UnionType{positionTypes});
+            ctorArgTable->indexer = TableIndexer{builtinTypes->numberType, items};
+            anyRequiredCtorArg = std::any_of(
+                ctorArgTable->props.begin(),
+                ctorArgTable->props.end(),
+                [](const auto& entry)
+                {
+                    return entry.second.readTy && !isOptional(*entry.second.readTy);
+                }
+            );
+        }
+    }
 
     // Blocked alongside ctorTy, and filled in with it once the parameters resolve.
     TypeId primaryInitTy = nullptr;
@@ -2544,9 +2923,17 @@ void ConstraintGenerator::prototypeClass(
         arena->addType(TableType{std::move(classValueMetatableProps), std::nullopt, TypeLevel{}, scope.get(), TableState::Sealed});
 
     // Luwu Traits (rfcs/classes/traits.md): a trait's value is a `trait`, not a `class`
-    TypeId valueRoot = classDecl->isTrait ? builtinTypes->traitType : builtinTypes->classType;
-    TypeId externTy =
-        arena->addType(ExternType{declName, staticProps, valueRoot, metatableTy, Tags{}, nullptr, module->name, classDecl->location});
+    // Luwu Tags (rfcs/tags.md): and `tag Some(value: T)`'s value is a `tag`
+    TypeId valueRoot = classDecl->isTrait                           ? builtinTypes->traitType
+                       : classDecl->tagKind == AstTagKind::OneValue ? builtinTypes->tagType
+                                                                    : builtinTypes->classType;
+    TypeId externTy = arena->addType(
+        ExternType{typeName, staticProps, valueRoot, metatableTy, Tags{}, std::move(valueUserData), module->name, classDecl->location}
+    );
+    getMutable<ExternType>(externTy)->path = path;
+    getMutable<ExternType>(classInstanceTy)->path = path;
+    getMutable<ExternType>(classInstanceTy)->isVariant = classDecl->variantOf && !classDecl->isTrait;
+    getMutable<ExternType>(classInstanceTy)->isNewEachRun = classDecl->isLocalTag;
 
     // Setup a bidirectional relationship between classes and objects
     getMutable<ExternType>(externTy)->relation.emplace(Obj{classInstanceTy});
@@ -2588,7 +2975,7 @@ void ConstraintGenerator::prototypeClass(
                 continue;
 
             bool scoped = method->scopedLocation.has_value();
-            bool classOnly = isClassOnlyPlacement(method->placement, method->inheritPattern);
+            bool classOnly = isClassOnlyPlacement(classPlacementBits(*method));
             if (TypeId* methodTy = memberTypesFor(classOnly, scoped, memberTypes, staticMemberTypes, scopedMemberTypes).find(method->functionName))
             {
                 Property prop = Property::readonly(*methodTy);
@@ -2607,7 +2994,7 @@ void ConstraintGenerator::prototypeClass(
 
         TypeId implementorTy = arena->addType(
             ExternType{
-                "class<" + declName + ">",
+                "class<" + typeName + ">",
                 std::move(implementorProps),
                 builtinTypes->classType,
                 implementorMetatable,
@@ -2621,10 +3008,10 @@ void ConstraintGenerator::prototypeClass(
         getMutable<ExternType>(classInstanceTy)->traitInfo->implementorClass = implementorTy;
 
         // `trait<Trait>`, the value of any trait needing this one, which has the members those traits get
-        if (!forTraitsProps.empty())
+        if (!traitInfo.forTraitsProps.empty())
         {
             TypeId implementorTrait = arena->addType(
-                ExternType{"trait<" + declName + ">", forTraitsProps, builtinTypes->traitType, std::nullopt, Tags{}, nullptr, module->name, classDecl->location}
+                ExternType{"trait<" + typeName + ">", traitInfo.forTraitsProps, builtinTypes->traitType, std::nullopt, Tags{}, nullptr, module->name, classDecl->location}
             );
             getMutable<ExternType>(classInstanceTy)->traitInfo->implementorTrait = implementorTrait;
         }
@@ -2637,8 +3024,8 @@ void ConstraintGenerator::prototypeClass(
         LUAU_ASSERT(bt);
         LUAU_ASSERT(bt->getOwner() == nullptr);
 
-        // Luwu Symbols (rfcs/symbols.md): `symbol Continue` names its one value, not a class
-        bool namesValue = classDecl->symbolKind == AstSymbolKind::Bodyless;
+        // Luwu Tags (rfcs/tags.md): `tag Continue` names its one value
+        bool namesValue = classDecl->tagKind == AstTagKind::Bodyless;
         emplaceType<BoundType>(asMutable(theTy), namesValue ? classInstanceTy : externTy);
     }
 
@@ -2717,7 +3104,8 @@ std::optional<TraitInstantiation> ConstraintGenerator::instantiateTraitRef(
 
     // the type reference `ref` spells, as `resolveType` would read it: `Trait` or `mod.Trait`
     std::optional<AstName> name = traitRefName(ref);
-    std::optional<AstName> prefix = traitRefPrefix(ref);
+    std::optional<std::string> path = traitRefPrefix(ref);
+    std::optional<AstName> prefix = path ? std::make_optional(module->names->getOrAdd(path->c_str())) : std::nullopt;
     bool spellsType = name && (prefix || ref.trait->is<AstExprGlobal>());
     if (!spellsType)
         return std::nullopt;
@@ -2769,6 +3157,22 @@ TraitInstantiation ConstraintGenerator::instantiateImpliedTrait(
     return result;
 }
 
+TypeId ConstraintGenerator::inferFromDefault(const ScopePtr& scope, const AstExpr* defaultValue, TypeId defaultType)
+{
+    if (!FFlag::DebugLuwuNestedDeclarations)
+        return defaultType;
+
+    const ExternType* object = get<ExternType>(follow(defaultType));
+    bool mayBeVariant = is<BlockedType, UnionType>(follow(defaultType)) || (object && object->isVariant);
+    if (!mayBeVariant)
+        return defaultType;
+
+    TypeId result = arena->addType(BlockedType{});
+    NotNull<Constraint> constraint = addConstraint(scope, defaultValue->location, DefaultValueConstraint{result, defaultType});
+    getMutable<BlockedType>(result)->setOwner(constraint);
+    return result;
+}
+
 TypeId ConstraintGenerator::instantiateTraitMember(
     const ScopePtr& scope,
     Location location,
@@ -2797,7 +3201,7 @@ std::optional<TypeFun> ConstraintGenerator::lookupTraitRef(const ScopePtr& scope
     AstExprIndexName* path = ref.trait->as<AstExprIndexName>();
     AstExprLocal* root = path ? pathRoot(path)->as<AstExprLocal>() : nullptr;
     std::optional<TypeId> local = root ? scope->lookup(dfg->getDef(root)) : std::nullopt;
-    const TypeIds* assigned = local ? localTypes.find(*local) : nullptr;
+    const TypeIds* assigned = local ? localTypes.get(*local) : nullptr;
     if (!assigned || assigned->size() != 1)
         return std::nullopt;
 
@@ -2857,17 +3261,10 @@ void ConstraintGenerator::checkQualifiedField(const ScopePtr& scope, AstStatClas
     // Luwu Traits (rfcs/classes/traits.md): the class spells the field's placement: `Animal.x = v` for one in each object,
     // `shared Animal.x = v` and `static Animal.x = v` for one on the class
     AstClassMemberPlacement placement = AstClassMemberPlacement::Shared;
-    const char* requirement = "shared";
     if (info && info->scopedObjectFields.count(name))
-    {
         placement = AstClassMemberPlacement::Default;
-        requirement = "a field of each object";
-    }
     else if (info && info->scopedStatics.count(name))
-    {
         placement = AstClassMemberPlacement::Static;
-        requirement = "static";
-    }
 
     if (info && !info->scopedFields.count(name))
     {
@@ -2878,23 +3275,10 @@ void ConstraintGenerator::checkQualifiedField(const ScopePtr& scope, AstStatClas
         reportError(prop.nameLocation, GenericError{format("'%s' is final in trait '%s' and can't be overridden", name, traitType->name.c_str())});
     }
     else if (info && classMemberPlacementIn(cls->isTrait, prop.placement) != placement)
-    {
-        const char* traitName = traitType->name.c_str();
-        const char* modifier = toString(placement);
-        std::string message = format(
-            "'%s.%s' must be %s for '%s' to implement '%s': write '%s%s%s.%s = value'",
-            traitName,
-            name,
-            requirement,
-            cls->name->name.value,
-            traitName,
-            modifier ? modifier : "",
-            modifier ? " " : "",
-            traitName,
-            name
+        reportError(
+            prop.placementLocation ? *prop.placementLocation : prop.nameLocation,
+            ScopedFieldPlacement{traitType->name, name, cls->declaredName(), placement}
         );
-        reportError(prop.placementLocation ? *prop.placementLocation : prop.nameLocation, GenericError{message});
-    }
 
     std::optional<TypeId> annotated = prop.ty ? std::optional<TypeId>{resolveType(scope, prop.ty, false)} : std::nullopt;
     std::optional<TypeId> target = annotated ? annotated : expected;
@@ -3068,8 +3452,9 @@ void ConstraintGenerator::resolveSelfFieldTemplate(const ScopePtr& traitScope, C
     if (!info.selfMarker)
         info.selfMarker = arena->addType(GenericType{traitScope.get(), "Self", Polarity::Mixed});
 
-    // Resolved before the field's own type, which then has the last word on what the annotation resolved to
-    ScopePtr templateScope = std::make_shared<Scope>(traitScope);
+    // Resolved before the field's own type, which then has the last word on what the annotation resolved to. The
+    // module owns the scope: constraints made while resolving an alias point at it until the solver runs.
+    ScopePtr templateScope = childScope(field.ty->location, traitScope);
     templateScope->privateTypeBindings["Self"] = TypeFun{*info.selfMarker};
     info.selfFieldTemplates[field.name.value] = resolveType(templateScope, field.ty, /* inTypeArguments */ false);
 }
@@ -3273,8 +3658,7 @@ void ConstraintGenerator::prototypeTypeDefinitions(const ScopePtr& scope, AstSta
         else if (auto classDecl = stat->as<AstStatClass>())
         {
             prototypeClass(scope, classDecl, typeNameLocations, /* declared= */ false);
-            if (classDecl->isTrait)
-                traits.push_back(classDecl);
+            collectTraits(classDecl, traits);
         }
         else if (auto declaredClass = stat->as<AstStatDeclareClass>())
         {
@@ -3283,8 +3667,7 @@ void ConstraintGenerator::prototypeTypeDefinitions(const ScopePtr& scope, AstSta
                 continue;
 
             prototypeClass(scope, declaredClass->shape, typeNameLocations, /* declared= */ true);
-            if (declaredClass->shape->isTrait)
-                traits.push_back(declaredClass->shape);
+            collectTraits(declaredClass->shape, traits);
         }
     }
 
@@ -3369,7 +3752,8 @@ void ConstraintGenerator::prototypeTypeDefinitions(const ScopePtr& scope, AstSta
                         AstName astName = module->names->get(name.c_str());
 
                         // Only register globals that we have detected to be used
-                        if (!globalNameCollector.names.find(astName))
+                        const std::vector<AstExprGlobal*>* reads = globalNameCollector.names.find(astName);
+                        if (!reads)
                             return;
 
                         // Function evaluation environment needs a stable reference to the alias
@@ -3379,6 +3763,11 @@ void ConstraintGenerator::prototypeTypeDefinitions(const ScopePtr& scope, AstSta
 
                         // TODO: create a specific type alias type
                         scope->bindings[astName] = Binding{builtinTypes->anyType, tf.definitionLocation.value_or(Location())};
+
+                        // Luwu: check(AstExprGlobal) reads a global through its def instead of its binding. Without these the alias
+                        // reads as an error type that `types.copy(alias)` passes on.
+                        for (AstExprGlobal* read : *reads)
+                            scope->lvalueTypes[dfg->getDef(read)] = builtinTypes->anyType;
                     }
                 };
 
@@ -3844,7 +4233,7 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatLocal* stat
             assignee = arena->addType(BlockedType{});
         }
 
-        localTypes.try_insert(assignee, {});
+        localTypes.insert(assignee, {});
         assignees.push_back(assignee);
 
         if (!firstValueType)
@@ -3920,7 +4309,7 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatLocal* stat
     for (size_t i = 0; i < statLocal->vars.size; ++i)
     {
         LUAU_ASSERT(get<BlockedType>(assignees[i]));
-        TypeIds* localDomain = localTypes.find(assignees[i]);
+        TypeIds* localDomain = localTypes.get(assignees[i]);
         LUAU_ASSERT(localDomain);
 
         if (statLocal->vars.data[i]->annotation && !literalLocals[i])
@@ -4614,7 +5003,7 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatFunction* f
         visitLValue(scope, localName, generalizedType);
 
         scope->bindings[localName->local] = Binding{sig.signature, localName->location};
-        scope->lvalueTypes[def] = sig.signature;
+        setAssignedType(scope, def, sig.signature);
     }
     else if (AstExprGlobal* globalName = function->name->as<AstExprGlobal>())
     {
@@ -4630,7 +5019,7 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatFunction* f
 
 
         scope->bindings[globalName->name] = Binding{sig.signature, globalName->location};
-        scope->lvalueTypes[def] = sig.signature;
+        setAssignedType(scope, def, sig.signature);
     }
     else if (AstExprIndexName* indexName = function->name->as<AstExprIndexName>())
     {
@@ -5084,37 +5473,56 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatMatch* matc
     ScopePtr matchScope = childScope(match, scope);
     checkMatchSubject(matchScope, match->subject);
 
-    ControlFlow flow = visitMatchArms(matchScope, match, 0);
+    ControlFlow flow = visitMatchArms(matchScope, match);
 
     scope->inheritRefinements(matchScope);
     scope->inheritAssignments(matchScope);
     return flow;
 }
 
-// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `match->arms[index]` and the arms after it. A value no arm
-// matches runs nothing.
-ControlFlow ConstraintGenerator::visitMatchArms(const ScopePtr& scope, AstStatMatch* match, size_t index)
+// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): each arm and the arms after it are checked like an `if`
+// and its `else`. A value no arm matches runs nothing. This loops over the arms because recursing once per arm overflows the
+// stack on a long `match`.
+ControlFlow ConstraintGenerator::visitMatchArms(const ScopePtr& scope, AstStatMatch* match)
 {
-    if (index == match->arms.size)
+    struct Branch
     {
-        // Luwu exhaustive fallthrough: here no arm matched
-        if (tailBranches.contains(match))
-            recordSkipPathTypes(scope, match, matchSubjectDefs(*dfg, match->subject));
+        ScopePtr scope;
+        BranchScopes then;
+        ScopePtr rest;
+        ControlFlow thencf;
+    };
 
-        return ControlFlow::None;
+    std::vector<Branch> branches;
+    ScopePtr armScope = scope;
+    ControlFlow flow = ControlFlow::None;
+
+    for (size_t index = 0; index < match->arms.size; ++index)
+    {
+        const AstMatchArm& arm = match->arms.data[index];
+        if (!arm.condition)
+        {
+            flow = visit(armScope, arm.body);
+            break;
+        }
+
+        BranchScopes then = checkMatchArmCondition(armScope, arm, arm.body);
+        ScopePtr rest = matchRestScope(armScope, match->arms, index, match->location, then.refinement);
+        ControlFlow thencf = visit(then.body, arm.body);
+
+        branches.push_back({armScope, std::move(then), rest, thencf});
+        armScope = std::move(rest);
     }
 
-    const AstMatchArm& arm = match->arms.data[index];
-    if (!arm.condition)
-        return visit(scope, arm.body);
+    // Luwu exhaustive fallthrough: `armScope` is where no arm matched
+    if (tailBranches.contains(match))
+        recordSkipPathTypes(armScope, match, matchSubjectDefs(*dfg, match->subject));
 
-    BranchScopes then = checkMatchArmCondition(scope, arm, arm.body);
-    ScopePtr rest = matchRestScope(scope, match->arms, index, match->location, then.refinement);
+    // The last arm joins first: each join adds what the later arms did to the scope the arm before them reads
+    for (auto branch = branches.rbegin(); branch != branches.rend(); ++branch)
+        flow = joinBranches(branch->scope, branch->then, branch->rest, branch->thencf, flow);
 
-    ControlFlow thencf = visit(then.body, arm.body);
-    ControlFlow restcf = visitMatchArms(rest, match, index + 1);
-
-    return joinBranches(scope, then, rest, thencf, restcf);
+    return flow;
 }
 
 void ConstraintGenerator::resolveGenericDefaultParameters(const ScopePtr& defnScope, AstStatTypeAlias* alias, const TypeFun& fun)
@@ -5835,6 +6243,15 @@ std::shared_ptr<TypeMetadataTable> ConstraintGenerator::declarationComments(cons
 ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatClass* statClass)
 {
     LUAU_ASSERT(FFlag::LuwuClasses);
+
+    // Luwu Tags (rfcs/tags.md): a tag declared in a function or block isn't prototyped with the module's classes, so
+    // its type is made where it's declared. Its name only has to be new among the types declared beside it.
+    if (statClass->isLocalTag)
+    {
+        DenseHashMap<Name, Location> typeNameLocations{Name{}};
+        prototypeClass(scope, statClass, typeNameLocations, /* declared= */ false, {}, {});
+    }
+
     visitClass(scope, statClass, /* declared= */ false);
     return ControlFlow::None;
 }
@@ -5947,7 +6364,7 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                 }
             }
             else if (paramDefault)
-                paramTy = check(bodyScope, paramDefault).ty;
+                paramTy = inferFromDefault(bodyScope, paramDefault, check(bodyScope, paramDefault).ty);
             else
                 paramTy = builtinTypes->anyType;
 
@@ -6014,7 +6431,7 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                     }
 
                     auto entry = memberTypesFor(
-                                     isClassOnlyPlacement(classProp.placement, classProp.inheritPattern),
+                                     isClassOnlyPlacement(classPlacementBits(classProp)),
                                      classProp.scopedLocation.has_value(),
                                      classDeclRecord->memberTypes,
                                      classDeclRecord->staticMemberTypes,
@@ -6069,10 +6486,15 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                         // a static field is never one of a trait's object fields, even when it shares a name with one
                         auto traitFieldType = traitFieldTypes.find(classProp.name.value);
                         std::optional<TypeId> expectedType;
-                        if (traitFieldType != traitFieldTypes.end() && !isClassOnlyPlacement(classProp.placement, classProp.inheritPattern))
+                        if (traitFieldType != traitFieldTypes.end() && !isClassOnlyPlacement(classPlacementBits(classProp)))
                             expectedType = traitFieldType->second;
 
                         target = check(fieldScope, classProp.defaultValue, expectedType).ty;
+
+                        // a class's `shared const` field only ever holds its default
+                        bool isFixed = onClassValue && classProp.isConst && !statClass->isTrait;
+                        if (!isFixed)
+                            target = inferFromDefault(fieldScope, classProp.defaultValue, target);
                     }
                     else if (std::optional<size_t> paramIndex = primaryCtorParamIndex(classProp.name))
                         // a bare restatement (`private const hash`) is initialized from the parameter
@@ -6091,9 +6513,9 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                     }
 
                     DenseHashMap<AstName, TypeId>* types = &classDeclRecord->valueMetamethodTypes;
-                    if (!isValueMetamethod(method))
+                    if (!isValueMetamethod(method, statClass->isTrait))
                         types = &memberTypesFor(
-                            isClassOnlyPlacement(method.placement, method.inheritPattern),
+                            isClassOnlyPlacement(classPlacementBits(method)),
                             method.scopedLocation.has_value(),
                             classDeclRecord->memberTypes,
                             classDeclRecord->staticMemberTypes,
@@ -6173,6 +6595,24 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                         emplaceType<BoundType>(asMutable(follow(classDeclRecord->ctorTy)), ctor);
                     }
 
+                    // Luwu Tags (rfcs/tags.md): calling a tag class calls `__wrap` with the same arguments and returns a tag
+                    // of the class. TypeChecker2 checks that what `__wrap` returns fits the tag's field.
+                    bool isTagWrap = statClass->tagKind == AstTagKind::Class && method.functionName == "__wrap";
+                    const FunctionType* wrapSig = isTagWrap ? get<FunctionType>(follow(sig.signature)) : nullptr;
+                    if (wrapSig && classDeclRecord->ctorTy && is<BlockedType>(follow(classDeclRecord->ctorTy)))
+                    {
+                        TypeId ctor = constructorFromSignature(
+                            *arena,
+                            builtinTypes,
+                            *wrapSig,
+                            /* replacesObject */ false,
+                            arena->addTypePack({classDeclRecord->ty}),
+                            wrapSig->generics,
+                            wrapSig->genericPacks
+                        );
+                        emplaceType<BoundType>(asMutable(follow(classDeclRecord->ctorTy)), ctor);
+                    }
+
                     // Luwu Traits (rfcs/classes/traits.md): a trait's expected `__init` is how `class<Trait>` is called: with its arguments after
                     // `self`, returning the trait
                     if (statClass->isTrait && method.functionName == "__init")
@@ -6206,7 +6646,7 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
                     propagateDeprecatedAttributeToConstraint(generalizationV, method.function);
                     GeneralizationConstraint gc = *get_if<GeneralizationConstraint>(&generalizationV);
 
-                    TypeId* classValueMethodTy = classDeclRecord->classValueMethodTypes.find(method.functionName);
+                    TypeId* classValueMethodTy = classDeclRecord->classValueMethodTypes.find(method.function);
                     if (classValueMethodTy)
                     {
                         gc.classValueMethodType = *classValueMethodTy;
@@ -6252,8 +6692,11 @@ void ConstraintGenerator::visitClass(const ScopePtr& scope, AstStatClass* statCl
             // resolves the member type itself, above)
             if (TypeId* memberTy = classDeclRecord->memberTypes.find(param->name))
             {
+                // A restated field can still be blocked on the constraint that infers it from its default. That type has an
+                // owner, and the placeholder of a field nothing declares doesn't.
                 TypeId blockedTy = follow(*memberTy);
-                if (is<BlockedType>(blockedTy))
+                const BlockedType* placeholder = get<BlockedType>(blockedTy);
+                if (placeholder && !placeholder->getOwner())
                     emplaceType<BoundType>(asMutable(blockedTy), paramTy);
             }
         }
@@ -6546,7 +6989,8 @@ InferencePack ConstraintGenerator::checkExprCall(
     // Luwu user-defined refinements: and, with DebugLuwuUserDefinedRefinements on, one for when the call is falsy.
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): a pattern's test gets one too. `x is LIMIT` failing
     // says nothing about `x`'s type.
-    bool refinesWhenFalsy = FFlag::DebugLuwuUserDefinedRefinements || call->fromPattern;
+    // Luwu Tags (rfcs/tags.md): a check for a tag that's new each run says nothing when it fails.
+    bool refinesWhenFalsy = FFlag::DebugLuwuUserDefinedRefinements || FFlag::DebugLuwuTags || call->fromPattern;
     auto addArgument = [&](AstExpr* arg)
     {
         exprArgs.push_back(arg);
@@ -6751,11 +7195,11 @@ InferencePack ConstraintGenerator::checkExprCall(
 
         target = follow(target);
 
-        // Luwu Classes (rfcs/classes): setmetatable raises on an object, class or trait value, and
+        // Luwu Classes (rfcs/classes): setmetatable raises on an object, tag, class, trait or vector, and
         // MagicSetMetatable::typeCheck reports it. Leave the target's binding alone, so later uses don't see a metatable
         // wrapped around an object. A target whose type isn't known yet here (a local initialized from a call) still
         // gets one.
-        if (luwuNominalKind(target))
+        if (luwuNominalKindOf(target))
             return InferencePack{arena->addTypePack({target}), {refinementArena.variadic(returnRefinements)}};
 
         AstExpr* targetExpr = call->args.data[0];
@@ -7142,7 +7586,7 @@ Inference ConstraintGenerator::checkIndexName(
     // the current lexical position within the script.
     if (!tt)
     {
-        if (TypeIds* localDomain = localTypes.find(obj); localDomain && 1 == localDomain->size())
+        if (TypeIds* localDomain = localTypes.get(obj); localDomain && 1 == localDomain->size())
             tt = getTableType(*localDomain->begin());
     }
 
@@ -7179,21 +7623,6 @@ Inference ConstraintGenerator::checkIndexName(
         return Inference{result};
 }
 
-// Luwu Traits (rfcs/classes/traits.md): the object type of a qualified read's receiver when it's a class or an object of
-// one, and not a trait or an object typed as one: the class a scoped function's `Self` is
-static std::optional<TypeId> receiverClassObject(NotNull<BuiltinTypes> builtinTypes, TypeId receiver)
-{
-    std::optional<TypeId> object = objectTypeOfClassValue(builtinTypes, receiver);
-    if (!object && declaringValueOf(receiver))
-        object = receiver;
-
-    const ExternType* objectType = object ? get<ExternType>(follow(*object)) : nullptr;
-    if (!objectType || objectType->traitInfo)
-        return std::nullopt;
-
-    return object;
-}
-
 // Luwu Traits (rfcs/classes/traits.md): a trait's member of type `member` as a qualified read through `receiver` gets
 // it: a function generic over `Self` has the receiver's class for it when that's known, as an implementing class's copy
 // of the function does. `scoped` says the member is a scoped one.
@@ -7209,7 +7638,24 @@ TypeId ConstraintGenerator::qualifiedMemberFor(
     const ExternType::TraitInfo& info = *get<ExternType>(follow(trait))->traitInfo;
     const auto& functions = scoped ? info.scopedSelfFunctions : info.selfFunctions;
     bool namesSelf = functions.count(indexName->index.value) > 0;
-    std::optional<TypeId> object = namesSelf ? receiverClassObject(builtinTypes, receiver) : std::nullopt;
+    if (!namesSelf)
+        return member;
+
+    // A receiver from `require` or a call has no type yet. The solver finds its class.
+    TypeId followed = follow(receiver);
+    bool unsolved = get<BlockedType>(followed) || get<PendingExpansionType>(followed) || get<TypeFunctionInstanceType>(followed);
+    if (unsolved)
+    {
+        TypeId placeholder = arena->addType(BlockedType{});
+        InstantiateNominalPropConstraint::SelfReceiver selfReceiver{receiver, indexName->index.value, scoped};
+        NotNull<Constraint> constraint = addConstraint(
+            scope, indexName->location, InstantiateNominalPropConstraint{member, placeholder, trait, trait, {}, {}, {}, {}, std::move(selfReceiver)}
+        );
+        getMutable<BlockedType>(placeholder)->setOwner(constraint);
+        return placeholder;
+    }
+
+    std::optional<TypeId> object = selfClassOfReceiver(builtinTypes, followed);
     if (!object)
         return member;
 
@@ -7291,7 +7737,7 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprIndexExpr* in
         // Luwu Destructuring (rfcs/destructuring.md): the parser writes the position as a constant
         const AstExprConstantNumber* number = indexExpr->index->as<AstExprConstantNumber>();
         LUAU_ASSERT(number && number->value >= 0);
-        // Luwu Symbols (rfcs/symbols.md): `.0` reads a symbol's field, its first position
+        // Luwu Tags (rfcs/tags.md): `.0` reads a tag's field, its first position
         if (number)
             position = number->value >= 1 ? size_t(number->value) - 1 : 0;
     }
@@ -7576,7 +8022,7 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprMatch* match,
     if (match->okPosition)
         okTy = narrowOkMatchSubject(matchScope, match);
 
-    Inference result = checkMatchArms(matchScope, match, 0, expectedType);
+    Inference result = checkMatchArms(matchScope, match, expectedType);
 
     scope->inheritAssignments(matchScope);
     if (okTy)
@@ -7601,29 +8047,52 @@ TypeId ConstraintGenerator::narrowOkMatchSubject(const ScopePtr& scope, AstExprM
     return refineOk(scope, match->location, *subjectTy, /* ok= */ true);
 }
 
-// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the union of `match->arms[index]`'s value and the values of
-// the arms after it
-Inference ConstraintGenerator::checkMatchArms(const ScopePtr& scope, AstExprMatch* match, size_t index, std::optional<TypeId> expectedType)
+// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the union of each arm's value and the union of the values
+// of the arms after it. This loops over the arms because recursing once per arm overflows the stack on a long `match`.
+Inference ConstraintGenerator::checkMatchArms(const ScopePtr& scope, AstExprMatch* match, std::optional<TypeId> expectedType)
 {
-    if (index == match->arms.size)
-        return Inference{builtinTypes->neverType};
+    struct Branch
+    {
+        ScopePtr scope;
+        TypeId thenType;
+        ScopePtr rest;
+    };
 
-    const AstMatchArm& arm = match->arms.data[index];
-    if (!arm.condition)
-        return check(scope, arm.value, expectedType);
+    std::vector<Branch> branches;
+    ScopePtr armScope = scope;
+    TypeId result = builtinTypes->neverType;
 
-    BranchScopes then = checkMatchArmCondition(scope, arm, arm.value);
-    TypeId thenType = check(then.body, arm.value, expectedType).ty;
-    scope->inheritAssignments(then.body);
+    for (size_t index = 0; index < match->arms.size; ++index)
+    {
+        const AstMatchArm& arm = match->arms.data[index];
+        if (!arm.condition)
+        {
+            result = check(armScope, arm.value, expectedType).ty;
+            break;
+        }
 
-    if (index + 1 == match->arms.size)
-        return Inference{thenType};
+        BranchScopes then = checkMatchArmCondition(armScope, arm, arm.value);
+        TypeId thenType = check(then.body, arm.value, expectedType).ty;
+        armScope->inheritAssignments(then.body);
 
-    ScopePtr rest = matchRestScope(scope, match->arms, index, match->location, then.refinement);
-    TypeId restType = checkMatchArms(rest, match, index + 1, expectedType).ty;
-    scope->inheritAssignments(rest);
+        if (index + 1 == match->arms.size)
+        {
+            result = thenType;
+            break;
+        }
 
-    return Inference{makeUnion(scope, match->location, thenType, restType)};
+        ScopePtr rest = matchRestScope(armScope, match->arms, index, match->location, then.refinement);
+        branches.push_back({armScope, thenType, rest});
+        armScope = std::move(rest);
+    }
+
+    for (auto branch = branches.rbegin(); branch != branches.rend(); ++branch)
+    {
+        branch->scope->inheritAssignments(branch->rest);
+        result = makeUnion(branch->scope, match->location, branch->thenType, result);
+    }
+
+    return Inference{result};
 }
 
 // Luwu Do Expressions (rfcs/control-flow/do-expressions.md): a `do` expression's type is the union of what its `give`s give. One
@@ -7886,7 +8355,11 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprInterpString*
 // error hints when expr is a call.
 Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTry* tryExpr)
 {
+    Scope* enclosingTryScope = tryScope;
+    if (!tryScope)
+        tryScope = scope.get();
     TypeId valueTy = check(scope, tryExpr->expr).ty;
+    tryScope = enclosingTryScope;
 
     TypeId errorTy = builtinTypes->weakUnknownType;
     if (AstExprCall* call = tryExpr->expr->as<AstExprCall>())
@@ -7898,7 +8371,7 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTry* tryExpr)
     const AstName result{"Result"};
     if (!globalScope->lookupType(result.value))
     {
-        const char* message = "'try' gives a Result, which needs the LuwuNonePrimitive, LuwuDeclareStatements and "
+        const char* message = "'try' gives a Result, which needs the LuwuNonePrimitive, LuwuDeclareStatements, DebugLuwuNestedDeclarations and "
                               "LuwuGenericNominals flags";
         reportError(tryExpr->tryLocation, GenericError{message});
         return Inference{builtinTypes->errorType};
@@ -7907,6 +8380,15 @@ Inference ConstraintGenerator::check(const ScopePtr& scope, AstExprTry* tryExpr)
     TypeId resultTy = arena->addType(PendingExpansionType{std::nullopt, result, {valueTy, errorTy}, {}});
     addConstraint(globalScope, tryExpr->location, TypeAliasExpansionConstraint{/* target */ resultTy});
     return Inference{resultTy};
+}
+
+// Luwu try expressions: sets the type of a def an assignment made. After a `try` every def assigned in it can be read, even
+// one on a path that raised, so the scope around the `try` gets its type too.
+void ConstraintGenerator::setAssignedType(const ScopePtr& scope, DefId def, TypeId ty)
+{
+    scope->lvalueTypes[def] = ty;
+    if (tryScope)
+        tryScope->lvalueTypes[def] = ty;
 }
 
 TypeId ConstraintGenerator::refineOk(const ScopePtr& scope, const Location& location, TypeId ty, bool ok)
@@ -8050,7 +8532,7 @@ static std::optional<TypeId> typeofNameableGlobalType(const Scope* globalScope, 
 
     TypeId ty = follow(typeFun->type);
     const ExternType* etv = get<ExternType>(ty);
-    bool nameable = etv && (etv->parent == builtinTypes->externType || ty == builtinTypes->objectType || ty == builtinTypes->classType ||
+    bool nameable = etv && (etv->parent == builtinTypes->externType || ty == builtinTypes->objectType || ty == builtinTypes->tagType || ty == builtinTypes->classType ||
                             hasTag(ty, kTypeofRootTag));
     if (!nameable)
         return std::nullopt;
@@ -8171,6 +8653,9 @@ std::tuple<TypeId, TypeId, RefinementId> ConstraintGenerator::checkBinary(
             discriminantTy = builtinTypes->classType;
         else if (FFlag::LuwuClasses && typeguard->type == "object")
             discriminantTy = builtinTypes->objectType;
+        // Luwu Tags (rfcs/tags.md): `type` and `typeof` answer "tag" for a tag
+        else if (FFlag::LuwuClasses && FFlag::DebugLuwuTags && typeguard->type == "tag")
+            discriminantTy = builtinTypes->tagType;
         else if (FFlag::LuwuClasses && FFlag::LuwuTraits && typeguard->type == "trait")
             discriminantTy = builtinTypes->traitType;
         else if (builtinClass)
@@ -8256,7 +8741,7 @@ void ConstraintGenerator::visitLValue(const ScopePtr& scope, AstExprLocal* local
     if (FFlag::DebugLuauCFG)
     {
         TypeId assignTy = resolveLHSType(scope, local->location, CFG::LValue{static_cast<AstExpr*>(local)});
-        localTypes.try_insert(assignTy, {});
+        localTypes.insert(assignTy, {});
         localTypes[assignTy].insert(rhsType);
 
         std::optional<TypeId> annotatedTy = scope->lookup(local->local);
@@ -8274,7 +8759,7 @@ void ConstraintGenerator::visitLValue(const ScopePtr& scope, AstExprLocal* local
 
     if (ty)
     {
-        TypeIds* localDomain = localTypes.find(*ty);
+        TypeIds* localDomain = localTypes.get(*ty);
         if (localDomain && !local->upvalue)
             localDomain->insert(rhsType);
     }
@@ -8298,7 +8783,7 @@ void ConstraintGenerator::visitLValue(const ScopePtr& scope, AstExprLocal* local
             }
         }
 
-        scope->lvalueTypes[defId] = *ty;
+        setAssignedType(scope, defId, *ty);
     }
 
     recordInferredBinding(local->local, *ty);
@@ -8365,9 +8850,8 @@ void ConstraintGenerator::forgetPropertyTests(const ScopePtr& scope, AstExpr* as
     if (!tableDef || !propertyDef)
         return;
 
-    const Scope::PropertyTests* tests = scope->lookupPropertyTests(*tableDef);
     std::optional<TypeId> base = scope->lookupPropertyRefinementBase(*tableDef);
-    if (!tests || !base || !tests->count(name))
+    if (!base || !scope->lookupPropertyTest(*tableDef, name))
         return;
 
     TypeId declared = arena->addType(BlockedType{});
@@ -8821,7 +9305,7 @@ ConstraintGenerator::FunctionSignature ConstraintGenerator::checkFunctionSignatu
                 if (hasSpecifiedArgTy)
                     addConstraint(signatureScope, argDefault->location, SubtypeConstraint{found.ty, argTy});
                 else
-                    argTy = found.ty;
+                    argTy = inferFromDefault(signatureScope, argDefault, found.ty);
             }
 
             if (!argTy)
@@ -10328,7 +10812,9 @@ struct GlobalPrepopulator : AstVisitor
     {
         for (const Luau::AstExpr* expr : assign->vars)
         {
-            if (const AstExprGlobal* g = expr->as<AstExprGlobal>())
+            // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class is bound later, and assigning it is a
+            // syntax error
+            if (const AstExprGlobal* g = expr->as<AstExprGlobal>(); g && !g->writtenName.value)
             {
                 if (!globalScope->lookup(g->name))
                     globalScope->globalsToWarn.insert(g->name.value);
@@ -10471,6 +10957,10 @@ void ConstraintGenerator::bindDeclaration(AstName name, TypeId declaredTy)
     if (!placeholder)
         return;
 
+    // a second declaration of the same name finds the placeholder already bound
+    if (follow(*placeholder) != *placeholder)
+        return;
+
     auto blocked = get<BlockedType>(*placeholder);
     if (!blocked || blocked->getOwner())
         return;
@@ -10507,7 +10997,7 @@ bool ConstraintGenerator::recordPropertyAssignment(TypeId ty)
         }
         else if (auto mt = get<MetatableType>(t))
             queue.push_back(mt->table);
-        else if (TypeIds* localDomain = localTypes.find(t))
+        else if (TypeIds* localDomain = localTypes.get(t))
         {
             for (TypeId domainTy : *localDomain)
                 queue.push_back(domainTy);

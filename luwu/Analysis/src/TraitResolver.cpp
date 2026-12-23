@@ -236,6 +236,32 @@ static DenseHashMap<TypeId, size_t> needsComponents(const std::vector<TypeId>& r
     return componentOf;
 }
 
+// Luwu Traits (rfcs/classes/traits.md): the instantiation of `neededTemplate` that `needing` lists, or nullptr when that has
+// to be built. `needing` is a trait or an instantiation of one.
+static TypeId listedInstantiation(const ExternType& needing, TypeId neededTemplate)
+{
+    for (size_t i = 0; i < needing.implementedTraits.size(); ++i)
+    {
+        TypeId listed = follow(needing.implementedTraits[i]);
+        if (traitTemplateOf(listed) != neededTemplate)
+            continue;
+
+        // A trait in a cycle of `needs` can list a generic trait without instantiating it
+        const ExternType* listedType = get<ExternType>(listed);
+        if (!listedType || !listedType->genericTemplate)
+            return nullptr;
+
+        // Substitution gives up on a type that is too large. The instantiation then lists the same type as its template,
+        // written in the generics of the template.
+        const ExternType* needingTemplate = needing.genericTemplate ? get<ExternType>(follow(*needing.genericTemplate)) : nullptr;
+        bool sameAsTemplate =
+            needingTemplate && i < needingTemplate->implementedTraits.size() && follow(needingTemplate->implementedTraits[i]) == listed;
+        return sameAsTemplate && listedType->hasUnresolvedGenerics ? nullptr : listed;
+    }
+
+    return nullptr;
+}
+
 void TraitResolver::linkTraitNeeds(const ScopePtr& scope, const std::vector<AstStatClass*>& traitDecls)
 {
     // A trait of the block that was prototyped, and the trait each of its `needs` entries names (nullptr for none)
@@ -322,8 +348,8 @@ void TraitResolver::linkTraitNeeds(const ScopePtr& scope, const std::vector<AstS
 
         // the needed trait each `inherit(traits)` copy came from
         std::map<Name, const ExternType*> copiedFrom;
-        // the type arguments each needed trait's entry gives it, in this trait's generics (`needs Base<T>`)
-        DenseHashMap<const ExternType*, std::optional<std::vector<TypeId>>> argumentsOf{nullptr};
+        // each needed trait's instantiation in this trait's generics (`Base<T>` for `needs Base<T>`), by template
+        DenseHashMap<const ExternType*, const ExternType*> instantiationOf{nullptr};
 
         // A trait's value implements each trait it needs that gives it everything (traitDescribesTraitValues)
         if (ExternType* traitValueType = declaringValueOf(traitType))
@@ -367,18 +393,28 @@ void TraitResolver::linkTraitNeeds(const ScopePtr& scope, const std::vector<AstS
             TypeId neededTy = traitTemplateOf(listed);
             const ExternType* neededType = get<ExternType>(neededTy);
 
-            // `needing`'s type arguments in this trait's generics are substituted into its entry
-            const std::optional<std::vector<TypeId>>* needingArgs = argumentsOf.find(needing);
-            std::vector<TypeId> copiedReferences;
-            std::optional<std::vector<TypeId>> args = neededTraitTypeArguments(
-                arena, *needing, neededTy, needingArgs && *needingArgs ? **needingArgs : std::vector<TypeId>{}, copiedReferences
-            );
-            argumentsOf[neededType] = args;
+            const ExternType* const* found = instantiationOf.find(needing);
+            const ExternType* needingInstantiation = found ? *found : nullptr;
 
-            // `trait Mut<T> needs Base<T>`: Mut's copy of Base's `first(self): T?` returns Mut's `T`
+            // `trait Mut<T> needs Base<T>`: Mut's copy of Base's `first(self): T?` returns Mut's `T`.
+            // `needing` already lists the instantiation. Building it again would copy every trait it needs in turn.
             std::optional<TraitInstantiation> instantiation;
-            if (args)
-                instantiation = constraints->instantiateImpliedTrait(scope, location, neededTy, *args, std::move(copiedReferences));
+            if (TypeId listedHere = listedInstantiation(needingInstantiation ? *needingInstantiation : *needing, neededTy))
+            {
+                instantiation = TraitInstantiation{listedHere, neededType->instantiatedTypeParams, get<ExternType>(listedHere)->instantiatedTypeParams};
+            }
+            else
+            {
+                std::vector<TypeId> copiedReferences;
+                std::optional<std::vector<TypeId>> args = neededTraitTypeArguments(
+                    arena, *needing, neededTy, needingInstantiation ? needingInstantiation->instantiatedTypeParams : std::vector<TypeId>{}, copiedReferences
+                );
+                if (args)
+                    instantiation = constraints->instantiateImpliedTrait(scope, location, neededTy, std::move(*args), std::move(copiedReferences));
+            }
+
+            if (instantiation)
+                instantiationOf[neededType] = get<ExternType>(instantiation->instantiated);
 
             auto asSeenHere = [&](const Property& prop)
             {
@@ -555,7 +591,7 @@ TypeId TraitResolver::qualifiedMemberTrait(
     if (!traitType)
     {
         const char* verb = cls->isTrait ? "needs" : "implements";
-        constraints->reportError(qualifiedTrait->location, GenericError{format("'%s' is qualified with something that isn't a trait; qualify it with a trait '%s' %s", name, cls->name->name.value, verb)});
+        constraints->reportError(qualifiedTrait->location, GenericError{format("'%s' is qualified with something that isn't a trait; qualify it with a trait '%s' %s", name, cls->declaredName(), verb)});
         return nullptr;
     }
 
@@ -564,7 +600,7 @@ TypeId TraitResolver::qualifiedMemberTrait(
         const char* traitName = traitType->name.c_str();
         constraints->reportError(
             qualifiedTrait->location,
-            GenericError{format("'%s' %s of '%s', so it has to %s '%s'", cls->name->name.value, what, traitName, cls->isTrait ? "need" : "implement", traitName)}
+            GenericError{format("'%s' %s of '%s', so it has to %s '%s'", cls->declaredName(), what, traitName, cls->isTrait ? "need" : "implement", traitName)}
         );
         return nullptr;
     }
@@ -579,6 +615,8 @@ void TraitResolver::checkScopedExpectations(const ScopePtr& scope, AstStatClass*
     // scoped expectation is checked.
     std::optional<std::set<std::pair<TypeId, Name>>> qualified;
     std::set<Name> scoped;
+    // the class's unqualified members, which never fill a trait's scoped member
+    std::set<Name> unqualified;
     auto declares = [&](TypeId trait, const Name& name)
     {
         if (!qualified)
@@ -592,8 +630,11 @@ void TraitResolver::checkScopedExpectations(const ScopePtr& scope, AstStatClass*
                 bool isScoped = method ? method->scopedLocation.has_value() : prop->scopedLocation.has_value();
                 AstExpr* qualifiedTrait = method ? method->qualifiedTrait : prop->qualifiedTrait;
 
-                if (cls->isTrait && isScoped)
+                // a class's `scoped` member is a syntax error that names the qualified spelling, so it isn't reported again
+                if (isScoped)
                     scoped.insert(memberName);
+                if (!isScoped && !qualifiedTrait)
+                    unqualified.insert(memberName);
                 if (TypeId qualifier = qualifiedTrait ? constraints->resolveTraitRef(scope, qualifierTraitRef(qualifiedTrait)) : nullptr)
                     qualified->emplace(qualifier, memberName);
             }
@@ -617,7 +658,7 @@ void TraitResolver::checkScopedExpectations(const ScopePtr& scope, AstStatClass*
                 continue;
 
             const char* traitName = traitType->name.c_str();
-            const char* className = cls->name->name.value;
+            const char* className = cls->declaredName();
             bool isField = traitType->traitInfo->scopedFields.count(name) > 0;
             if (cls->isTrait)
                 constraints->reportError(
@@ -627,12 +668,15 @@ void TraitResolver::checkScopedExpectations(const ScopePtr& scope, AstStatClass*
                     )}
                 );
             else
-                constraints->reportError(
-                    ref.location,
-                    GenericError{format(
-                        "Missing %s '%s.%s' required for '%s' to implement '%s'", isField ? "field" : "function", traitName, name.c_str(), className, traitName
-                    )}
-                );
+            {
+                const char* kind = isField ? "field" : "function";
+                std::string written = isField ? format("'%s.%s = value'", traitName, name.c_str()) : format("'function %s.%s(...)'", traitName, name.c_str());
+                std::string missing = format("Missing %s '%s.%s' required for '%s' to implement '%s'", kind, traitName, name.c_str(), className, traitName);
+                std::string fix = unqualified.count(name) > 0
+                                      ? format("The '%s' in '%s' is a separate %s: write %s instead", name.c_str(), className, kind, written.c_str())
+                                      : format(isField ? "Give it a value with %s in the class body" : "Implement it with %s in the class body", written.c_str());
+                constraints->reportError(ref.location, GenericError{missing + ". " + fix});
+            }
         }
     }
 }
@@ -652,7 +696,10 @@ std::map<Name, TypeId> TraitResolver::implementTraits(
     if (!classType)
         return expectedFieldTypes;
 
-    const std::string className = cls->name->name.value;
+    // Luwu Tags (rfcs/tags.md): a tag class's values are tags, whose type has the `tag` root as its parent
+    const bool valuesAreTags = classType->parent && follow(*classType->parent) == builtinTypes->tagType;
+
+    const std::string className = cls->declaredName();
 
     // The listed traits, then the traits without parameters they need, each once (the runtime's rule)
     std::vector<std::pair<TypeId, Location>> traits;
@@ -998,6 +1045,61 @@ std::map<Name, TypeId> TraitResolver::implementTraits(
             return traitFields && traitFields->count(name) > 0;
         };
 
+        // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): a field the trait
+        // expects at a position has it in the class
+        const ClassFieldUserData* traitPositions = getClassFieldUserData(trait);
+        const ClassFieldUserData* classPositions = dynamic_cast<const ClassFieldUserData*>(classType->userData.get());
+        for (size_t i = 0; traitPositions && traitPositions->positionalFields && i < traitPositions->positionalFields->size(); ++i)
+        {
+            const Name& name = (*traitPositions->positionalFields)[i];
+            bool checked = !name.empty() && info.expectations.count(name) && own.count(name);
+            if (!checked)
+                continue;
+
+            bool atPosition = classPositions && classPositions->positionalFields && i < classPositions->positionalFields->size() &&
+                              (*classPositions->positionalFields)[i] == name;
+            if (!atPosition)
+                reportOnMember(
+                    name, location, format("field '%s' must be at position %d to implement %s", name.c_str(), int(i + 1), traitType->name.c_str())
+                );
+        }
+
+        // The positions of the fields the trait gives the class go where their placement puts them: its objects, its class
+        // value or both
+        auto givePositions = [&](const std::vector<Name>& traitList, ClassFieldUserData* target)
+        {
+            for (size_t i = 0; target && i < traitList.size(); ++i)
+            {
+                const Name& name = traitList[i];
+                bool given = !name.empty() && !info.expectations.count(name) && !own.count(name) && !belongsToTraitAlone(info, name);
+                if (!given)
+                    continue;
+
+                std::vector<Name>& list = target->positionalFields ? *target->positionalFields : target->positionalFields.emplace();
+                if (list.size() <= i)
+                    list.resize(i + 1);
+
+                if (list[i].empty() || list[i] == name)
+                    list[i] = name;
+                else
+                    constraints->reportError(
+                        location,
+                        GenericError{format(
+                            "field '%s' can't have position %d in class '%s': field '%s' already has it",
+                            name.c_str(),
+                            int(i + 1),
+                            className.c_str(),
+                            list[i].c_str()
+                        )}
+                    );
+            }
+        };
+
+        if (traitPositions && traitPositions->positionalFields)
+            givePositions(*traitPositions->positionalFields, dynamic_cast<ClassFieldUserData*>(classType->userData.get()));
+        if (traitPositions && classValueType)
+            givePositions(traitPositions->classValuePositionalFields, dynamic_cast<ClassFieldUserData*>(classValueType->userData.get()));
+
         // Whether the trait's member `name` is added to the class, reporting a clash when it can't be
         auto provide = [&](const Name& name, const Property& traitProp)
         {
@@ -1046,9 +1148,13 @@ std::map<Name, TypeId> TraitResolver::implementTraits(
             return false;
         };
 
+        // Luwu Tags (rfcs/tags.md): a tag class's values are tags: they read the trait's members for `tags` in place of the ones
+        // for `objects`
+        const std::set<Name>& notOnValues = valuesAreTags ? info.notOnTags : info.notOnObjects;
+
         for (const auto& [name, prop] : traitType->props())
         {
-            if (!provide(name, prop))
+            if (notOnValues.count(name) || !provide(name, prop))
                 continue;
 
             SelfSubstitution self = selfFieldSubstitution(info, name, record->ty);
@@ -1103,9 +1209,18 @@ std::map<Name, TypeId> TraitResolver::implementTraits(
         {
             for (const auto& [name, prop] : traitMetatable->props)
             {
-                if (provide(name, prop))
+                if (!notOnValues.count(name) && provide(name, prop))
                     classMetatable->props[name] = instantiateMemberOf(trait, traitType, name, prop, location);
             }
+        }
+
+        // the metamethods the trait gives class values, unless the class has its own
+        TableType* classValueMetatable =
+            classValueType && classValueType->metatable ? getMutable<TableType>(follow(*classValueType->metatable)) : nullptr;
+        for (const auto& [name, prop] : info.classValueMetamethods)
+        {
+            if (classValueMetatable && !classValueMetatable->props.count(name))
+                classValueMetatable->props[name] = instantiateMemberOf(trait, traitType, name, prop, location);
         }
     }
 

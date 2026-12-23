@@ -4,8 +4,12 @@
 #include "Luau/Allocator.h"
 #include "Luau/Common.h"
 #include "Luau/Confusables.h"
+#include "Luau/ParseOptions.h"
+#include "Luau/ParseResult.h"
 #include "Luau/StringUtils.h"
 #include "Luau/Unicode.h"
+
+#include <algorithm>
 
 #include <limits.h>
 
@@ -162,6 +166,14 @@ std::string Lexeme::toString() const
 
     case BrokenInterpDoubleBrace:
         return "'{{', which is invalid (did you mean '\\{'?)";
+
+    case PastedCodeFence:
+        return "Markdown code fence";
+
+    case ConflictMarkerStart:
+    case ConflictMarker:
+    case ConflictMarkerEnd:
+        return "merge conflict marker";
 
     case BrokenUnicode:
         if (codepoint)
@@ -369,11 +381,18 @@ void Lexer::setUnicodeNames(bool allow)
 void Lexer::setSkipComments(bool skip)
 {
     skipComments = skip;
+    peeked.reset();
 }
 
 void Lexer::setReadNames(bool read)
 {
     readNames = read;
+    peeked.reset();
+}
+
+void Lexer::setBudget(CompileBudget* newBudget)
+{
+    budget = newBudget;
 }
 
 const Lexeme& Lexer::next()
@@ -383,6 +402,19 @@ const Lexeme& Lexer::next()
 
 const Lexeme& Lexer::next(bool skipComments, bool updatePrevLocation)
 {
+    // Luwu: a caller that wants comments can't use a token lookahead() skipped comments to reach, and a caller that skips
+    // comments can't use a comment
+    if (peeked && !(skipComments ? isSkippableComment(peeked->lexeme) : peeked->skippedComments))
+    {
+        if (updatePrevLocation)
+            prevLocation = lexeme.location;
+
+        moveToPeeked();
+        return lexeme;
+    }
+
+    peeked.reset();
+
     // in skipComments mode we reject valid comments
     do
     {
@@ -395,13 +427,34 @@ const Lexeme& Lexer::next(bool skipComments, bool updatePrevLocation)
 
         lexeme = readNext();
         updatePrevLocation = false;
-    } while (skipComments && (lexeme.type == Lexeme::Comment || lexeme.type == Lexeme::BlockComment));
+
+        if (budget && budget->spend())
+            ParseError::raise(lexeme.location, "Parsing was stopped by the embedder");
+    } while (skipComments && isSkippableComment(lexeme));
 
     return lexeme;
 }
 
+// Luwu: puts the lexer where it would be after reading the token lookahead() read
+void Lexer::moveToPeeked()
+{
+    lexeme = peeked->lexeme;
+    offset = peeked->offset;
+    line = peeked->line;
+    lineOffset = peeked->lineOffset;
+
+    if (peeked->braceChange < 0)
+        braceStack.pop_back();
+    else if (peeked->braceChange > 0)
+        braceStack.push_back(peeked->openedBrace);
+
+    peeked.reset();
+}
+
 void Lexer::nextline()
 {
+    peeked.reset();
+
     while (peekch() != 0 && peekch() != '\r' && !isNewline(peekch()))
         consume();
 
@@ -410,6 +463,9 @@ void Lexer::nextline()
 
 Lexeme Lexer::lookahead()
 {
+    if (peeked)
+        return peeked->lexeme;
+
     unsigned int currentOffset = offset;
     unsigned int currentLine = line;
     unsigned int currentLineOffset = lineOffset;
@@ -418,7 +474,15 @@ Lexeme Lexer::lookahead()
     size_t currentBraceStackSize = braceStack.size();
     BraceType currentBraceType = braceStack.empty() ? BraceType::Normal : braceStack.back();
 
-    Lexeme result = next();
+    bool skippedComments = false;
+    next(/* skipComments= */ false, /* updatePrevLocation= */ false);
+    while (skipComments && isSkippableComment(lexeme))
+    {
+        skippedComments = true;
+        next(/* skipComments= */ false, /* updatePrevLocation= */ false);
+    }
+
+    Peeked read = {lexeme, offset, line, lineOffset, skippedComments, 0, BraceType::Normal};
 
     offset = currentOffset;
     line = currentLine;
@@ -427,11 +491,19 @@ Lexeme Lexer::lookahead()
     prevLocation = currentPrevLocation;
 
     if (braceStack.size() < currentBraceStackSize)
+    {
+        read.braceChange = -1;
         braceStack.push_back(currentBraceType);
+    }
     else if (braceStack.size() > currentBraceStackSize)
+    {
+        read.braceChange = 1;
+        read.openedBrace = braceStack.back();
         braceStack.pop_back();
+    }
 
-    return result;
+    peeked = read;
+    return read.lexeme;
 }
 
 Lexeme Lexer::lookaheadSecond()
@@ -504,6 +576,32 @@ LUAU_FORCEINLINE
 Position Lexer::position() const
 {
     return Position(line, offset - lineOffset);
+}
+
+std::size_t Lexer::offsetOf(Position position) const
+{
+    // in the first line of a fragment that starts partway through one, lineOffset has wrapped around below 0
+    unsigned int start = lineOffset;
+    for (unsigned int at = line; at > position.line; --at)
+    {
+        start--;
+        while (start > 0 && buffer[start - 1] != '\n')
+            start--;
+    }
+    for (unsigned int at = line; at < position.line; ++at)
+    {
+        while (start < bufferSize && buffer[start] != '\n')
+            start++;
+        start++;
+    }
+
+    return std::min(std::size_t(start + position.column), bufferSize);
+}
+
+std::string_view Lexer::source(std::size_t begin, std::size_t end) const
+{
+    end = std::min(end, bufferSize);
+    return begin < end ? std::string_view(buffer + begin, end - begin) : std::string_view();
 }
 
 LUAU_FORCEINLINE
@@ -810,9 +908,121 @@ std::pair<AstName, Lexeme::Type> Lexer::readName()
     return readNames ? names.getOrAddWithType(name, length) : names.getWithType(name, length);
 }
 
+// Luwu: the kind of line pasted from elsewhere that starts here, if any. A code fence is three backticks with only spaces
+// before them, which can't start valid code: two backticks are an empty interpolated string, and another can't follow it.
+// A conflict marker is seven `<`, `|`, `=` or `>` at the start of the line followed by a space or the line's end, as git
+// writes them. Seven `>` also close nested generics (`A<B<C<D<E<F<G<number` and `>>>>>>>` on the next line), so they're a
+// marker only after a `<<<<<<<` line.
+std::optional<Lexeme::Type> Lexer::pastedLineType() const
+{
+    char ch = peekch();
+
+    if (ch == '`')
+    {
+        if (peekch(1) != '`' || peekch(2) != '`')
+            return std::nullopt;
+
+        for (unsigned int i = lineOffset; i < offset; ++i)
+        {
+            if (!isSpace(buffer[i]))
+                return std::nullopt;
+        }
+
+        return Lexeme::PastedCodeFence;
+    }
+
+    bool markerCharacter = ch == '<' || ch == '|' || ch == '=' || ch == '>';
+    if (!markerCharacter || offset != lineOffset || !conflictMarkerAt(offset, ch))
+        return std::nullopt;
+
+    if (ch == '<')
+        return Lexeme::ConflictMarkerStart;
+    if (ch == '>' && !conflictStartsBefore())
+        return std::nullopt;
+    if (ch == '>')
+        return Lexeme::ConflictMarkerEnd;
+    return Lexeme::ConflictMarker;
+}
+
+// Luwu: whether seven `ch` start at `at`, followed by a space or the line's end
+bool Lexer::conflictMarkerAt(size_t at, char ch) const
+{
+    for (size_t i = 0; i < 7; ++i)
+    {
+        if (at + i >= bufferSize || buffer[at + i] != ch)
+            return false;
+    }
+
+    char after = at + 7 < bufferSize ? buffer[at + 7] : 0;
+    return after == ' ' || after == '\t' || after == '\r' || after == '\n' || after == 0;
+}
+
+// Luwu: whether a `<<<<<<<` conflict marker line comes before the current line
+bool Lexer::conflictStartsBefore() const
+{
+    if (!firstConflictStart)
+    {
+        firstConflictStart = bufferSize;
+        for (size_t begin = 0; begin < bufferSize; ++begin)
+        {
+            bool lineStart = begin == 0 || buffer[begin - 1] == '\n';
+            if (lineStart && conflictMarkerAt(begin, '<'))
+            {
+                firstConflictStart = begin;
+                break;
+            }
+        }
+    }
+
+    return *firstConflictStart < lineOffset;
+}
+
+// Luwu: where the line of the `>>>>>>>` that ends the merge conflict ends, read from a `|||||||` or `=======` marker. 0 when
+// another conflict starts first, or none ends.
+unsigned int Lexer::conflictEndOffset() const
+{
+    if (lastConflictEndScan && offset >= lastConflictEndScan->from && offset <= lastConflictEndScan->stop)
+        return lastConflictEndScan->end;
+
+    size_t at = offset;
+    unsigned int end = 0;
+    for (; at < bufferSize; ++at)
+    {
+        if (buffer[at] != '\n')
+            continue;
+
+        if (conflictMarkerAt(at + 1, '<'))
+            break;
+
+        if (!conflictMarkerAt(at + 1, '>'))
+            continue;
+
+        size_t lineEnd = at + 1;
+        while (lineEnd < bufferSize && buffer[lineEnd] != '\n')
+            ++lineEnd;
+        end = unsigned(lineEnd);
+        break;
+    }
+
+    lastConflictEndScan = ConflictEndScan{offset, at, end};
+    return end;
+}
+
 Lexeme Lexer::readNext()
 {
     Position start = position();
+
+    if (std::optional<Lexeme::Type> pasted = pastedLineType())
+    {
+        unsigned int end = *pasted == Lexeme::ConflictMarker ? conflictEndOffset() : 0;
+        while (end > 0 && offset < end)
+            consumeAny();
+
+        while (peekch() != '\n' && peekch() != 0)
+            consume();
+
+        return Lexeme(Location(start, position()), end > 0 ? Lexeme::ConflictMarkerEnd : *pasted);
+    }
 
     switch (peekch())
     {

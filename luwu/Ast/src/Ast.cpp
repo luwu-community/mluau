@@ -7,9 +7,27 @@
 
 LUAU_FASTFLAG(LuwuDefaultArguments)
 LUAU_FASTFLAG(LuwuTraits)
+LUAU_FASTFLAG(LuwuVisitPatternClauses)
+LUAU_FASTFLAG(DebugLuwuTags)
 
 namespace Luau
 {
+
+namespace
+{
+// Luwu unified AST walk: calls `endVisit` when a node's `visit` returns, on every return path and while an exception
+// unwinds the walk
+struct AstEndVisitScope
+{
+    AstVisitor* visitor;
+    AstNode* node;
+
+    ~AstEndVisitScope()
+    {
+        visitor->endVisit(node);
+    }
+};
+} // namespace
 
 static AstAttr* findAttributeInArray(const AstArray<AstAttr*> attributes, AstAttr::Type attributeType)
 {
@@ -72,6 +90,7 @@ AstAttr::AstAttr(const Location& location, Type type, AstArray<AstExpr*> args, A
 
 void AstAttr::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     // Luwu Attributes (rfcs/attributes-for-types-variables-fields-classes.md): upstream visits only the attribute
     // itself. Its arguments are visited too, for a visitor that opts in to attributes (see AstVisitor).
     if (visitor->visit(this))
@@ -84,6 +103,11 @@ void AstAttr::visit(AstVisitor* visitor)
     }
 }
 
+bool AstVisitor::visitsPatternClauses() const
+{
+    return FFlag::LuwuVisitPatternClauses || visitsPatternChecks();
+}
+
 // Luwu Attributes (rfcs/attributes-for-types-variables-fields-classes.md): upstream never visits a node's
 // attributes. Luwu does, and AstVisitor::visit(AstAttr*) returns false unless a visitor opts in, so only the
 // visitors that look for what is at a position see them.
@@ -91,6 +115,17 @@ static void visitAttributes(const AstArray<AstAttr*>& attributes, AstVisitor* vi
 {
     for (AstAttr* attr : attributes)
         attr->visit(visitor);
+}
+
+// Luwu unified AST walk: a declaration's generic parameters and their defaults. Upstream visits them only for type
+// aliases, but `visit` is the only child list, so every declaration with generics visits them.
+static void visitGenerics(const AstArray<AstGenericType*>& generics, const AstArray<AstGenericTypePack*>& genericPacks, AstVisitor* visitor)
+{
+    for (AstGenericType* generic : generics)
+        generic->visit(visitor);
+
+    for (AstGenericTypePack* generic : genericPacks)
+        generic->visit(visitor);
 }
 
 AstAttr::DeprecatedInfo AstAttr::deprecatedInfo() const
@@ -182,6 +217,7 @@ AstGenericType::AstGenericType(const Location& location, AstName name, AstType* 
 
 void AstGenericType::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         if (defaultValue)
@@ -198,6 +234,7 @@ AstGenericTypePack::AstGenericTypePack(const Location& location, AstName name, A
 
 void AstGenericTypePack::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         if (defaultValue)
@@ -213,6 +250,7 @@ AstExprGroup::AstExprGroup(const Location& location, AstExpr* expr)
 
 void AstExprGroup::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -224,6 +262,7 @@ AstExprConstantNil::AstExprConstantNil(const Location& location)
 
 void AstExprConstantNil::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -235,6 +274,7 @@ AstExprConstantBool::AstExprConstantBool(const Location& location, bool value)
 
 void AstExprConstantBool::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -247,6 +287,7 @@ AstExprConstantNumber::AstExprConstantNumber(const Location& location, double va
 
 void AstExprConstantNumber::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -268,6 +309,7 @@ AstExprConstantInteger::AstExprConstantInteger(const Location& location, const c
 
 void AstExprConstantInteger::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -280,6 +322,7 @@ AstExprConstantString::AstExprConstantString(const Location& location, const Ast
 
 void AstExprConstantString::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -328,6 +371,7 @@ AstExprLocal::AstExprLocal(const Location& location, AstLocal* local, bool upval
 
 void AstExprLocal::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -339,6 +383,7 @@ AstExprGlobal::AstExprGlobal(const Location& location, const AstName& name)
 
 void AstExprGlobal::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -349,6 +394,7 @@ AstExprVarargs::AstExprVarargs(const Location& location)
 
 void AstExprVarargs::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -371,9 +417,19 @@ AstExprCall::AstExprCall(
 
 void AstExprCall::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         func->visit(visitor);
+
+        // Luwu unified AST walk: `f<<T>>(x)`'s type arguments, which upstream doesn't visit
+        for (const AstTypeOrPack& argument : typeArguments)
+        {
+            if (argument.type)
+                argument.type->visit(visitor);
+            if (argument.typePack)
+                argument.typePack->visit(visitor);
+        }
 
         for (AstExpr* arg : args)
             arg->visit(visitor);
@@ -399,6 +455,7 @@ AstExprIndexName::AstExprIndexName(
 
 void AstExprIndexName::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         expr->visit(visitor);
@@ -417,6 +474,7 @@ AstExprIndexExpr::AstExprIndexExpr(const Location& location, AstExpr* expr, AstE
 
 void AstExprIndexExpr::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         expr->visit(visitor);
@@ -467,9 +525,11 @@ AstExprFunction::AstExprFunction(
 
 void AstExprFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
+        visitGenerics(generics, genericPacks, visitor);
 
         for (AstLocal* arg : args)
             visitAttributes(arg->attributes, visitor);
@@ -530,6 +590,7 @@ AstExprTable::AstExprTable(const Location& location, const AstArray<Item>& items
 
 void AstExprTable::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (const Item& item : items)
@@ -593,6 +654,7 @@ AstExprUnary::AstExprUnary(const Location& location, Op op, AstExpr* expr)
 
 void AstExprUnary::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -635,6 +697,7 @@ AstExprBinary::AstExprBinary(const Location& location, Op op, AstExpr* left, Ast
 
 void AstExprBinary::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         left->visit(visitor);
@@ -731,6 +794,7 @@ AstExprTypeAssertion::AstExprTypeAssertion(const Location& location, AstExpr* ex
 
 void AstExprTypeAssertion::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         expr->visit(visitor);
@@ -804,6 +868,7 @@ void AstExprIfElse::visitCondition(AstVisitor* visitor)
 
 void AstExprIfElse::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitCondition(visitor);
@@ -836,7 +901,7 @@ static void visitPatternFields(const AstDestructurePattern& pattern, AstVisitor*
 {
     for (const AstDestructureField& field : pattern.fields)
     {
-        if (field.keyExpr)
+        if (field.keyExpr && !(field.keyLocal && visitor->visitsPatternClauses()))
             field.keyExpr->visit(visitor);
         visitPatternFields(field.target, visitor);
     }
@@ -847,6 +912,7 @@ static void visitPatternFields(const AstDestructurePattern& pattern, AstVisitor*
 
 void AstExprMatchPattern::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (!visitor->visit(this))
         return;
 
@@ -857,13 +923,16 @@ void AstExprMatchPattern::visit(AstVisitor* visitor)
         return;
     }
 
-    if (value)
+    // A pattern with a subject reads its value from it, and a clause declares the subject with the value
+    if (value && !(subject && visitor->visitsPatternClauses()))
         value->visit(visitor);
     for (const AstPatternAlternative& alternative : alternatives)
     {
         if (alternative.operand)
             alternative.operand->visit(visitor);
-        if (alternative.fields)
+        // A binding pattern's clauses hold its fields: a visitor that sees the clauses skips them here. The compiler compiles
+        // the fields of other patterns from here, apart from the keys their clauses read (keyLocal).
+        if (alternative.fields && !(nestedPatternsAreClauses && visitor->visitsPatternClauses()))
             visitPatternFields(*alternative.fields, visitor);
     }
 }
@@ -934,6 +1003,7 @@ AstExprMatch::AstExprMatch(const Location& location, const AstMatchSubject& subj
 
 void AstExprMatch::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         visitMatch(subject, arms, visitor);
 }
@@ -948,6 +1018,7 @@ AstStatMatch::AstStatMatch(const Location& location, const AstMatchSubject& subj
 
 void AstStatMatch::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         visitMatch(subject, arms, visitor);
 }
@@ -1054,6 +1125,7 @@ AstExprDo::AstExprDo(const Location& location, AstStatBlock* body)
 
 void AstExprDo::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         body->visit(visitor);
 }
@@ -1073,6 +1145,7 @@ AstExprTableComprehension::AstExprTableComprehension(
 
 void AstExprTableComprehension::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         loop->visit(visitor);
 }
@@ -1086,6 +1159,7 @@ AstExprPop::AstExprPop(const Location& location, AstExpr* expr)
 
 void AstExprPop::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1106,6 +1180,7 @@ AstExprInterpString::AstExprInterpString(const Location& location, const AstArra
 
 void AstExprInterpString::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstExpr* expr : expressions)
@@ -1121,6 +1196,7 @@ AstExprSelfClass::AstExprSelfClass(const Location& location, AstExprCall* classO
 
 void AstExprSelfClass::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         classOf->visit(visitor);
 }
@@ -1134,6 +1210,7 @@ AstExprTry::AstExprTry(const Location& location, const Location& tryLocation, As
 
 void AstExprTry::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1146,6 +1223,7 @@ AstExprOkStep::AstExprOkStep(const Location& location, AstExpr* expr)
 
 void AstExprOkStep::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1158,6 +1236,7 @@ AstExprOkTest::AstExprOkTest(const Location& location, AstExpr* expr)
 
 void AstExprOkTest::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1170,6 +1249,7 @@ AstExprOkChain::AstExprOkChain(const Location& location, AstExpr* expr)
 
 void AstExprOkChain::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1184,6 +1264,7 @@ AstExprOkCoalesce::AstExprOkCoalesce(const Location& location, AstExpr* left, As
 
 void AstExprOkCoalesce::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         left->visit(visitor);
@@ -1200,6 +1281,7 @@ AstExprInstantiate::AstExprInstantiate(const Location& location, AstExpr* expr, 
 
 void AstExprInstantiate::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         expr->visit(visitor);
@@ -1210,6 +1292,7 @@ void AstExprInstantiate::visit(AstVisitor* visitor)
 
 void AstExprError::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstExpr* expression : expressions)
@@ -1226,6 +1309,7 @@ AstStatBlock::AstStatBlock(const Location& location, const AstArray<AstStat*>& b
 
 void AstStatBlock::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstStat* stat : body)
@@ -1264,6 +1348,7 @@ void AstStatIf::visitCondition(AstVisitor* visitor)
 
 void AstStatIf::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitCondition(visitor);
@@ -1303,6 +1388,7 @@ void AstStatWhile::visitCondition(AstVisitor* visitor)
 
 void AstStatWhile::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitCondition(visitor);
@@ -1329,6 +1415,7 @@ AstStatRepeat::AstStatRepeat(
 
 void AstStatRepeat::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         body->visit(visitor);
@@ -1343,6 +1430,7 @@ AstStatBreak::AstStatBreak(const Location& location)
 
 void AstStatBreak::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -1354,6 +1442,7 @@ AstStatGive::AstStatGive(const Location& location, AstExpr* value)
 
 void AstStatGive::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (!visitor->visit(this))
         return;
 
@@ -1372,6 +1461,7 @@ AstStatComprehensionItem::AstStatComprehensionItem(const Location& location, Ast
 
 void AstStatComprehensionItem::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         if (key)
@@ -1387,6 +1477,7 @@ AstStatContinue::AstStatContinue(const Location& location)
 
 void AstStatContinue::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -1399,6 +1490,7 @@ AstStatReturn::AstStatReturn(const Location& location, const AstArray<AstExpr*>&
 
 void AstStatReturn::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstExpr* expr : list)
@@ -1414,6 +1506,7 @@ AstStatExpr::AstStatExpr(const Location& location, AstExpr* expr)
 
 void AstStatExpr::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -1435,6 +1528,7 @@ AstStatLocal::AstStatLocal(
 
 void AstStatLocal::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
@@ -1475,6 +1569,7 @@ AstStatFor::AstStatFor(
 
 void AstStatFor::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         if (var->annotation)
@@ -1515,6 +1610,7 @@ AstStatForIn::AstStatForIn(
 
 void AstStatForIn::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstLocal* var : vars)
@@ -1539,6 +1635,7 @@ AstStatAssign::AstStatAssign(const Location& location, const AstArray<AstExpr*>&
 
 void AstStatAssign::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
@@ -1561,6 +1658,7 @@ AstStatCompoundAssign::AstStatCompoundAssign(const Location& location, AstExprBi
 
 void AstStatCompoundAssign::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         var->visit(visitor);
@@ -1579,6 +1677,7 @@ AstStatPush::AstStatPush(const Location& location, AstExpr* target, const Locati
 
 void AstStatPush::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         target->visit(visitor);
@@ -1599,6 +1698,7 @@ AstStatOkAssign::AstStatOkAssign(const Location& location, AstExpr* var, AstExpr
 
 void AstStatOkAssign::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         var->visit(visitor);
@@ -1616,6 +1716,7 @@ AstStatFunction::AstStatFunction(const Location& location, AstExpr* name, AstExp
 
 void AstStatFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         name->visit(visitor);
@@ -1644,6 +1745,7 @@ AstStatLocalFunction::AstStatLocalFunction(
 
 void AstStatLocalFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         func->visit(visitor);
 }
@@ -1679,19 +1781,11 @@ AstTypeReference* AstStatTypeAlias::destructuredReference() const
 
 void AstStatTypeAlias::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
-
-        for (AstGenericType* el : generics)
-        {
-            el->visit(visitor);
-        }
-
-        for (AstGenericTypePack* el : genericPacks)
-        {
-            el->visit(visitor);
-        }
+        visitGenerics(generics, genericPacks, visitor);
 
         type->visit(visitor);
 
@@ -1719,6 +1813,7 @@ AstStatTypeFunction::AstStatTypeFunction(
 
 void AstStatTypeFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         body->visit(visitor);
 }
@@ -1740,6 +1835,7 @@ AstStatDeclareGlobal::AstStatDeclareGlobal(
 
 void AstStatDeclareGlobal::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this) && type)
         type->visit(visitor);
 }
@@ -1802,6 +1898,7 @@ AstStatClass::AstStatClass(
 
 void AstStatClass::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     LUAU_ASSERT(FFlag::LuwuClasses);
     if (visitor->visit(this))
     {
@@ -1894,24 +1991,62 @@ void AstStatClass::visit(AstVisitor* visitor)
 
 const char* AstStatClass::declaredName() const
 {
+    return writtenName.value ? writtenName.value : memberName();
+}
+
+const char* AstStatClass::memberName() const
+{
     // only a nested class's name has a `.`, which no identifier can
     const char* dot = strrchr(name->name.value, '.');
     return dot ? dot + 1 : name->name.value;
 }
 
+const AstClassProperty* AstStatClass::tagField() const
+{
+    for (const AstClassMember& member : members)
+    {
+        const AstClassProperty* prop = member.get_if<AstClassProperty>();
+        if (prop && prop->placement == AstClassMemberPlacement::Default && !prop->inheritPattern)
+            return prop;
+    }
+
+    return nullptr;
+}
+
+bool AstStatClass::isSealed() const
+{
+    return isEnum;
+}
+
+const char* AstStatClass::kindName() const
+{
+    if (isEnum)
+        return "enum";
+    // Luwu Tags (rfcs/tags.md)
+    if (tagKind != AstTagKind::None)
+        return tagKind == AstTagKind::Class ? "tag class" : "tag";
+    return isTrait ? "trait" : "class";
+}
+
 Location AstClassNestedDeclaration::location() const
 {
     Location declaration = typeAlias ? typeAlias->location : classDecl->location;
-    Location start = qualifierLocation ? *qualifierLocation : declaration;
+    std::optional<Location> variantWord = variantLocation ? variantLocation : associatedLocation;
+    Location start = qualifierLocation ? *qualifierLocation : variantWord ? *variantWord : declaration;
     return Location(start, declaration);
+}
+
+uint8_t classPlacementBits(const AstClassNestedDeclaration& nested)
+{
+    if (!nested.inheritPattern && nested.placement == AstClassMemberPlacement::Default)
+        return AstClassInherit_Own;
+
+    return classPlacementBits(nested.placement, nested.inheritPattern, /* isField */ true);
 }
 
 bool reachesImplementingClasses(const AstClassNestedDeclaration& nested)
 {
-    if (nested.inheritPattern)
-        return (nested.inheritPattern->bits & AstClassInherit_Classes) != 0;
-
-    return nested.placement == AstClassMemberPlacement::Static || nested.placement == AstClassMemberPlacement::Shared;
+    return (classPlacementBits(nested) & AstClassInherit_Classes) != 0;
 }
 
 std::string toString(AstClassMemberVisibility visibility)
@@ -1956,6 +2091,8 @@ const char* toString(AstClassInheritWord word)
         return "objects";
     case AstClassInherit_Traits:
         return "traits";
+    case AstClassInherit_Tags:
+        return "tags";
     }
 
     return nullptr;
@@ -1984,6 +2121,40 @@ AstClassMemberPlacement classMemberPlacementIn(bool isTrait, AstClassMemberPlace
     return placement;
 }
 
+bool isInlineIntegerConstant(const AstExprConstantInteger* literal, bool negated)
+{
+    bool negatedUnsigned = negated && isUnsignedIntegerMode(IntegerMode(literal->mode));
+    return literal->parseResult != ConstantNumberParseResult::HeapInteger && !negatedUnsigned;
+}
+
+bool isConstantClassDefault(AstExpr* expr)
+{
+    while (AstExprGroup* group = expr->as<AstExprGroup>())
+        expr = group->expr;
+
+    if (expr->is<AstExprConstantNil>() || expr->is<AstExprConstantBool>() || expr->is<AstExprConstantNumber>() ||
+        expr->is<AstExprConstantString>())
+        return true;
+
+    if (AstExprConstantInteger* literal = expr->as<AstExprConstantInteger>())
+        return isInlineIntegerConstant(literal, /* negated= */ false);
+
+    // `-1` parses as a unary op over a literal. Numeric literals only: `-"5"` is coerced and `-true`
+    // raises when the code runs. Neither is a constant the class can hold.
+    if (AstExprUnary* unary = expr->as<AstExprUnary>(); unary && unary->op == AstExprUnary::Op::Minus)
+    {
+        AstExpr* operand = unary->expr;
+
+        while (AstExprGroup* group = operand->as<AstExprGroup>())
+            operand = group->expr;
+
+        AstExprConstantInteger* literal = operand->as<AstExprConstantInteger>();
+        return operand->is<AstExprConstantNumber>() || (literal && isInlineIntegerConstant(literal, /* negated= */ true));
+    }
+
+    return false;
+}
+
 bool hasSelfParameter(const AstExprFunction& fn)
 {
     return fn.args.size > 0 && fn.args.data[0]->name == "self";
@@ -1996,17 +2167,22 @@ bool hasClassParameter(const AstExprFunction& fn)
 
 AstClassMemberPlacement effectivePlacement(const AstClassMethod& method)
 {
-    if (method.placement != AstClassMemberPlacement::Default)
-        return method.placement;
+    return effectivePlacement(method.placement, method.functionName, *method.function);
+}
+
+AstClassMemberPlacement effectivePlacement(AstClassMemberPlacement placement, AstName name, const AstExprFunction& function)
+{
+    if (placement != AstClassMemberPlacement::Default)
+        return placement;
 
     // with the placement modifiers off, objects read every function of a class
     if (!FFlag::LuwuTraits)
         return AstClassMemberPlacement::Shared;
 
-    if (const ClassMemberName* special = findClassMemberName(method.functionName.value))
+    if (const ClassMemberName* special = findClassMemberName(name.value))
     {
         // the class value's own metamethod takes the class as `Self`
-        if (special->onValues && hasClassParameter(*method.function))
+        if (special->onValues && hasClassParameter(function))
             return AstClassMemberPlacement::Static;
 
         switch (special->placement)
@@ -2020,7 +2196,7 @@ AstClassMemberPlacement effectivePlacement(const AstClassMethod& method)
         }
     }
 
-    return hasSelfParameter(*method.function) ? AstClassMemberPlacement::Shared : AstClassMemberPlacement::Static;
+    return hasSelfParameter(function) ? AstClassMemberPlacement::Shared : AstClassMemberPlacement::Static;
 }
 
 uint8_t classPlacementBits(AstClassMemberPlacement placement, const AstClassInheritPattern* pattern, bool isField)
@@ -2029,6 +2205,8 @@ uint8_t classPlacementBits(AstClassMemberPlacement placement, const AstClassInhe
         return pattern->bits;
 
     const uint8_t onValue = AstClassInherit_Own | AstClassInherit_Classes;
+    // Luwu Tags (rfcs/tags.md): `shared` is `inherit(own & classes & objects & tags)`
+    const uint8_t values = AstClassInherit_Objects | (FFlag::DebugLuwuTags ? AstClassInherit_Tags : 0);
 
     switch (placement)
     {
@@ -2037,12 +2215,12 @@ uint8_t classPlacementBits(AstClassMemberPlacement placement, const AstClassInhe
     case AstClassMemberPlacement::TraitOnly:
         return AstClassInherit_Own;
     case AstClassMemberPlacement::Shared:
-        return onValue | AstClassInherit_Objects;
+        return onValue | values;
     case AstClassMemberPlacement::Default:
         break;
     }
 
-    return isField ? AstClassInherit_Objects : onValue | AstClassInherit_Objects;
+    return isField ? AstClassInherit_Objects : onValue | values;
 }
 
 uint8_t classPlacementBits(const AstClassProperty& prop)
@@ -2062,21 +2240,33 @@ bool isObjectField(const AstClassProperty& prop)
     return perObject && !prop.scopedLocation && !prop.qualifiedTrait;
 }
 
-bool isClassOnlyPlacement(AstClassMemberPlacement placement, const AstClassInheritPattern* pattern)
+bool isClassOnlyPlacement(uint8_t bits)
 {
-    // a written `Default` reads through objects whether the member is a field or a function
-    uint8_t bits = classPlacementBits(placement, pattern, /* isField */ false);
     return (bits & (AstClassInherit_Own | AstClassInherit_Classes)) != 0 && (bits & AstClassInherit_Objects) == 0;
 }
 
-bool isValueMetamethod(const AstClassMethod& method)
+uint8_t valueMetamethodBits(const AstClassMethod& method)
 {
     const ClassMemberName* special = findClassMemberName(method.functionName.value);
     if (!special || !special->onValues || method.qualifiedTrait || method.scopedLocation)
+        return 0;
+
+    const uint8_t onValue = AstClassInherit_Own | AstClassInherit_Classes;
+    bool placementWritten = method.placement != AstClassMemberPlacement::Default || method.inheritPattern;
+    if (!placementWritten)
+        return hasClassParameter(*method.function) ? onValue : 0;
+
+    return classPlacementBits(method) & onValue;
+}
+
+bool isValueMetamethod(const AstClassMethod& method, bool inTrait)
+{
+    uint8_t valueBits = valueMetamethodBits(method);
+    if (valueBits == 0 || (classPlacementBits(method) & (AstClassInherit_Objects | AstClassInherit_Traits | AstClassInherit_Tags)) != 0)
         return false;
 
-    AstClassMemberPlacement placement = effectivePlacement(method);
-    return placement == AstClassMemberPlacement::Static || placement == AstClassMemberPlacement::TraitOnly;
+    // in a class, `own` and `classes` both mean the class value
+    return !inTrait || valueBits == AstClassInherit_Own;
 }
 
 // The name and location of the name of `member`
@@ -2087,6 +2277,164 @@ static std::pair<const char*, Location> classMemberName(const AstClassMember& me
 
     const AstClassMethod* method = member.get_if<AstClassMethod>();
     return {method->functionName.value, method->nameLocation};
+}
+
+std::optional<unsigned> classNumericalFieldPosition(AstName name)
+{
+    // the largest position LOP_GETPOSITIONAL reaches is far below this; it only keeps the number from overflowing
+    constexpr unsigned kLargestReadPosition = 100000;
+
+    if (!name.value || name.value[0] < '1' || name.value[0] > '9')
+        return std::nullopt;
+
+    unsigned position = 0;
+    for (const char* c = name.value; *c; ++c)
+    {
+        if (*c < '0' || *c > '9' || position > kLargestReadPosition)
+            return std::nullopt;
+
+        position = position * 10 + unsigned(*c - '0');
+    }
+
+    return position;
+}
+
+bool classParametersWritePositions(const AstClassPrimaryConstructor& ctor)
+{
+    for (const AstClassPrimaryConstructorParamQualifiers& qualifiers : ctor.argsQualifiers)
+        if (qualifiers.positionModifier)
+            return true;
+
+    return false;
+}
+
+std::optional<unsigned> classFieldWrittenPosition(const AstClassProperty& prop)
+{
+    if (std::optional<unsigned> numerical = classNumericalFieldPosition(prop.name))
+        return numerical;
+    if (prop.positionModifier)
+        return prop.positionModifier->position;
+    return std::nullopt;
+}
+
+AstClassPositions::AstClassPositions(const AstStatClass& cls)
+{
+    auto claim = [&](std::vector<AstClassPosition>& list, unsigned position, const AstClassPosition& member)
+    {
+        if (position == 0)
+            return;
+
+        if (list.size() < position)
+            list.resize(position);
+
+        AstClassPosition& slot = list[position - 1];
+        if (slot.name.value)
+            overlaps.push_back({slot, member, position});
+        else
+            slot = member;
+    };
+
+    // a position written on a body field, or spelled by its numerical name
+    auto writtenPosition = [](const AstClassProperty& prop) -> std::optional<std::optional<unsigned>>
+    {
+        if (std::optional<unsigned> numerical = classNumericalFieldPosition(prop.name))
+            return numerical;
+        if (prop.positionModifier)
+            return prop.positionModifier->position;
+        return std::nullopt;
+    };
+
+    auto positionLocation = [](const AstClassProperty& prop)
+    {
+        return prop.positionModifier ? prop.positionModifier->location : prop.nameLocation;
+    };
+
+    // A trait's parameters become fields of the classes implementing it, which have their own constructors and positions
+    const AstClassPrimaryConstructor* ctor = cls.isTrait ? nullptr : cls.primaryConstructor;
+
+    // the object field in the body that restates a parameter
+    auto restatement = [&](AstName name) -> const AstClassProperty*
+    {
+        for (const AstClassMember& member : cls.members)
+            if (const AstClassProperty* prop = member.get_if<AstClassProperty>(); prop && prop->name == name && isObjectField(*prop))
+                return prop;
+        return nullptr;
+    };
+
+    // the parameters whose position comes from their index, claimed after every written position. A list with a
+    // `position(...)` modifier gives none.
+    std::vector<size_t> implicitParameters;
+    bool writesPositions = ctor && classParametersWritePositions(*ctor);
+
+    for (size_t i = 0; ctor && i < ctor->args.size; ++i)
+    {
+        AstLocal* param = ctor->args.data[i];
+        const AstClassProperty* restated = restatement(param->name);
+        AstClassPosition member{param->name, param->location};
+
+        std::optional<std::optional<unsigned>> written;
+        if (std::optional<unsigned> numerical = classNumericalFieldPosition(param->name))
+            written = numerical;
+        else if (i < ctor->argsQualifiers.size && ctor->argsQualifiers.data[i].positionModifier)
+        {
+            const AstClassPositionModifier& modifier = *ctor->argsQualifiers.data[i].positionModifier;
+            written = modifier.position;
+            member.location = modifier.location;
+            member.fromModifier = true;
+        }
+
+        if (restated && restated->positionModifier)
+        {
+            written = restated->positionModifier->position;
+            member.location = restated->positionModifier->location;
+            member.fromModifier = true;
+        }
+
+        if (!written && !writesPositions)
+            implicitParameters.push_back(i);
+        else if (written && *written)
+            claim(objects, **written, member);
+    }
+
+    for (const AstClassMember& member : cls.members)
+    {
+        const AstClassProperty* prop = member.get_if<AstClassProperty>();
+        if (!prop || prop->qualifiedTrait || prop->scopedLocation)
+            continue;
+
+        bool parameterField = false;
+        for (size_t i = 0; ctor && i < ctor->args.size; ++i)
+            parameterField = parameterField || (ctor->args.data[i]->name == prop->name && isObjectField(*prop));
+        if (parameterField)
+            continue;
+
+        std::optional<std::optional<unsigned>> written = writtenPosition(*prop);
+        if (!written || !*written)
+            continue;
+
+        AstClassPosition position{prop->name, positionLocation(*prop), prop->positionModifier.has_value()};
+        uint8_t bits = classPlacementBits(*prop);
+
+        // A trait's own value reads its `own` members, and its classes' values the `classes` ones and the ones it expects
+        // as their own. In a class, `own` and `classes` both mean the class value.
+        bool expected = prop->expectLocation.has_value();
+        bool onValue = cls.isTrait ? (bits & AstClassInherit_Own) && !expected : (bits & (AstClassInherit_Own | AstClassInherit_Classes)) != 0;
+        bool onClassValues = cls.isTrait && ((bits & AstClassInherit_Classes) || (expected && (bits & AstClassInherit_Own)));
+
+        if (onValue)
+            claim(values, **written, position);
+        if (onClassValues)
+            claim(classValues, **written, position);
+        if (bits & AstClassInherit_Objects)
+            claim(objects, **written, position);
+    }
+
+    for (size_t i : implicitParameters)
+    {
+        bool taken = i < objects.size() && objects[i].name.value;
+        if (!taken)
+            claim(objects, unsigned(i + 1), AstClassPosition{ctor->args.data[i]->name, ctor->args.data[i]->location});
+    }
 }
 
 AstClassMemberIndex::AstClassMemberIndex(const AstStatClass& cls)
@@ -2107,6 +2455,8 @@ AstClassMemberIndex::AstClassMemberIndex(const AstStatClass& cls)
         }
         else if (method && method->functionName == "__create" && !expected)
             definesCreate = true;
+        else if (method && method->functionName == "__wrap")
+            definesWrap = true;
 
         bool qualified = prop ? prop->qualifiedTrait != nullptr : method->qualifiedTrait != nullptr;
         if (qualified)
@@ -2209,9 +2559,11 @@ AstStatDeclareFunction::AstStatDeclareFunction(
 
 void AstStatDeclareFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
+        visitGenerics(generics, genericPacks, visitor);
 
         visitTypeList(visitor, params);
         retTypes->visit(visitor);
@@ -2281,10 +2633,20 @@ AstStatDeclareExternType::AstStatDeclareExternType(
 
 void AstStatDeclareExternType::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
+        visitGenerics(generics, genericPacks, visitor);
+
         for (const AstDeclaredExternTypeProperty& prop : props)
             prop.ty->visit(visitor);
+
+        if (indexer)
+        {
+            visitAttributes(indexer->attributes, visitor);
+            indexer->indexType->visit(visitor);
+            indexer->resultType->visit(visitor);
+        }
     }
 }
 
@@ -2299,6 +2661,7 @@ AstStatDeclareClass::AstStatDeclareClass(const Location& location, AstStatClass*
 // Only the declared class's type annotations: its functions have no bodies, and its name is not a local.
 void AstStatDeclareClass::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (!visitor->visit(this))
         return;
 
@@ -2367,6 +2730,7 @@ AstStatError::AstStatError(
 
 void AstStatError::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstNode* expression : expressions)
@@ -2400,6 +2764,7 @@ AstTypeReference::AstTypeReference(
 
 void AstTypeReference::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (const AstTypeReferenceQualifier& qualifier : qualifiers)
@@ -2412,15 +2777,11 @@ void AstTypeReference::visit(AstVisitor* visitor)
 std::string AstTypeReference::prefixKey() const
 {
     LUAU_ASSERT(prefix);
-    if (qualifiers.size == 0)
-        return prefix->value;
-
-    std::string key;
-    for (const AstTypeReferenceQualifier& qualifier : qualifiers)
+    std::string key = nestedName.value ? nestedName.value : prefix->value;
+    for (size_t i = 1; i < qualifiers.size; ++i)
     {
-        if (!key.empty())
-            key += '.';
-        key += qualifier.name.value;
+        key += '.';
+        key += qualifiers.data[i].name.value;
     }
 
     return key;
@@ -2459,6 +2820,7 @@ AstTypeTable::AstTypeTable(const Location& location, const AstArray<AstTableProp
 
 void AstTypeTable::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (const AstTableProp& prop : props)
@@ -2520,9 +2882,11 @@ AstTypeFunction::AstTypeFunction(
 
 void AstTypeFunction::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         visitAttributes(attributes, visitor);
+        visitGenerics(generics, genericPacks, visitor);
 
         visitTypeList(visitor, argTypes);
         returnTypes->visit(visitor);
@@ -2560,6 +2924,7 @@ AstTypeTypeof::AstTypeTypeof(const Location& location, AstExpr* expr)
 
 void AstTypeTypeof::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         expr->visit(visitor);
 }
@@ -2571,6 +2936,7 @@ AstTypeOptional::AstTypeOptional(const Location& location)
 
 void AstTypeOptional::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -2582,6 +2948,7 @@ AstTypeUnion::AstTypeUnion(const Location& location, const AstArray<AstType*>& t
 
 void AstTypeUnion::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstType* type : types)
@@ -2597,6 +2964,7 @@ AstTypeIntersection::AstTypeIntersection(const Location& location, const AstArra
 
 void AstTypeIntersection::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstType* type : types)
@@ -2612,6 +2980,7 @@ AstTypeSingletonBool::AstTypeSingletonBool(const Location& location, bool value)
 
 void AstTypeSingletonBool::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -2623,6 +2992,7 @@ AstTypeSingletonString::AstTypeSingletonString(const Location& location, const A
 
 void AstTypeSingletonString::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 
@@ -2634,6 +3004,7 @@ AstTypeGroup::AstTypeGroup(const Location& location, AstType* type)
 
 void AstTypeGroup::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         type->visit(visitor);
 }
@@ -2648,6 +3019,7 @@ AstTypeError::AstTypeError(const Location& location, const AstArray<AstType*>& t
 
 void AstTypeError::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstType* type : types)
@@ -2663,6 +3035,7 @@ AstTypePackExplicit::AstTypePackExplicit(const Location& location, AstTypeList t
 
 void AstTypePackExplicit::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
     {
         for (AstType* type : typeList.types)
@@ -2681,6 +3054,7 @@ AstTypePackVariadic::AstTypePackVariadic(const Location& location, AstType* vari
 
 void AstTypePackVariadic::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     if (visitor->visit(this))
         variadicType->visit(visitor);
 }
@@ -2693,6 +3067,7 @@ AstTypePackGeneric::AstTypePackGeneric(const Location& location, AstName name)
 
 void AstTypePackGeneric::visit(AstVisitor* visitor)
 {
+    AstEndVisitScope endVisit{visitor, this};
     visitor->visit(this);
 }
 

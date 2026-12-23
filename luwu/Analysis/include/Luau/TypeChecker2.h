@@ -214,6 +214,8 @@ struct TypeChecker2
     // Every use of an error-typed local, and those reported as an improper use
     std::vector<const AstExprLocal*> noTypeUses;
     DenseHashSet<const AstExprLocal*> noTypeUsesReported{nullptr};
+    // Luwu: `for animal in animals` loop variables reported as a forgotten index or key: their field errors repeat it
+    DenseHashSet<const AstLocal*> forgottenIndexLocals{nullptr};
     // Uses cast to a type (`self :: Class`): the cast gives the value a type, so they get no note
     DenseHashSet<const AstExprLocal*> noTypeUsesCast{nullptr};
     DenseHashMap<const AstLocal*, std::optional<Location>> declarationErrors{nullptr};
@@ -342,7 +344,7 @@ private:
         const Name& name,
         bool isField
     );
-    void reportMissingTraitMembers(const ExternType* classType, const MissingTraitMembers& group);
+    void reportMissingTraitMembers(const AstStatClass* stat, const ExternType* classType, const MissingTraitMembers& group);
     void visit(AstStatDeclareClass* stat);
     void visit(AstStatError* stat);
     void visit(AstExpr* expr, ValueContext context);
@@ -490,7 +492,13 @@ private:
     // Luwu (helpful subtyping errors): reports `error` for a property `tableTy` doesn't have, or a typo when it has one
     // spelled almost the same.
     bool reportDisabledLibraryMember(AstExpr* expr, const std::string& propName, const Location& location);
-    std::optional<std::string> variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope);
+    // Luwu try expressions: what a value needs around it to fit, and the sentence saying so
+    struct VariantWrapHint
+    {
+        std::string message;
+        std::vector<std::pair<std::string, std::string>> wraps;
+    };
+    std::optional<VariantWrapHint> variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope);
     void reportMissingProperty(TypeErrorData error, TypeId tableTy, const std::string& prop, const std::string& receiver, const Location& location);
     // If the named property is `private` on some user-defined class in tableTy's hierarchy, and
     // `location` falls outside of that class's own definition block, report an error.
@@ -518,7 +526,7 @@ private:
     void checkPrivateConstructorAccess(TypeId classTy, const Location& location);
     // Luwu Classes (rfcs/classes): steers `typeof(Cat)` to `class<Cat>`.
     TypeId withoutSelfParameter(TypeId fnTy);
-    void reportClassTypeofSpelling(AstTypeTypeof* ty, const std::string& className, TypeId objectTy, const char* valueKind);
+    void reportClassTypeofSpelling(AstTypeTypeof* ty, const std::string& className, TypeId objectTy, bool isTrait);
     // Luwu Classes (rfcs/classes): reports reading `__init` from a class or object; true if it did.
     bool checkConstructorReadByName(TypeId tableTy, const std::string& prop, ValueContext context, const Location& location);
     bool checkPositionalElement(AstExprIndexExpr* indexExpr);

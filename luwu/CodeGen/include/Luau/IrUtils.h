@@ -68,12 +68,15 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_NODE_NO_NEXT:
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_OBJECT_CLASS:
-    case IrCmd::CHECK_SYMBOL_CLASS:
+    case IrCmd::CHECK_TAG_CLASS:
     case IrCmd::CHECK_STORAGE:
     case IrCmd::CHECK_STORAGE_ELEMENT:
     case IrCmd::TEXT_PUSH:
     case IrCmd::CHECK_CLASS_FIELDS_CONSTRUCTIBLE:
     case IrCmd::CHECK_CLASS_ALLOCATABLE:
+    case IrCmd::CHECK_CLASS_TAG_CONSTRUCTIBLE:
+    case IrCmd::NEW_TAG_EXTRA:
+    case IrCmd::MAKE_TAG_EXTRA:
     case IrCmd::TRY_OBJECT_MEMBER_ADDR:
     case IrCmd::TRY_CLASS_MEMBER_ADDR:
     case IrCmd::TRY_OBJECT_NAMECALL_ADDR:
@@ -129,6 +132,7 @@ inline bool canInvalidateSafeEnv(IrCmd cmd)
     case IrCmd::FALLBACK_PUSH:
     case IrCmd::FALLBACK_POP:
     case IrCmd::OK_TEST:
+    case IrCmd::FALLBACK_SETPOSITIONAL:
         return true;
     default:
         break;
@@ -152,6 +156,11 @@ inline bool hasSideEffects(IrCmd cmd)
     // Luwu: from upstream's LuauCodegenCmpAnySideEffecting (0.745). A comparison can call `__eq` or `__lt`, or raise for
     // values that can't be compared, so it runs even when nothing uses its result.
     if (cmd == IrCmd::CMP_ANY)
+        return true;
+
+    // Luwu: the fallback block an instruction can jump to may raise an error. The instruction has to run even when nothing
+    // uses its result. Upstream only counts the ones without a result.
+    if (isNonTerminatingJump(cmd))
         return true;
 
     if (isPseudo(cmd))
@@ -229,11 +238,11 @@ bool anyArgumentMatch(IrInst& inst, F&& func)
 }
 
 bool isGCO(uint8_t tag);
-// Luwu Symbols (rfcs/symbols.md): whether writing a value with `tag` to a heap object needs a GC barrier. A symbol needs
+// Luwu Tags (rfcs/tags.md): whether writing a value with `tag` to a heap object needs a GC barrier. A tag needs
 // one to keep its declaration alive, even when it isn't a GC object.
 bool needsBarrier(uint8_t tag);
-// Whether a value with `tag` is a symbol; -1 is an unknown tag
-bool maybeSymbol(int tag);
+// Whether a value with `tag` is a tag; -1 is an unknown tag
+bool maybeTag(int tag);
 
 // Optional bit has to be cleared at call site, otherwise, this will return 'false' for 'userdata?'
 bool isUserdataBytecodeType(uint8_t ty);
@@ -315,10 +324,6 @@ void propagateTagsFromPredecessors(
 
 // If optional part is not ignored, types like 'number?' will fail to convert
 std::optional<uint8_t> tryGetLuauTagForBcType(uint8_t bcType, bool ignoreOptionalPart);
-
-// Luwu: from upstream's LuauCodegenExitSyncUpdate (0.742). Whether a VM exit's stores write register `reg` with a value other than
-// instruction `instIdx`, which would overwrite that instruction's value if it is restored from `reg`
-bool exitStoreClobbers(const VmExitSyncInfo& sync, uint8_t reg, uint32_t instIdx);
 
 } // namespace CodeGen
 } // namespace Luau

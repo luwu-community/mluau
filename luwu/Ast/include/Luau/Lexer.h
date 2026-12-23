@@ -7,10 +7,14 @@
 #include "Luau/DenseHash.h"
 #include "Luau/Common.h"
 
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace Luau
 {
+
+struct CompileBudget;
 
 struct Lexeme
 {
@@ -65,6 +69,14 @@ struct Lexeme
         BrokenComment,
         BrokenUnicode,
         BrokenInterpDoubleBrace,
+        // Luwu: a line pasted from elsewhere that can't be code, which the parser reports and skips (Lexer::readPastedLine).
+        // A Markdown code fence, then a git merge conflict's `<<<<<<<`, its `|||||||` or `=======`, and its `>>>>>>>`. The
+        // lexeme for `|||||||` or `=======` takes the rest of the conflict through its `>>>>>>>` and is a ConflictMarkerEnd,
+        // so only the first side is parsed.
+        PastedCodeFence,
+        ConflictMarkerStart,
+        ConflictMarker,
+        ConflictMarkerEnd,
         Error,
 
         Reserved_BEGIN,
@@ -176,6 +188,8 @@ public:
 
     void setSkipComments(bool skip);
     void setReadNames(bool read);
+    // Luwu: every token lexed spends a unit of `budget`, and copies of the lexer share it. A stop raises a ParseError.
+    void setBudget(CompileBudget* budget);
     // Luwu Unicode Identifiers (rfcs/unicode-identifiers.md): names may use XID_Start and XID_Continue characters.
     void setUnicodeNames(bool allow);
 
@@ -216,6 +230,11 @@ public:
 
     std::optional<Lexer::BraceType> peekBraceStackTop();
 
+    // Luwu: the offset of `position` in the buffer. It counts lines from the current one, so call it only for errors.
+    std::size_t offsetOf(Position position) const;
+    // Luwu: the source between two offsets, up to the end of the buffer
+    std::string_view source(std::size_t begin, std::size_t end) const;
+
 private:
     // Luwu: the lexeme `count` lexemes after the current one, for count >= 2 (lookahead() is the fast path for 1)
     Lexeme lookaheadBy(unsigned int count);
@@ -252,6 +271,10 @@ private:
     Lexeme readNumber(const Position& start, unsigned int startOffset);
 
     Lexeme readUtf8Error();
+    std::optional<Lexeme::Type> pastedLineType() const;
+    bool conflictMarkerAt(std::size_t at, char ch) const;
+    unsigned int conflictEndOffset() const;
+    bool conflictStartsBefore() const;
     Lexeme readNext();
 
     const char* buffer;
@@ -273,6 +296,46 @@ private:
     bool unicodeNames;
 
     std::vector<BraceType> braceStack;
+
+    // Luwu: the token lookahead() read and where the lexer is after it. The parser asks about the same token several times
+    // and then moves to it, and this way it's read once.
+    struct Peeked
+    {
+        Lexeme lexeme;
+        unsigned int offset;
+        unsigned int line;
+        unsigned int lineOffset;
+        // Whether comments were skipped to get to the token
+        bool skippedComments;
+        // What the token did to braceStack: -1 closed a brace, 1 opened `openedBrace` and 0 left the stack as it was
+        int braceChange;
+        BraceType openedBrace;
+    };
+
+    std::optional<Peeked> peeked;
+
+    static bool isSkippableComment(const Lexeme& lexeme)
+    {
+        return lexeme.type == Lexeme::Comment || lexeme.type == Lexeme::BlockComment;
+    }
+
+    void moveToPeeked();
+
+    CompileBudget* budget = nullptr;
+
+    // Luwu: the offset of the first `<<<<<<<` line, or bufferSize when there's none. conflictStartsBefore finds it once
+    // instead of rescanning the buffer for every `>>>>>>>` line.
+    mutable std::optional<std::size_t> firstConflictStart;
+
+    // Luwu: the last forward scan for the `>>>>>>>` that ends a conflict (conflictEndOffset). Scans from any offset in
+    // [from, stop] stop at the same line and give the same result.
+    struct ConflictEndScan
+    {
+        std::size_t from = 0;
+        std::size_t stop = 0;
+        unsigned int end = 0;
+    };
+    mutable std::optional<ConflictEndScan> lastConflictEndScan;
 };
 
 inline bool isSpace(char ch)

@@ -15,7 +15,7 @@ namespace CodeGen
 enum class IrCondition : uint8_t;
 struct IrOp;
 struct IrBuilder;
-enum class IrCmd : uint8_t;
+enum class IrCmd : uint16_t;
 
 void translateInstLoadNil(IrBuilder& build, const Instruction* pc);
 void translateInstLoadB(IrBuilder& build, const Instruction* pc, int pcpos);
@@ -50,6 +50,7 @@ void translateInstLength(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstNewTable(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstDupTable(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstGetUpval(IrBuilder& build, const Instruction* pc, int pcpos);
+void translateInstGetClosureUpval(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstSetUpval(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstCloseUpvals(IrBuilder& build, const Instruction* pc);
 IrOp translateFastCallN(
@@ -82,6 +83,8 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
 // Luwu Classes (rfcs/classes): member read at a constant offset on a proven receiver.
 void translateInstGetObjectMember(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstNewObject(IrBuilder& build, const Instruction* pc, int pcpos);
+void translateInstNewTag(IrBuilder& build, const Instruction* pc, int pcpos);
+void translateInstMakeTag(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstSetObjectMember(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstGetGlobal(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstSetGlobal(IrBuilder& build, const Instruction* pc, int pcpos);

@@ -13,7 +13,7 @@
 #include "lbuffer.h"
 #include "lbigint.h"
 #include "lclass.h"
-#include "lsymbol.h"
+#include "ltag.h"
 #include "lvector.h"
 
 #include <string.h>
@@ -141,14 +141,14 @@ LUAU_FLAGVERSION(LuauGcTraceUdata, 2)
 
 // A TValue or a table's TKey
 template<typename T>
-static void marksymbolvalue(global_State* g, const T* o);
+static void marktagvalue(global_State* g, const T* o);
 
-// Luwu Symbols (rfcs/symbols.md): a symbol isn't a GC object, but it keeps its declaration alive
+// Luwu Tags (rfcs/tags.md): a tag isn't a GC object, but it keeps its declaration alive
 #define markvalue(g, o) \
     { \
         checkconsistency(o); \
-        if (ttissymbol(o)) \
-            marksymbolvalue(g, o); \
+        if (ttistag(o)) \
+            marktagvalue(g, o); \
         else if (iscollectable(o) && iswhite(gcvalue(o))) \
             reallymarkobject(g, gcvalue(o)); \
     }
@@ -245,29 +245,33 @@ static void removeentry(LuaNode* n)
 
 static void reallymarkobject(global_State* g, GCObject* o);
 
-// Luwu Symbols (rfcs/symbols.md): keeps declaration `id` with its name and class this cycle
-static void marksymbolid(global_State* g, int id)
+// Luwu Tags (rfcs/tags.md): keeps declaration `id` with its name and class this cycle
+static void marktagid(global_State* g, int id)
 {
-    LUAU_ASSERT(unsigned(id) < unsigned(g->symbolcount));
-    uint32_t& word = g->symbolmarks[id >> 5];
+    LUAU_ASSERT(unsigned(id) < unsigned(g->tagcount));
+    uint32_t& word = g->tagmarks[id >> 5];
     uint32_t bit = 1u << (id & 31);
     if (word & bit)
         return;
 
     word |= bit;
-    const LuwuSymbolInfo& info = g->symbols[id];
+    const LuwuTagInfo& info = g->tags[id];
     LUAU_ASSERT(info.name);
     markobject(g, info.name);
     if (info.field)
         markobject(g, info.field);
     if (info.lclass)
         markobject(g, info.lclass);
+    if (info.outerclass)
+        markobject(g, info.outerclass);
+    if (info.fielddefault)
+        markobject(g, info.fielddefault);
 }
 
 template<typename T>
-static void marksymbolvalue(global_State* g, const T* o)
+static void marktagvalue(global_State* g, const T* o)
 {
-    marksymbolid(g, symbolid(o));
+    marktagid(g, tagid(o));
     if (iscollectable(o) && iswhite(gcvalue(o)))
         reallymarkobject(g, gcvalue(o));
 }
@@ -399,15 +403,15 @@ static int traversetable(global_State* g, LuaTable* h)
         }
     }
 
-    // Luwu Symbols (rfcs/symbols.md): a weak table keeps its symbols as it keeps strings, since they're values. A table
-    // with weak keys and values only needs a look when the state has symbols.
-    if (weakkey && weakvalue && g->symbolcount == 0)
+    // Luwu Tags (rfcs/tags.md): a weak table keeps its tags as it keeps strings, since they're values. A table
+    // with weak keys and values only needs a look when the state has tags.
+    if (weakkey && weakvalue && g->tagcount == 0)
         return 1;
 
     i = h->sizearray;
     while (i--)
     {
-        if (!weakvalue || ttissymbol(&h->array[i]))
+        if (!weakvalue || ttistag(&h->array[i]))
             markvalue(g, &h->array[i]);
     }
     i = sizenode(h);
@@ -420,9 +424,9 @@ static int traversetable(global_State* g, LuaTable* h)
         else
         {
             LUAU_ASSERT(!ttisnil(gkey(n)));
-            if (!weakkey || ttissymbol(gkey(n)))
+            if (!weakkey || ttistag(gkey(n)))
                 markvalue(g, gkey(n));
-            if (!weakvalue || ttissymbol(gval(n)))
+            if (!weakvalue || ttistag(gval(n)))
                 markvalue(g, gval(n));
         }
     }
@@ -463,11 +467,17 @@ static void traverseproto(global_State* g, Proto* f)
     if (f->deoptimized)
         markobject(g, f->deoptimized);
 
+    for (i = 0; i < f->sizeinlinesites; i++)
+        markobject(g, f->inlinesites[i].p);
+
     // Luwu Classes (rfcs/classes): keep the owning class alive while its method proto is alive.
     // Private-access authorization compares this pointer, and CHECKSELFCLASS's LBC_SELFCLASS_OWNER form
     // uses it as the class (its error path reads the class name).
     if (f->ownerclass)
         markobject(g, f->ownerclass);
+
+    if (f->traitorigin)
+        markobject(g, f->traitorigin);
 
     // Luwu table presizing: a site's last table is weak. cleartablesites clears the ones that died, after marking.
     if (f->sizetablesites > 0 && !f->tablesiteslisted)
@@ -504,6 +514,11 @@ static void traversestack(global_State* g, lua_State* l)
         stringmark(l->namecall);
     for (StkId o = l->stack; o < l->top; o++)
         markvalue(g, o);
+    for (CallInfo* ci = l->ci; ci > l->base_ci; --ci)
+    {
+        if ((ci->flags & LUA_CALLINFO_TAIL) && ci->tailp)
+            markobject(g, ci->tailp);
+    }
     for (UpVal* uv = l->openupval; uv; uv = uv->u.open.threadnext)
     {
         LUAU_ASSERT(upisopen(uv));
@@ -514,8 +529,8 @@ static void traversestack(global_State* g, lua_State* l)
 
 static void traverseclass(global_State* g, LuauClass* classdef)
 {
-    if (classdef->symbolid >= 0)
-        marksymbolid(g, classdef->symbolid);
+    if (classdef->tagid >= 0)
+        marktagid(g, classdef->tagid);
     markobject(g, classdef->name);
     markobject(g, classdef->memberstooffset);
     if (classdef->staticshadows)
@@ -564,6 +579,8 @@ static void traverseclass(global_State* g, LuauClass* classdef)
         markobject(g, classdef->listedneeds);
     if (classdef->outerclass)
         markobject(g, classdef->outerclass);
+    if (classdef->membername)
+        stringmark(classdef->membername);
 }
 
 static void traverseobject(global_State* g, LuauObject* object)
@@ -579,9 +596,9 @@ static void traverseobject(global_State* g, LuauObject* object)
 
     if (storage->elementclass)
         markobject(g, storage->elementclass);
-    // Luwu Symbols (rfcs/symbols.md): an empty container still needs its element type's declaration
-    if (storage->elementtag == LUAR_STORAGE_SYMBOL)
-        marksymbolid(g, storage->elementsymbol);
+    // Luwu Tags (rfcs/tags.md): an empty container still needs its element type's declaration
+    if (storage->elementtag == LUAR_STORAGE_TAG)
+        marktagid(g, storage->elementtagid);
 
     uint32_t first = storage->count < storage->capacity - storage->head ? storage->count : storage->capacity - storage->head;
     if (storage->slotshift == LUAR_SLOT_TVALUE)
@@ -713,7 +730,8 @@ static size_t propagatemark(global_State* g)
 
         return sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
                sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues + p->sizetypeinfo +
-               sizeof(LuauTryRange) * p->sizetryranges;
+               sizeof(LuauTryRange) * p->sizetryranges + sizeof(InlineSite) * p->sizeinlinesites +
+               sizeof(InlineRange) * p->sizeinlineranges;
     }
     case LUA_TCLASS:
     {
@@ -1032,33 +1050,33 @@ static void marktaggetmt(global_State* g)
     }
 }
 
-// Luwu Symbols (rfcs/symbols.md): starts the cycle's marks, keeping the declarations the embedder and builtins made
-static void marksymbols(global_State* g)
+// Luwu Tags (rfcs/tags.md): starts the cycle's marks, keeping the declarations the embedder and builtins made
+static void marktags(global_State* g)
 {
-    if (g->symbolmarks)
-        memset(g->symbolmarks, 0, (g->symbolcapacity + 31) / 32 * sizeof(uint32_t));
+    if (g->tagmarks)
+        memset(g->tagmarks, 0, (g->tagcapacity + 31) / 32 * sizeof(uint32_t));
 
-    for (int id = 0; id < g->symbolcount; id++)
+    for (int id = 0; id < g->tagcount; id++)
     {
-        if (g->symbols[id].pinned)
-            marksymbolid(g, id);
+        if (g->tags[id].pinned)
+            marktagid(g, id);
     }
 }
 
-// Luwu Symbols (rfcs/symbols.md): frees the declarations marking didn't reach. Their names and classes are white and
+// Luwu Tags (rfcs/tags.md): frees the declarations marking didn't reach. Their names and classes are white and
 // go in this sweep.
-static void freesymbols(global_State* g)
+static void freetags(global_State* g)
 {
-    for (int id = 0; id < g->symbolcount; id++)
+    for (int id = 0; id < g->tagcount; id++)
     {
-        LuwuSymbolInfo& info = g->symbols[id];
-        bool marked = (g->symbolmarks[id >> 5] >> (id & 31)) & 1;
+        LuwuTagInfo& info = g->tags[id];
+        bool marked = (g->tagmarks[id >> 5] >> (id & 31)) & 1;
         if (!info.name || marked)
             continue;
 
         LUAU_ASSERT(!info.pinned);
-        info = {NULL, NULL, NULL, false, g->symbolfree};
-        g->symbolfree = id;
+        info = {NULL, NULL, NULL, false, false, g->tagfree, NULL, NULL, NULL};
+        g->tagfree = id;
     }
 }
 
@@ -1102,7 +1120,7 @@ static void markroot(lua_State* L)
             markobject(g, g->integermodes[i]);
     }
     markerrorrecord(g);
-    marksymbols(g);
+    marktags(g);
     if (g->nativeclassids)
         markobject(g, g->nativeclassids);
     g->gc_ref_gray = 0;
@@ -1211,7 +1229,15 @@ static size_t atomic(lua_State* L)
 
     markobject(g, L); // mark running thread
     markmt(g);        // mark basic metatables (again)
+    markvalue(g, &g->tagconstruct); // Luwu Tags (rfcs/tags.md): so can the function that a call on a constructor runs
     markerrorrecord(g); // Luwu structured runtime errors: an error can be recorded after markroot
+
+    // Luwu Integers (rfcs/integers.md): an integer library opened after markroot stores its mode objects only in global_State
+    for (int i = 0; i <= IntegerMode_U64; i++)
+    {
+        if (g->integermodes[i])
+            markobject(g, g->integermodes[i]);
+    }
 
     if (FFlag::LuauUdataMetatablePinned)
         marktaggetmt(g); // mark tagged userdata metatables (again)
@@ -1221,10 +1247,17 @@ static size_t atomic(lua_State* L)
     if (FFlag::LuauDirectFieldGet)
         markudatadirectfields(g); // mark direct field dispatch tables (again)
 
-    // Luwu Native Classes (rfcs/native-classes.md): only global_State holds the registered ids, so a table lua_newclass
+    // Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): only global_State holds the registered ids, so a table lua_newclass
     // made after markroot is only marked here
     if (g->nativeclassids)
         markobject(g, g->nativeclassids);
+
+    // Luwu Builtin Classes: a library opened after markroot stores its classes only in global_State
+    for (int i = 0; i < LUWU_BUILTIN__COUNT; i++)
+    {
+        if (g->builtinclasses[i])
+            markobject(g, g->builtinclasses[i]);
+    }
 
     work += propagateall(g);
 
@@ -1283,7 +1316,7 @@ static size_t atomic(lua_State* L)
     g->gcmetrics.currcycle.atomictimeupval += recordGcDeltaTime(currts);
 #endif
 
-    freesymbols(g);
+    freetags(g);
 
     // flip current white
     g->currentwhite = cast_byte(otherwhite(g));
@@ -1677,18 +1710,25 @@ void luaC_barriertable(lua_State* L, LuaTable* t, GCObject* v)
     g->grayagain = o;
 }
 
-void luaC_barriersymbol(lua_State* L, const TValue* v)
+void luaC_barriertag(lua_State* L, const TValue* v)
 {
     global_State* g = L->global;
-    LUAU_ASSERT(ttissymbol(v));
+    LUAU_ASSERT(ttistag(v));
     if (keepinvariant(g))
-        marksymbolvalue(g, v);
+        marktagvalue(g, v);
 }
 
-void luaC_marksymbol(global_State* g, int id)
+void luaC_marktag(global_State* g, int id)
 {
     if (keepinvariant(g))
-        marksymbolid(g, id);
+        marktagid(g, id);
+}
+
+void luaC_tagbarrier(global_State* g, int id, GCObject* v)
+{
+    bool marked = (g->tagmarks[id >> 5] >> (id & 31)) & 1;
+    if (keepinvariant(g) && marked && iswhite(v))
+        reallymarkobject(g, v);
 }
 
 void luaC_barrierback(lua_State* L, GCObject* o, GCObject** gclist)

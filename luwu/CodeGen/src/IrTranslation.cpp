@@ -14,9 +14,11 @@
 #include "ltm.h"
 
 #include <iterator>
+#include <math.h>
 
 LUAU_FASTFLAG(LuwuClasses)
 LUAU_FASTFLAG(DebugLuwuIntegers)
+LUAU_FASTFLAG(DebugLuwuTags)
 
 namespace Luau
 {
@@ -1054,7 +1056,11 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
 
         // VM has special cases for exponentiation with constants
         if (tm == TM_POW && protok.value.n == 0.5)
-            result = build.inst(IrCmd::SQRT_NUM, vb);
+        {
+            // Luwu: this matches luai_numpowhalf. Upstream uses SQRT_NUM alone and differs from pow for -0 and -inf.
+            IrOp root = build.inst(IrCmd::SQRT_NUM, build.inst(IrCmd::ADD_NUM, vb, build.constDouble(0.0)));
+            result = build.inst(IrCmd::SELECT_NUM, root, build.constDouble(HUGE_VAL), vb, build.constDouble(-HUGE_VAL));
+        }
         else if (tm == TM_POW && protok.value.n == 2.0)
             result = build.inst(IrCmd::MUL_NUM, vb, vb);
         else if (tm == TM_POW && protok.value.n == 3.0)
@@ -1307,6 +1313,17 @@ void translateInstGetUpval(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), value);
 }
 
+void translateInstGetClosureUpval(IrBuilder& build, const Instruction* pc, int pcpos)
+{
+    int ra = LUAU_INSN_A(*pc);
+    int rb = LUAU_INSN_B(*pc);
+    int up = LUAU_INSN_C(*pc);
+
+    IrOp closure = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    IrOp value = build.inst(IrCmd::GET_CLOSURE_UPVALUE, closure, build.constUint(up));
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), value);
+}
+
 void translateInstSetUpval(IrBuilder& build, const Instruction* pc, int pcpos)
 {
     int ra = LUAU_INSN_A(*pc);
@@ -1355,6 +1372,19 @@ IrOp translateFastCallN(IrBuilder& build, const Instruction* pc, int pcpos, bool
     IrOp builtinArg3 = customParams ? customArg3 : build.vmReg(ra + 3);
 
     IrOp fallback = build.fallbackBlock(pcpos);
+
+    // Luwu: from upstream's LuauCodegenFastcallArgumentLiveness (0.751). The VM exit reads
+    // every argument, including those the inline builtin doesn't.
+    if (nparams > 0)
+    {
+        build.inst(IrCmd::MARK_USED, build.vmReg(arg), build.constInt(customParams ? 1 : nparams));
+
+        if (customParams && nparams >= 2 && args.kind == IrOpKind::VmReg)
+            build.inst(IrCmd::MARK_USED, args, build.constInt(1));
+
+        if (customParams && nparams >= 3 && customArg3.kind == IrOpKind::VmReg)
+            build.inst(IrCmd::MARK_USED, customArg3, build.constInt(1));
+    }
 
     // In unsafe environment, instead of retrying fastcall at 'pcpos' we side-exit directly to fallback sequence
     build.checkSafeEnv(pcpos + getOpLength(opcode));
@@ -1445,13 +1475,25 @@ void beforeInstForNPrep(IrBuilder& build, const Instruction* pc, int pcpos)
     int ra = LUAU_INSN_A(*pc);
 
     IrOp stepK = getLoopStepK(build, ra);
-    build.numericLoopStack.push_back({stepK, pcpos + 1});
+    build.numericLoopStack.push_back({stepK, pcpos + 1, ra});
+}
+
+// Finds the numericLoopStack entry that the FORNPREP of this loop pushed. It is the last entry with the same register because nested loops
+// use different registers. Entries above it belong to loops that never repeat: runtime inlining removed the FORNLOOP that pops such an entry.
+static size_t findLoopInfo(IrBuilder& build, int ra)
+{
+    size_t i = build.numericLoopStack.size();
+
+    while (i > 0 && build.numericLoopStack[i - 1].ra != ra)
+        i--;
+
+    CODEGEN_ASSERT(i > 0);
+    return i - 1;
 }
 
 void afterInstForNLoop(IrBuilder& build, const Instruction* pc)
 {
-    CODEGEN_ASSERT(!build.numericLoopStack.empty());
-    build.numericLoopStack.pop_back();
+    build.numericLoopStack.resize(findLoopInfo(build, LUAU_INSN_A(*pc)));
 }
 
 void translateInstForNPrep(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -1514,8 +1556,7 @@ void translateInstForNLoop(IrBuilder& build, const Instruction* pc, int pcpos)
     IrOp loopRepeat = build.blockAtInst(repeatJumpTarget);
     IrOp loopExit = build.blockAtInst(pcpos + getOpLength(LuauOpcode(LUAU_INSN_OP(*pc))));
 
-    CODEGEN_ASSERT(!build.numericLoopStack.empty());
-    IrBuilder::LoopInfo loopInfo = build.numericLoopStack.back();
+    IrBuilder::LoopInfo loopInfo = build.numericLoopStack[findLoopInfo(build, ra)];
 
     // normally, the interrupt is placed at the beginning of the loop body by FORNPREP translation
     // however, there are rare cases where FORNLOOP might not jump directly to the first loop instruction
@@ -2419,6 +2460,46 @@ void translateInstNewObject(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::JUMP, next);
 }
 
+// Luwu Tags (rfcs/tags.md): LOP_NEWTAG. The tag is the payload's value with the class's id and the payload's tag in
+// `extra` (luaY_settag), built in a vector register and stored whole. Nothing is allocated. A class whose construction
+// is refused here, a nil payload (the field's default) and a payload that's boxed exit to the VM, which handles them.
+void translateInstNewTag(IrBuilder& build, const Instruction* pc, int pcpos)
+{
+    int ra = LUAU_INSN_A(*pc);
+    int rb = LUAU_INSN_B(*pc);
+    int rc = LUAU_INSN_C(*pc);
+    IrOp exit = build.vmExit(pcpos);
+
+    IrOp classPtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    build.inst(IrCmd::CHECK_CLASS_TAG_CONSTRUCTIBLE, classPtr, exit);
+
+    IrOp payloadTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(rc));
+    IrOp payloadExtra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(rc));
+    IrOp extra = build.inst(IrCmd::NEW_TAG_EXTRA, classPtr, payloadTag, payloadExtra, exit);
+
+    IrOp payload = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(rc));
+    IrOp tagValue = build.inst(IrCmd::TAG_TVALUE, payload, extra, payloadTag);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), tagValue);
+}
+
+// Luwu Tags (rfcs/tags.md): LOP_MAKETAG. It's translateInstNewTag with the id from the constructor. Only a payload
+// that's boxed exits to the VM.
+void translateInstMakeTag(IrBuilder& build, const Instruction* pc, int pcpos)
+{
+    int ra = LUAU_INSN_A(*pc);
+    int rb = LUAU_INSN_B(*pc);
+    int rc = LUAU_INSN_C(*pc);
+
+    IrOp constructorExtra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(rb));
+    IrOp payloadTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(rc));
+    IrOp payloadExtra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(rc));
+    IrOp extra = build.inst(IrCmd::MAKE_TAG_EXTRA, constructorExtra, payloadTag, payloadExtra, build.vmExit(pcpos));
+
+    IrOp payload = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(rc));
+    IrOp tagValue = build.inst(IrCmd::TAG_TVALUE, payload, extra, payloadTag);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), tagValue);
+}
+
 // The write counterpart. It writes a `const` member only to initialize an object the code just allocated (see
 // LOP_SETOBJECTMEMBER), so there is no authorization here either.
 void translateInstSetObjectMember(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -2585,7 +2666,8 @@ void translateInstConcat(IrBuilder& build, const Instruction* pc, int pcpos)
     // Guards jump to the generic path. As a fallback block it starts with the tags known where the guard failed, while
     // an internal block would start with the tags known after the inline append.
     IrOp generic = build.fallbackBlock(pcpos);
-    IrOp done = build.block(IrBlockKind::Internal);
+    // the next instruction's block: when that instruction is a jump target, the builder begins the same block there
+    IrOp done = build.blockAtInst(pcpos + 1);
     build.loadAndCheckTag(build.vmReg(rb), LUA_TOBJECT, generic);
     IrOp object = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
     build.inst(IrCmd::CHECK_STORAGE, object, build.constInt(LUAR_STORAGE_TEXT), generic);
@@ -3123,14 +3205,18 @@ bool translateInstNamecall(IrBuilder& build, const Instruction* pc, int pcpos)
 
     BytecodeTypes bcTypes = build.function.getBytecodeTypesAt(pcpos);
 
+    // Host hooks replace the method lookup and its call together. After runtime inlining a CMPPROTO guard sits between the two.
+    LuauOpcode nextOp = LuauOpcode(LUAU_INSN_OP(pc[2]));
+    bool isCallNext = nextOp == LOP_CALL || nextOp == LOP_CALLFB || nextOp == LOP_TAILCALL;
+    CODEGEN_ASSERT(isCallNext || nextOp == LOP_CMPPROTO);
+
     if (bcTypes.a == LBC_TYPE_VECTOR)
     {
         build.loadAndCheckTag(build.vmReg(rb), LUA_TVECTOR, build.vmExit(pcpos));
 
-        if (build.hostHooks.vectorNamecall)
+        if (build.hostHooks.vectorNamecall && isCallNext)
         {
             Instruction call = pc[2];
-            CODEGEN_ASSERT(LUAU_INSN_OP(call) == LOP_CALLFB || LUAU_INSN_OP(call) == LOP_CALL || LUAU_INSN_OP(call) == LOP_TAILCALL);
 
             int callra = LUAU_INSN_A(call);
             int nparams = LUAU_INSN_B(call) - 1;
@@ -3151,10 +3237,9 @@ bool translateInstNamecall(IrBuilder& build, const Instruction* pc, int pcpos)
     {
         build.loadAndCheckTag(build.vmReg(rb), LUA_TUSERDATA, build.vmExit(pcpos));
 
-        if (build.hostHooks.userdataNamecall)
+        if (build.hostHooks.userdataNamecall && isCallNext)
         {
             Instruction call = pc[2];
-            CODEGEN_ASSERT(LUAU_INSN_OP(call) == LOP_CALLFB || LUAU_INSN_OP(call) == LOP_CALL || LUAU_INSN_OP(call) == LOP_TAILCALL);
 
             int callra = LUAU_INSN_A(call);
             int nparams = LUAU_INSN_B(call) - 1;
@@ -3216,10 +3301,9 @@ bool translateInstNamecall(IrBuilder& build, const Instruction* pc, int pcpos)
     StorageMethodInfo storageMethod;
     bool invokesFastMethod = false;
     bool appendsText = false;
-    // A FASTCALL's fallback needs the CALL it translates
-    if (objectSpeculation && !build.activeFastcallFallback)
+    // A FASTCALL's fallback needs the CALL it translates. After runtime inlining a CMPPROTO guard may come before the CALL.
+    if (objectSpeculation && isCallNext && !build.activeFastcallFallback)
     {
-        CODEGEN_ASSERT(LUAU_INSN_OP(call) == LOP_CALLFB || LUAU_INSN_OP(call) == LOP_CALL);
         const TString* name = tsvalue(&build.function.proto->k[aux]);
         StorageMethodInfo candidate = storageMethodOf(name);
         // The call passes `self` and the arguments, and may take any number of results
@@ -3363,7 +3447,10 @@ bool translateInstNamecall(IrBuilder& build, const Instruction* pc, int pcpos)
     build.function.blockOp(next).startpc = uint32_t(callpc);
     build.inst(IrCmd::INTERRUPT, build.constUint(callpc));
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(callpc + getOpLength(LuauOpcode(LUAU_INSN_OP(call)))));
-    build.inst(IrCmd::CALL, build.vmReg(LUAU_INSN_A(call)), build.constInt(LUAU_INSN_B(call) - 1), build.constInt(LUAU_INSN_C(call) - 1));
+    if (LUAU_INSN_OP(call) == LOP_TAILCALL)
+        build.inst(IrCmd::TAILCALL, build.vmReg(LUAU_INSN_A(call)), build.constInt(LUAU_INSN_B(call) - 1));
+    else
+        build.inst(IrCmd::CALL, build.vmReg(LUAU_INSN_A(call)), build.constInt(LUAU_INSN_B(call) - 1), build.constInt(LUAU_INSN_C(call) - 1));
     build.inst(IrCmd::JUMP, afterCall);
 
     // The next instruction goes in the block after the call
@@ -3502,6 +3589,14 @@ void translateInstJumpXType(IrBuilder& build, const Instruction* pc, int pcpos)
         build.beginBlock(notFullUserdata);
         build.inst(IrCmd::JUMP_EQ_TAG, loaded, build.constTag(LUA_TLIGHTUSERDATA), matched, unmatched);
     }
+    else if (type == LBC_TYPE_INTEGER)
+    {
+        // Luwu Integers (rfcs/integers.md): a bigint has a tag of its own, and `is integer` matches it too (ttisinteger)
+        IrOp notInline = build.block(IrBlockKind::Internal);
+        build.inst(IrCmd::JUMP_EQ_TAG, loaded, build.constTag(LUA_TINTEGER), matched, notInline);
+        build.beginBlock(notInline);
+        build.inst(IrCmd::JUMP_EQ_TAG, loaded, build.constTag(LUA_THEAPINTEGER), matched, unmatched);
+    }
     else
     {
         build.inst(IrCmd::JUMP_EQ_TAG, loaded, build.constTag(*tag), matched, unmatched);
@@ -3510,6 +3605,49 @@ void translateInstJumpXType(IrBuilder& build, const Instruction* pc, int pcpos)
     // Fallthrough in original bytecode is implicit, so we start next internal block here
     if (build.isInternalBlock(next))
         build.beginBlock(next);
+}
+
+// Luwu Tags (rfcs/tags.md): `Some` of `tag Some(value: T)` in `x is Some` matches the tags with its id in `extra`.
+// The active block after this one handles every other operand.
+static void translateConstructorMatch(IrBuilder& build, int ra, int rb, IrOp matched, IrOp unmatched)
+{
+    IrOp tagOperand = build.block(IrBlockKind::Internal);
+    IrOp constructor = build.block(IrBlockKind::Internal);
+    IrOp notPlainTag = build.block(IrBlockKind::Internal);
+    IrOp tagValue = build.block(IrBlockKind::Internal);
+    IrOp sameId = build.block(IrBlockKind::Internal);
+    IrOp otherOperand = build.block(IrBlockKind::Internal);
+
+    IrOp operandTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(rb));
+    build.inst(IrCmd::JUMP_EQ_TAG, operandTag, build.constTag(LUA_TTAG), tagOperand, otherOperand);
+
+    build.beginBlock(tagOperand);
+    IrOp operandExtra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(rb));
+    IrOp payloadCode = build.inst(IrCmd::BITAND_UINT, operandExtra, build.constInt((1 << LUAY_TAG_BITS) - 1));
+    build.inst(
+        IrCmd::JUMP_CMP_INT, payloadCode, build.constInt(LUAY_PAYLOAD_CONSTRUCTOR), build.cond(IrCondition::Equal), constructor, otherOperand
+    );
+
+    build.beginBlock(constructor);
+    IrOp valueTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
+    build.inst(IrCmd::JUMP_EQ_TAG, valueTag, build.constTag(LUA_TTAG), tagValue, notPlainTag);
+
+    build.beginBlock(notPlainTag);
+    IrOp valueTagAgain = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
+    build.inst(IrCmd::JUMP_EQ_TAG, valueTagAgain, build.constTag(LUA_TGCTAG), tagValue, unmatched);
+
+    build.beginBlock(tagValue);
+    IrOp difference = build.inst(IrCmd::BITXOR_UINT, build.inst(IrCmd::LOAD_EXTRA, build.vmReg(ra)), build.inst(IrCmd::LOAD_EXTRA, build.vmReg(rb)));
+    IrOp idDifference = build.inst(IrCmd::BITRSHIFT_UINT, difference, build.constInt(LUAY_ID_SHIFT));
+    build.inst(IrCmd::JUMP_CMP_INT, idDifference, build.constInt(0), build.cond(IrCondition::Equal), sameId, unmatched);
+
+    // the constructor isn't one of the tags it makes
+    build.beginBlock(sameId);
+    IrOp valueExtra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(ra));
+    IrOp valueCode = build.inst(IrCmd::BITAND_UINT, valueExtra, build.constInt((1 << LUAY_TAG_BITS) - 1));
+    build.inst(IrCmd::JUMP_CMP_INT, valueCode, build.constInt(LUAY_PAYLOAD_CONSTRUCTOR), build.cond(IrCondition::Equal), unmatched, matched);
+
+    build.beginBlock(otherOperand);
 }
 
 void translateInstJumpXMatch(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -3536,16 +3674,19 @@ void translateInstJumpXMatch(IrBuilder& build, const Instruction* pc, int pcpos)
     build.beginBlock(isClass);
     IrOp valueTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
 
-    // Luwu Symbols (rfcs/symbols.md): CLASS_ISINSTANCE reads an object's class, so a symbol is tested by the interpreter
-    build.exitIfSymbolTag(valueTag, pcpos);
+    // Luwu Tags (rfcs/tags.md): CLASS_ISINSTANCE reads an object's class, so a tag is tested by the interpreter
+    build.exitIfTagValue(valueTag, pcpos);
 
     IrOp valuePtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra));
     IrOp classPtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
     IrOp isInstance = build.inst(IrCmd::CLASS_ISINSTANCE, valueTag, valuePtr, classPtr);
     build.inst(IrCmd::JUMP_CMP_INT, isInstance, build.constInt(1), build.cond(IrCondition::Equal), matched, unmatched);
 
-    // values of different types are never equal, except an integer and its mode (below)
     build.beginBlock(compare);
+    if (FFlag::DebugLuwuTags)
+        translateConstructorMatch(build, ra, rb, matched, unmatched);
+
+    // values of different types are never equal, except an integer and its mode (below)
     IrOp sameType = build.block(IrBlockKind::Internal);
     IrOp differentTypes = build.block(IrBlockKind::Internal);
     IrOp tagA = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
@@ -3613,8 +3754,8 @@ void translateInstJumpXIsa(IrBuilder& build, const Instruction* pc, int pcpos)
 
     IrOp valueTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
 
-    // Luwu Symbols (rfcs/symbols.md): CLASS_ISINSTANCE reads an object's class, so a symbol is tested by the interpreter
-    build.exitIfSymbolTag(valueTag, pcpos);
+    // Luwu Tags (rfcs/tags.md): CLASS_ISINSTANCE reads an object's class, so a tag is tested by the interpreter
+    build.exitIfTagValue(valueTag, pcpos);
 
     IrOp valuePtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra));
     IrOp classPtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(classReg));
@@ -3644,18 +3785,18 @@ void translateInstCheckSelfClass(IrBuilder& build, const Instruction* pc, int pc
     // Luwu Traits (rfcs/classes/traits.md): a class method's `Self` is the class itself
     bool classMethod = LUAU_INSN_C(*pc) == LBC_SELFCLASS_CLASSMETHOD;
 
-    // Luwu Symbols (rfcs/symbols.md): a symbol class's method checks its `self` is a symbol of the class. An object of the
+    // Luwu Tags (rfcs/tags.md): a tag class's method checks its `self` is a tag of the class. An object of the
     // class, which only its `__init` sees, leaves for the interpreter.
-    if (LUAU_INSN_C(*pc) & LBC_SELFCLASS_SYMBOL)
+    if (LUAU_INSN_C(*pc) & LBC_SELFCLASS_TAG)
     {
         IrOp selfTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(selfReg));
         IrOp check = build.block(IrBlockKind::Internal);
         IrOp notPlain = build.block(IrBlockKind::Internal);
         IrOp mismatch = build.fallbackBlock(pcpos);
 
-        build.inst(IrCmd::JUMP_EQ_TAG, selfTag, build.constTag(LUA_TSYMBOL), check, notPlain);
+        build.inst(IrCmd::JUMP_EQ_TAG, selfTag, build.constTag(LUA_TTAG), check, notPlain);
         build.beginBlock(notPlain);
-        build.inst(IrCmd::JUMP_EQ_TAG, selfTag, build.constTag(LUA_TGCSYMBOL), check, mismatch);
+        build.inst(IrCmd::JUMP_EQ_TAG, selfTag, build.constTag(LUA_TGCTAG), check, mismatch);
 
         build.beginBlock(mismatch);
         build.inst(IrCmd::JUMP, fail);
@@ -3664,7 +3805,7 @@ void translateInstCheckSelfClass(IrBuilder& build, const Instruction* pc, int pc
         IrOp classPtr = classReg == LBC_SELFCLASS_OWNER ? build.inst(IrCmd::LOAD_OWNER_CLASS)
                                                         : build.inst(IrCmd::LOAD_POINTER, build.vmReg(classReg));
         IrOp extra = build.inst(IrCmd::LOAD_EXTRA, build.vmReg(selfReg));
-        build.inst(IrCmd::CHECK_SYMBOL_CLASS, extra, classPtr, fail);
+        build.inst(IrCmd::CHECK_TAG_CLASS, extra, classPtr, fail);
         return;
     }
 

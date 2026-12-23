@@ -44,6 +44,12 @@ inline uint64_t mul128(uint64_t x, uint64_t y, uint64_t* hi)
 #define luai_numle(a, b) ((a) <= (b))
 #define luai_inteq(a, b) ((a) == (b))
 
+// Luwu: pow(a, 0.5) computed with the faster sqrt. The two differ for -0 (pow gives +0) and -inf (pow gives inf).
+inline double luai_numpowhalf(double a)
+{
+    return a == -HUGE_VAL ? HUGE_VAL : sqrt(a + 0.0);
+}
+
 inline bool luai_veceq(const float* a, const float* b)
 {
 #if LUA_VECTOR_SIZE == 4
@@ -116,6 +122,20 @@ inline double luai_numidiv(double a, double b)
 }
 LUAU_FASTMATH_END
 
+// Luwu Math Extensions (rfcs/math-extensions.md): the gap between v and the next value away from zero. Zero gives the
+// smallest subnormal, an infinity gives infinity and NaN gives NaN.
+inline float luai_ulpf(float v)
+{
+    float a = fabsf(v);
+    return isfinite(a) ? nextafterf(a, HUGE_VALF) - a : a;
+}
+
+inline double luai_ulpd(double v)
+{
+    double a = fabs(v);
+    return isfinite(a) ? nextafter(a, HUGE_VAL) - a : a;
+}
+
 inline float luai_lerpf(float a, float b, float t)
 {
     return (t == 1.0f) ? b : a + (b - a) * t;
@@ -157,6 +177,7 @@ inline uint64_t luai_num2uint64(double d)
 #define luai_sign condvectordouble(luai_signd, luai_signf)
 #define luai_clamp condvectordouble(luai_clampd, luai_clampf)
 #define luai_lerp condvectordouble(luai_lerpd, luai_lerpf)
+#define luai_ulp condvectordouble(luai_ulpd, luai_ulpf)
 
 // On MSVC in 32-bit, double to unsigned cast compiles into a call to __dtoui3, so we invoke x87->int64 conversion path manually
 #if defined(_MSC_VER) && defined(_M_IX86)

@@ -12,7 +12,7 @@
 #include "linteger.h"
 #include "lobject.h"
 #include "lstate.h"
-#include "lsymbol.h"
+#include "ltag.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "ltm.h"
@@ -236,13 +236,13 @@ static l_noret raiseoutofrange(
     raisevariant(L, LUWU_BUILTIN_ERR_OUTOFRANGE, functionname, argument, &given, label, own, 2);
 }
 
-// Raises `Error.UnexpectedType`: `argument` is `value`, which isn't `expected`, a type's name ("string", "'Point'
+// Raises `Error.InvalidType`: `argument` is `value`, which isn't `expected`, a type's name ("string", "'Point'
 // object"). A container is named with what it holds.
-static l_noret raiseunexpectedtype(lua_State* L, const char* functionname, const char* argument, const TValue* value, const char* expected)
+static l_noret raiseinvalidtype(lua_State* L, const char* functionname, const char* argument, const TValue* value, const char* expected)
 {
     TValue own[1];
     setsvalue(L, &own[0], luaS_new(L, expected));
-    raisevariant(L, LUWU_BUILTIN_ERR_UNEXPECTEDTYPE, functionname, argument, value, NULL, own, 1);
+    raisevariant(L, LUWU_BUILTIN_ERR_INVALIDTYPE, functionname, argument, value, NULL, own, 1);
 }
 
 // Raises `Error.InvalidArgument`: `argument` isn't `expected` ("not nil"), for `reason` when there's one ("a nil key")
@@ -307,9 +307,10 @@ static uint32_t checkposition(lua_State* L, int idx, uint32_t last)
 // Vec and VecDeque hold one type of value: the first value one gets fixes it, and a value of any other type raises.
 // nil never goes in. A type is a primitive type, an object's class, or a builtin enum.
 //
-// Luwu try expressions: builtin enums are types whose values come from several variants, classes or primitives: an
-// option is a `Some` object or `none`, a result an `Ok` or an `Err` object. A container of an enum takes all of its
-// variants. Enums aren't user facing yet.
+// Luwu try expressions: a builtin enum is a type whose values come from several classes or primitives. An option is a
+// tag made by `Some`, or `none`. A result is a tag made by `Ok` or an object made by `Err`. When the first value put in
+// a container belongs to an enum, you can add values of the enum's other variants too. User code can't declare a
+// builtin enum.
 
 enum BuiltinEnum
 {
@@ -326,7 +327,7 @@ static BuiltinEnum enumof(lua_State* L, const TValue* value)
     if (ttissymnone(value))
         return ENUM_OPTION;
 
-    // Luwu Symbols (rfcs/symbols.md): a `Some` or `Ok` may be a symbol
+    // Luwu Tags (rfcs/tags.md): a `Some` or `Ok` may be a tag
     const LuauClass* classdef = luaY_instanceclass(L->global, value);
     if (!classdef)
         return NOT_AN_ENUM;
@@ -347,10 +348,10 @@ static bool isofclass(const LuauObject* object, const LuauClass* elementclass)
 
 // Fixes the element type of `storage` to the type of `value`: its builtin enum, its class, or its type tag. Luwu
 // Integers (rfcs/integers.md): an integer's type is its mode, kept in `elementenum`, so an inline integer and a bigint
-// are one type. Luwu Symbols (rfcs/symbols.md): a symbol's type is its declaration, whatever its payload.
+// are one type. Luwu Tags (rfcs/tags.md): a tag's type is its declaration, whatever its payload.
 static void setelementtype(lua_State* L, LuauStorage* storage, const TValue* value)
 {
-    storage->elementsymbol = -1;
+    storage->elementtagid = -1;
     if (ttisinteger(value))
     {
         storage->elementtag = LUAR_STORAGE_INTEGER;
@@ -360,12 +361,12 @@ static void setelementtype(lua_State* L, LuauStorage* storage, const TValue* val
     }
 
     BuiltinEnum builtinenum = enumof(L, value);
-    if (builtinenum == NOT_AN_ENUM && ttissymbol(value))
+    if (builtinenum == NOT_AN_ENUM && ttistag(value))
     {
-        storage->elementtag = LUAR_STORAGE_SYMBOL;
+        storage->elementtag = LUAR_STORAGE_TAG;
         storage->elementenum = 0;
         storage->elementclass = NULL;
-        storage->elementsymbol = symbolid(value);
+        storage->elementtagid = tagid(value);
         return;
     }
 
@@ -374,18 +375,18 @@ static void setelementtype(lua_State* L, LuauStorage* storage, const TValue* val
     storage->elementclass = builtinenum == NOT_AN_ENUM && ttisobject(value) ? objectvalue(value)->lclass : NULL;
 }
 
-// Luwu try expressions: the values `types.option` and `types.result` give, by BuiltinEnum
+// Luwu try expressions: the keys of `types.option` and `types.result` (luaTY_addtype), by BuiltinEnum
 static const char kEnumTypes[3] = {};
 
 // The value the `types` library gives a primitive type, which `v.type` gives for a container of that type
-static void setprimitivetype(TValue* out, lua_Type tag)
+static void setprimitivetype(lua_State* L, TValue* out, lua_Type tag)
 {
-    setpvalue(out, const_cast<void*>(luaTY_primitivetype(tag)), 0);
+    luaTY_settype(L, out, luaTY_primitivetype(tag));
 }
 
-static void setenumtype(TValue* out, BuiltinEnum builtinenum)
+static void setenumtype(lua_State* L, TValue* out, BuiltinEnum builtinenum)
 {
-    setpvalue(out, const_cast<char*>(&kEnumTypes[builtinenum]), 0);
+    luaTY_settype(L, out, &kEnumTypes[builtinenum]);
 }
 
 // The element type of `storage` as `v.type` gives it: the class of its objects, or the value in `types` of its
@@ -398,11 +399,11 @@ static void elementtypeof(lua_State* L, const LuauStorage* storage, TValue* out)
         setclassvalue(L, out, storage->elementclass);
         break;
     case LUAR_STORAGE_ENUM:
-        setenumtype(out, BuiltinEnum(storage->elementenum));
+        setenumtype(L, out, BuiltinEnum(storage->elementenum));
         break;
-    case LUAR_STORAGE_SYMBOL:
-        // Luwu Symbols (rfcs/symbols.md): the symbol class, or the bodyless symbol itself
-        luaY_declaration(L, storage->elementsymbol, out);
+    case LUAR_STORAGE_TAG:
+        // Luwu Tags (rfcs/tags.md): the tag class, or the bodyless tag itself
+        luaY_declaration(L, storage->elementtagid, out);
         break;
     case LUAR_STORAGE_INTEGER:
         // Luwu Integers (rfcs/integers.md): the element mode's `integer.Mode` object, which needs the library open
@@ -417,7 +418,7 @@ static void elementtypeof(lua_State* L, const LuauStorage* storage, TValue* out)
         break;
     default:
         LUAU_ASSERT(storage->elementtag < LUA_T_COUNT);
-        setprimitivetype(out, lua_Type(storage->elementtag));
+        setprimitivetype(L, out, lua_Type(storage->elementtag));
         break;
     }
 }
@@ -431,8 +432,8 @@ static bool hastype(lua_State* L, const LuauStorage* storage, const TValue* valu
         return enumof(L, value) == BuiltinEnum(storage->elementenum);
     if (storage->elementtag == LUAR_STORAGE_INTEGER)
         return ttisinteger(value) && integermode(value) == storage->elementenum;
-    if (storage->elementtag == LUAR_STORAGE_SYMBOL)
-        return ttissymbol(value) && symbolid(value) == storage->elementsymbol;
+    if (storage->elementtag == LUAR_STORAGE_TAG)
+        return ttistag(value) && tagid(value) == storage->elementtagid;
     return ttype(value) == storage->elementtag && (storage->elementtag != LUA_TOBJECT || isofclass(objectvalue(value), storage->elementclass));
 }
 
@@ -498,12 +499,12 @@ static void addelementtype(luaL_Strbuf* b, const LuauStorage* storage, bool plur
         return;
     }
 
-    // Luwu Symbols (rfcs/symbols.md): "'Wins' symbol" or "'Wins' symbols"
-    if (storage->elementtag == LUAR_STORAGE_SYMBOL)
+    // Luwu Tags (rfcs/tags.md): "'Wins' tag" or "'Wins' tags"
+    if (storage->elementtag == LUAR_STORAGE_TAG)
     {
         luaL_addchar(b, '\'');
-        luaL_addstring(b, getstr(luaY_info(b->L->global, storage->elementsymbol)->name));
-        luaL_addstring(b, "' symbol");
+        luaL_addstring(b, getstr(luaY_info(b->L->global, storage->elementtagid)->name));
+        luaL_addstring(b, "' tag");
         luaL_addstring(b, s);
         return;
     }
@@ -575,11 +576,11 @@ void luaR_addvaluetype(luaL_Strbuf* b, const TValue* value)
         snprintf(name, sizeof(name), "'%s' object", getstr(objectvalue(value)->lclass->name));
         luaR_addarticle(b, name);
     }
-    // Luwu Symbols (rfcs/symbols.md): "an 'Ok' symbol"
-    else if (ttissymbol(value))
+    // Luwu Tags (rfcs/tags.md): "an 'Ok' tag"
+    else if (ttistag(value))
     {
         char name[128];
-        snprintf(name, sizeof(name), "'%s' symbol", getstr(luaY_info(b->L->global, symbolid(value))->name));
+        snprintf(name, sizeof(name), "'%s' tag", getstr(luaY_info(b->L->global, tagid(value))->name));
         luaR_addarticle(b, name);
     }
     else
@@ -613,7 +614,7 @@ static void checkelementnamed(lua_State* L, const LuauStorage* storage, const TV
     luaL_buffinit(L, &b);
     addelementtype(&b, storage, false);
     luaL_pushresult(&b);
-    raiseunexpectedtype(L, functionname, argument, &given, lua_tostring(L, -1));
+    raiseinvalidtype(L, functionname, argument, &given, lua_tostring(L, -1));
 }
 
 // Checks `value` can go in `container`, whose block is `storage`
@@ -627,20 +628,24 @@ static void checkelement(lua_State* L, LuauObject* container, const LuauStorage*
     checkelementnamed(L, storage, value, functionname, "value");
 }
 
-// `__tostring`: the call that builds an equal container, `Vec(1, 2)`, or `Vec()` when it's empty. `get` reads an
-// entry by position. An entry's `__tostring` can remove the entries after it, which then print as nil.
-static int containertostring(lua_State* L, LuauObject* container, uint32_t count, lua_CFunction get)
+// The registry table of the containers whose `__tostring` is running (containertostring)
+static const char* const kPrintingContainers = "collections.printing";
+
+// containertostring's text, run protected: 1 is the container, 2 the function reading an entry by position, 3 the count
+static int containertostringentries(lua_State* L)
 {
-    const char* name = getstr(container->lclass->name);
+    LuauObject* container = objectvalue(luaA_toobject(L, 1));
+    uint32_t count = uint32_t(lua_tonumber(L, 3));
+
     luaL_Strbuf b;
     luaL_buffinit(L, &b);
-    luaL_addstring(&b, name);
+    luaL_addstring(&b, getstr(container->lclass->name));
     luaL_addchar(&b, '(');
     for (uint32_t i = 1; i <= count; i++)
     {
         if (i > 1)
             luaL_addstring(&b, ", ");
-        lua_pushcfunction(L, get, "get");
+        lua_pushvalue(L, 2);
         lua_pushvalue(L, 1);
         lua_pushnumber(L, i);
         lua_call(L, 2, 1);
@@ -648,6 +653,49 @@ static int containertostring(lua_State* L, LuauObject* container, uint32_t count
     }
     luaL_addchar(&b, ')');
     luaL_pushresult(&b);
+    return 1;
+}
+
+// `__tostring`: the call that builds an equal container, `Vec(1, 2)`, or `Vec()` when it's empty. `get` reads an
+// entry by position. An entry's `__tostring` can remove the entries after it, which then print as nil. A container
+// that contains itself, directly or through others, prints as `Vec(...)` where it's already being printed.
+static int containertostring(lua_State* L, LuauObject* container, uint32_t count, lua_CFunction get)
+{
+    lua_settop(L, 1);
+    if (lua_rawgetfield(L, LUA_REGISTRYINDEX, kPrintingContainers) == LUA_TNIL)
+    {
+        lua_pop(L, 1);
+        lua_createtable(L, 0, 1);
+        lua_pushvalue(L, -1);
+        lua_rawsetfield(L, LUA_REGISTRYINDEX, kPrintingContainers);
+    }
+
+    lua_pushvalue(L, 1);
+    bool printing = lua_rawget(L, 2) != LUA_TNIL;
+    lua_pop(L, 1);
+    if (printing)
+    {
+        lua_pushfstring(L, "%s(...)", getstr(container->lclass->name));
+        return 1;
+    }
+
+    lua_pushvalue(L, 1);
+    lua_pushboolean(L, true);
+    lua_rawset(L, 2);
+
+    lua_pushcfunction(L, containertostringentries, "__tostring");
+    lua_pushvalue(L, 1);
+    lua_pushcfunction(L, get, "get");
+    lua_pushnumber(L, count);
+    int status = lua_pcall(L, 3, 1, 0);
+
+    // the mark goes either way, so an entry that raised doesn't leave the container printing as `Vec(...)`
+    lua_pushvalue(L, 1);
+    lua_pushnil(L);
+    lua_rawset(L, 2);
+
+    if (status != LUA_OK)
+        lua_error(L);
     return 1;
 }
 
@@ -668,9 +716,11 @@ static LuauClass* bundleclass(lua_State* L, int size)
 // The bundle at stack `idx`; raises unless it's one
 static LuauObject* checkbundlearg(lua_State* L, int idx)
 {
-    if (luaR_bundlesize(luaA_toobject(L, idx)) < 0)
+    // luaA_toobject gives NULL for a missing argument
+    const TValue* value = luaA_toobject(L, idx);
+    if (!value || luaR_bundlesize(value) < 0)
         luaL_typeerror(L, idx, "bundle");
-    return objectvalue(luaA_toobject(L, idx));
+    return objectvalue(value);
 }
 
 // A new bundle of `size` values, pushed on the stack. Its values are unset: the caller fills all of them before anything
@@ -1006,7 +1056,7 @@ static const luaL_Reg kBundleFunctions[] = {
     {NULL, NULL},
 };
 
-static const uint16_t kPrivateField = LBC_CLASSMEMBER_PRIVATE;
+static const uint32_t kPrivateField = LBC_CLASSMEMBER_PRIVATE;
 
 // OrderedMap: a map in an order the user decides. Every entry has an id that stays the same while it exists, the
 // index of its key and value. Lookups go key, id, value. The order is an array of ids and each id's position is kept
@@ -1131,8 +1181,8 @@ static const char* omkeyproblem(const TValue* key)
         return "key can't be NaN";
     if (ttisvector(key) && luai_vecisnan(vvalue(key)))
         return "key can't be a vector with a NaN component";
-    if (ttissymbol(key) && luaY_hasnan(key))
-        return "key can't be a symbol whose payload is NaN";
+    if (ttistag(key) && luaY_hasnan(key))
+        return "key can't be a tag whose payload is NaN";
     return NULL;
 }
 
@@ -1219,7 +1269,7 @@ static void omsetbundle(lua_State* L, LuauObject* map, const TValue* entry, cons
     char argument[32];
     snprintf(argument, sizeof(argument), "%s %d", describe, n);
     if (!ttisobject(entry) || objectvalue(entry)->lclass != bundleclass(L, 2))
-        raiseunexpectedtype(L, "OrderedMap", argument, entry, "bundle of 2 values");
+        raiseinvalidtype(L, "OrderedMap", argument, entry, "bundle of 2 values");
 
     const TValue* fields = luaR_members(objectvalue(entry));
     if (const char* problem = omkeyproblem(&fields[0]))
@@ -1688,7 +1738,7 @@ static LuauStorage* allocstorage(lua_State* L, LuauObject* container, uint8_t sl
     storage->views = 0;
     storage->abandoned = 0;
     storage->memcat = container->memcat;
-    storage->elementsymbol = -1;
+    storage->elementtagid = -1;
     return storage;
 }
 
@@ -1726,7 +1776,7 @@ static LuauStorage* newstoragelike(lua_State* L, LuauObject* container, const Lu
     storage->elementtag = like->elementtag;
     storage->elementenum = like->elementenum;
     storage->elementclass = like->elementclass;
-    storage->elementsymbol = like->elementsymbol;
+    storage->elementtagid = like->elementtagid;
     return setstoragetyped(L, container, storage);
 }
 
@@ -1860,7 +1910,7 @@ static NewEntries listentries(lua_State* L, LuauObject* container, const char* m
     {
         char functionname[96];
         runningfunction(L, functionname, sizeof(functionname));
-        raiseunexpectedtype(L, functionname, "items", items, "list or container");
+        raiseinvalidtype(L, functionname, "items", items, "list or container");
     }
     return {idx, ENTRIES_LIST, lua_objlen(L, idx)};
 }
@@ -1877,7 +1927,7 @@ static NewEntries sameclassentries(lua_State* L, LuauObject* container, int idx)
     {
         char functionname[96];
         runningfunction(L, functionname, sizeof(functionname));
-        raiseunexpectedtype(L, functionname, "items", value, getstr(container->lclass->name));
+        raiseinvalidtype(L, functionname, "items", value, getstr(container->lclass->name));
     }
     return listentries(L, container, runningname(L), idx);
 }
@@ -1972,7 +2022,7 @@ static void addarrayback(lua_State* L, LuauObject* container, const TValue* item
 static bool sameelementtype(const LuauStorage* storage, const LuauStorage* source)
 {
     bool sametype = storage->elementtag == source->elementtag && storage->elementenum == source->elementenum;
-    bool sameclass = storage->elementclass == source->elementclass && storage->elementsymbol == source->elementsymbol;
+    bool sameclass = storage->elementclass == source->elementclass && storage->elementtagid == source->elementtagid;
     return sametype && sameclass && storage->slotshift == source->slotshift;
 }
 
@@ -2209,7 +2259,7 @@ static l_noret needselementtype(
     snprintf(expected, sizeof(expected), "%s of %s", getstr(container->lclass->name), wanted);
     TValue self;
     setobjectvalue(L, &self, container);
-    raiseunexpectedtype(L, functionname, "self", &self, expected);
+    raiseinvalidtype(L, functionname, "self", &self, expected);
 }
 
 // Raises unless `position`, the argument `argument`, is a whole number from 1 to `count`
@@ -2344,8 +2394,24 @@ static int containerconcat(lua_State* L, LuauObject* container)
             }
             else
             {
-                luaZ_pushstring(L, &entry);
+                // Formatting a bigint calls the interrupt callback, which can run Lua that changes the container or collects
+                // garbage. The bigint stays on the stack while it's formatted, and the container is checked again after.
+                luaL_checkstack(L, 2, "concat");
+                luaC_threadbarrier(L);
+                setobj2s(L, L->top, &entry);
+                incr_top(L);
+                luaZ_pushstring(L, L->top - 1);
+                lua_remove(L, -2);
                 luaL_addvalue(&b);
+
+                storage = luaR_storage(container);
+                bool unchanged = storage && storage->count >= last && storage->elementtag == LUAR_STORAGE_INTEGER;
+                if (!unchanged)
+                {
+                    char functionname[96];
+                    runningfunction(L, functionname, sizeof(functionname));
+                    raiseinvalidstate(L, functionname, "the interrupt callback changed the container");
+                }
             }
         }
         luaL_pushresult(&b);
@@ -2452,14 +2518,14 @@ static int containerbuffer(lua_State* L, LuauObject* container)
 
 // An element type given as a value (`Vec.of(types.string)`): a primitive's tag, or LUA_TOBJECT and a class or trait.
 // Luwu try expressions: or LUAR_STORAGE_ENUM and a builtin enum (`types.option`). Luwu Integers (rfcs/integers.md): or
-// LUAR_STORAGE_INTEGER and an IntegerMode (`integer.u8`). Luwu Symbols (rfcs/symbols.md): or LUAR_STORAGE_SYMBOL and a
-// symbol class's declaration id.
+// LUAR_STORAGE_INTEGER and an IntegerMode (`integer.u8`). Luwu Tags (rfcs/tags.md): or LUAR_STORAGE_TAG and
+// the declaration id of a tag class or a tag.
 struct GivenType
 {
     uint8_t tag;
     LuauClass* elementclass;
     uint8_t elementenum;
-    int elementsymbol;
+    int elementtagid;
 };
 
 // The element type the value at stack `idx` names: a value of `types`, an integer mode, a class or a trait. `method`
@@ -2467,8 +2533,8 @@ struct GivenType
 static GivenType checkgiventype(lua_State* L, int idx, LuauClass* containerclass, const char* method)
 {
     const TValue* value = L->base + idx - 1;
-    if (ttisclass(value) && classvalue(value)->symbolid >= 0)
-        return {LUAR_STORAGE_SYMBOL, NULL, 0, classvalue(value)->symbolid};
+    if (ttisclass(value) && classvalue(value)->tagid >= 0)
+        return {LUAR_STORAGE_TAG, NULL, 0, classvalue(value)->tagid};
     if (ttisclass(value))
         return {LUA_TOBJECT, classvalue(value), 0, -1};
 
@@ -2477,19 +2543,27 @@ static GivenType checkgiventype(lua_State* L, int idx, LuauClass* containerclass
     if (mode >= 0)
         return {LUAR_STORAGE_INTEGER, NULL, uint8_t(mode), -1};
 
-    int tag = ttislightuserdata(value) ? luaTY_primitivetag(pvalue(value)) : -1;
+    const void* key = luaTY_typekey(L, value);
+    int tag = key ? luaTY_primitivetag(key) : -1;
+    // nil never goes in a container
+    if (tag == LUA_TNIL)
+        luaL_error(L, "%s.%s: a %s can't hold nil", getstr(containerclass->name), method, getstr(containerclass->name));
     if (tag >= 0)
         return {uint8_t(tag), NULL, 0, -1};
 
     for (int builtinenum = ENUM_OPTION; builtinenum <= ENUM_RESULT; builtinenum++)
     {
-        if (ttislightuserdata(value) && pvalue(value) == &kEnumTypes[builtinenum])
+        if (key == &kEnumTypes[builtinenum])
             return {LUAR_STORAGE_ENUM, NULL, uint8_t(builtinenum), -1};
     }
 
+    // The values of `types` are tags too. Any other tag names its declaration as the element type.
+    if (ttistag(value) && luaY_istype(L->global, value))
+        return {LUAR_STORAGE_TAG, NULL, 0, tagid(value)};
+
     char functionname[96];
     snprintf(functionname, sizeof(functionname), "%s.%s", getstr(containerclass->name), method);
-    raiseunexpectedtype(L, functionname, "type", value, "type from 'types', an integer mode, a class or a trait");
+    raiseinvalidtype(L, functionname, "type", value, "type from 'types', an integer mode, a class or a trait");
 }
 
 // The block of an empty container with the element type `type` and room for `size` entries
@@ -2501,7 +2575,7 @@ static LuauStorage* newtypedstorage(lua_State* L, LuauObject* container, GivenTy
     storage->elementtag = type.tag;
     storage->elementclass = type.elementclass;
     storage->elementenum = type.elementenum;
-    storage->elementsymbol = type.elementsymbol;
+    storage->elementtagid = type.elementtagid;
     return setstoragetyped(L, container, storage);
 }
 
@@ -2522,6 +2596,15 @@ static LuauObject* pushcopy(lua_State* L, LuauObject* container, uint32_t offset
     const LuauStorage* storage = luaR_storage(container);
     if (!storage)
         return result;
+
+    // A class's constructor can give the new container an empty block of its own (ast.NodeList types its entries). The
+    // copy's block replaces it, so it's freed here.
+    if (LuauStorage* made = luaR_storage(result))
+    {
+        LUAU_ASSERT(made->count == 0 && made->views == 0);
+        setstorage(result, NULL);
+        luaM_free_(L, made, luaR_storagesize(made->capacity, made->slotshift), made->memcat);
+    }
 
     LuauStorage* copy = newstoragelike(L, result, storage, count);
     for (uint32_t i = 0; i < count; i++)
@@ -2609,7 +2692,7 @@ static int containersub(lua_State* L, LuauObject* container)
     {
         char functionname[96];
         runningfunction(L, functionname, sizeof(functionname));
-        raiseunexpectedtype(L, functionname, "first", L->base + 1, "number");
+        raiseinvalidtype(L, functionname, "first", L->base + 1, "number");
     }
 
     LuauStorage* storage = luaR_storage(container);
@@ -2841,7 +2924,7 @@ static int containerabsorb(lua_State* L, LuauObject* container)
         runningfunction(L, functionname, sizeof(functionname));
         char expected[64];
         snprintf(expected, sizeof(expected), "table or %s", getstr(container->lclass->name));
-        raiseunexpectedtype(L, functionname, "items", items, expected);
+        raiseinvalidtype(L, functionname, "items", items, expected);
     }
     if (sameclass && objectvalue(items) == container)
     {
@@ -3618,15 +3701,15 @@ static bool callcomesbefore(lua_State* L, int a, int b)
 }
 
 // Whether `a` and `b` are the same value. Numbers and vectors compare by their bits: a NaN matches itself, and -0
-// doesn't match 0. Luwu Symbols (rfcs/symbols.md): symbols match when their declarations match and their payloads are
-// the same value by this rule, down a chain of nested symbols.
+// doesn't match 0. Luwu Tags (rfcs/tags.md): tags match when their declarations match and their payloads are
+// the same value by this rule, down a chain of nested tags.
 static bool samevalue(const TValue* a, const TValue* b)
 {
     TValue x = *a;
     TValue y = *b;
-    while (x.tt == y.tt && ttissymbol(&x))
+    while (x.tt == y.tt && ttistag(&x))
     {
-        if (symbolid(&x) != symbolid(&y))
+        if (tagid(&x) != tagid(&y))
             return false;
 
         TValue xpayload;
@@ -4222,7 +4305,7 @@ static int containerunpack(lua_State* L, LuauObject* container)
 }
 
 // `v:dedupe()`: removes every entry equal to an earlier one and keeps the order of the rest. Entries compare as table
-// keys do, without `__eq`, so every NaN, every vector with a NaN component and every symbol with a NaN payload stays.
+// keys do, without `__eq`, so every NaN, every vector with a NaN component and every tag with a NaN payload stays.
 static int containerdedupe(lua_State* L, LuauObject* container)
 {
     uint32_t count = countof(container);
@@ -4237,7 +4320,7 @@ static int containerdedupe(lua_State* L, LuauObject* container)
         TValue entry;
         luaR_storageread(storage, offset, &entry);
         bool isnan = (ttisnumber(&entry) && luai_numisnan(nvalue(&entry))) || (ttisvector(&entry) && luai_vecisnan(vvalue(&entry)));
-        bool unequal = isnan || (ttissymbol(&entry) && luaY_hasnan(&entry));
+        bool unequal = isnan || (ttistag(&entry) && luaY_hasnan(&entry));
         if (!unequal)
         {
             luaA_pushvalue(L, &entry);
@@ -5761,7 +5844,7 @@ static const char* checktextarg(lua_State* L, int idx, const char* argument, siz
     {
         char functionname[96];
         runningfunction(L, functionname, sizeof(functionname));
-        raiseunexpectedtype(L, functionname, argument, given ? value : luaO_nilobject, "string or Text");
+        raiseinvalidtype(L, functionname, argument, given ? value : luaO_nilobject, "string or Text");
     }
 
     TString* ts = tsvalue(value);
@@ -6984,13 +7067,13 @@ static int textfrom(lua_State* L)
         LuauStorage* storage = luaR_storage(objectvalue(value));
         bool holdsbytes = !storage || (storage->elementtag == LUAR_STORAGE_INTEGER && storage->elementenum == IntegerMode_U8);
         if (!holdsbytes)
-            raiseunexpectedtype(L, "Text.from", "bytes", value, "string, buffer or Vec of u8 integers");
+            raiseinvalidtype(L, "Text.from", "bytes", value, "string, buffer or Vec of u8 integers");
         size = storage ? storage->count : 0;
         data = storage ? reinterpret_cast<const char*>(storage->items) : "";
     }
     else
     {
-        raiseunexpectedtype(L, "Text.from", "bytes", lua_gettop(L) >= 1 ? value : luaO_nilobject, "string, buffer or Vec of u8 integers");
+        raiseinvalidtype(L, "Text.from", "bytes", lua_gettop(L) >= 1 ? value : luaO_nilobject, "string, buffer or Vec of u8 integers");
     }
 
     size_t invalid = Luau::Unicode::findInvalidUtf8(data, size);
@@ -7192,6 +7275,8 @@ static void addinternalclass(lua_State* L, LuwuBuiltinClass kind, const char* na
 
 int luaopen_collections(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     lua_createtable(L, 0, 3);
     addclass(L, LUWU_BUILTIN_ORDEREDMAP, "OrderedMap", "orderedmap", kOrderedMapMembers, orderedmapinit, OM_COUNT);
     addclass(L, LUWU_BUILTIN_VEC, "Vec", "vec", kVecMembers, vecinit);
@@ -7223,6 +7308,8 @@ int luaopen_collections(lua_State* L)
 
 int luaopen_bundle(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     addbundleclasses(L);
 
     lua_createtable(L, 0, 5);

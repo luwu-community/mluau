@@ -92,6 +92,7 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         visitor.defRange(vmRegOp(OP_A(inst)), function.uintOp(OP_B(inst)));
         break;
     case IrCmd::GET_UPVALUE:
+    case IrCmd::GET_CLOSURE_UPVALUE:
         break;
     case IrCmd::SET_UPVALUE:
         break;
@@ -247,9 +248,21 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
             visitor.useRange(vmRegOp(OP_C(inst)), form <= LBC_PRESIZE_ITER_HASH ? 2 : 3);
         break;
     }
+    case IrCmd::FALLBACK_WRAPRESULT:
+        // the ERR form also reads the `Err` object
+        visitor.useRange(vmRegOp(OP_B(inst)), function.intOp(OP_C(inst)) == LBC_WRAPRESULT_ERR ? 2 : 1);
+        visitor.def(OP_B(inst));
+        break;
     case IrCmd::FALLBACK_GETQUALIFIED:
         visitor.use(OP_C(inst));
         visitor.use(OP_D(inst));
+        visitor.def(OP_B(inst));
+        break;
+    case IrCmd::FALLBACK_DECLARETAG:
+        if ((function.intOp(OP_D(inst)) & LBC_DECLARETAG_NEW) == 0)
+            visitor.use(OP_B(inst));
+        if (OP_C(inst).kind == IrOpKind::VmReg)
+            visitor.use(OP_C(inst));
         visitor.def(OP_B(inst));
         break;
     case IrCmd::FALLBACK_TABLEBUNDLE:
@@ -274,10 +287,9 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         visitor.use(OP_C(inst));
         visitor.def(OP_B(inst));
         break;
-    case IrCmd::FALLBACK_WRAPRESULT:
-        // the ERR form also reads where the error was raised
-        visitor.useRange(vmRegOp(OP_B(inst)), function.intOp(OP_C(inst)) == LBC_WRAPRESULT_ERR ? 4 : 1);
-        visitor.def(OP_B(inst));
+    case IrCmd::FALLBACK_SETPOSITIONAL:
+        visitor.use(OP_B(inst));
+        visitor.use(OP_C(inst));
         break;
     case IrCmd::FALLBACK_NEWCLASSMEMBER:
         visitor.use(OP_B(inst));

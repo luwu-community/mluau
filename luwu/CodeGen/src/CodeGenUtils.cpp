@@ -14,7 +14,7 @@
 #include "lnumutils.h"
 #include "lstate.h"
 #include "lstring.h"
-#include "lsymbol.h"
+#include "ltag.h"
 #include "ltable.h"
 #include "ludata.h"
 #include "lvector.h"
@@ -77,13 +77,13 @@ namespace Luau
 namespace CodeGen
 {
 
-void barrierSymbol(lua_State* L, uint64_t value, int extra, int tag)
+void barrierTag(lua_State* L, uint64_t value, int extra, int tag)
 {
     TValue v;
     memcpy(&v.value, &value, sizeof(value));
     v.extra[0] = extra;
     v.tt = tag;
-    luaC_barriersymbol(L, &v);
+    luaC_barriertag(L, &v);
 }
 
 bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
@@ -177,8 +177,9 @@ int invokeFastMethod(lua_State* L, LuauObject* object, uint32_t pcpos, int ra, i
     LUAU_ASSERT(LUAU_INSN_OP(*pc) == LOP_NAMECALL);
     uint8_t slot = LUAU_INSN_C(*pc);
     uint32_t nameconstant = pc[1];
-    bool cached = slot < classdef->numberofallmembers && classdef->offsettomember[slot] == tsvalue(&proto->k[nameconstant]);
-    if (!cached || !classdef->fastmethods[slot])
+    // the interpreter's NAMECALL takes only a slot objects read, and a private member makes the call that checks access
+    bool cached = slot < classdef->numberofobjectmembers && classdef->offsettomember[slot] == tsvalue(&proto->k[nameconstant]);
+    if (!cached || !classdef->fastmethods[slot] || (classdef->memberflags[slot] & LBC_CLASSMEMBER_PRIVATE))
         return -1;
 
     StkId res = L->base + ra;
@@ -463,10 +464,20 @@ Closure* tailcallFallback(lua_State* L, StkId ra, StkId argtop)
 
     if (!ccl->isC)
     {
+        // Grow the stack before the frame changes: running out of memory here must leave the caller's frame whole.
+        // The shift below only moves values down: room past argtop is also room past the callee's top.
+        ptrdiff_t raOffset = savestack(L, ra);
+        ptrdiff_t argtopOffset = savestack(L, argtop);
+        luaD_checkstack(L, ccl->stacksize);
+        ra = restorestack(L, raOffset);
+        argtop = restorestack(L, argtopOffset);
+
         // Close open upvalues in the current frame before reusing it
         luaF_close(L, L->base);
 
         CallInfo* ci = L->ci;
+        ci->tailp = FFlag::LuauCIProto ? ci->p : clvalue(ci->func)->l.p;
+        ci->tailsavedpc = ci->savedpc;
 
         // Shift closure and arguments down to ci->func
         StkId dst = ci->func;
@@ -479,11 +490,6 @@ Closure* tailcallFallback(lua_State* L, StkId ra, StkId argtop)
 
         L->base = ci->base;
         L->top = argtop;
-
-        luaD_checkstack(L, ccl->stacksize);
-
-        // Stack may have reallocated; reload ci/ccl pointers
-        ccl = clvalue(ci->func);
         ci->top = L->top + ccl->stacksize;
         Proto* p = ccl->l.p;
 
@@ -552,6 +558,33 @@ Closure* tailcallFallback(lua_State* L, StkId ra, StkId argtop)
         // continue in caller: native code falls through to landing RETURN
         return NULL;
     }
+}
+
+// Counts a native call towards runtime inlining, like LOP_CALLFB does in the interpreter. Native code has already moved savedpc past
+// the call. The word before savedpc is the call's feedback slot.
+static void recordCallHit(lua_State* L, const TValue* callee)
+{
+    Instruction* slot = const_cast<Instruction*>(L->ci->savedpc) - 1;
+    LUAU_ASSERT(LUAU_INSN_OP(slot[-1]) == LOP_CALLFB);
+
+    if (LUAU_LIKELY(*slot == LUAU_INSN_FBSLOT_SEALED))
+        return;
+
+    bool countsMore = ttisfunction(callee) && luaF_recordhit(L, clvalue(L->ci->func), clvalue(callee), *slot);
+    if (!countsMore)
+        *slot = LUAU_INSN_FBSLOT_SEALED;
+}
+
+Closure* callPrologRecordHit(lua_State* L, TValue* ra, StkId argtop, int nresults)
+{
+    recordCallHit(L, ra);
+    return callProlog(L, ra, argtop, nresults);
+}
+
+Closure* callFallbackRecordHit(lua_State* L, StkId ra, StkId argtop, int nresults)
+{
+    recordCallHit(L, ra);
+    return callFallback(L, ra, argtop, nresults);
 }
 
 const Instruction* executeGETGLOBAL(lua_State* L, const Instruction* pc, StkId base, TValue* k)
@@ -755,7 +788,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
             if (slot < inst->lclass->numberofobjectmembers && tsvalue(kv) == inst->lclass->offsettomember[slot])
             {
-                luaR_checkprivateaccessfast(L, kv, inst->lclass, cl, slot);
+                luaR_checkobjectreadfast(L, kv, inst, cl, slot);
                 setobj2s(L, ra, luaR_lookupmemberatoffset(inst, slot));
                 return pc;
             }
@@ -769,7 +802,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
                     return pc;
                 }
                 const uint32_t offsetnum = uint32_t(nvalue(offset));
-                luaR_checkprivateaccessfast(L, kv, inst->lclass, cl, offsetnum);
+                luaR_checkobjectreadfast(L, kv, inst, cl, offsetnum);
                 setobj2s(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
                 patchCachedMemberSlot(pc - 2, offsetnum);
                 return pc;
@@ -782,7 +815,8 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
             VM_PROTECT_PC(); // private-member auth / missing-member checks can raise
 
-            if (slot < lco->numberofallmembers && slot >= lco->numberofinstancemembers && tsvalue(kv) == lco->offsettomember[slot])
+            if (slot < lco->numberofallmembers && slot >= lco->numberofinstancemembers && tsvalue(kv) == lco->offsettomember[slot] &&
+                !luaR_readsshadowedslot(lco, slot))
             {
                 luaR_checkclassvalueaccessfast(L, kv, lco, cl, slot);
                 setobj2s(L, ra, &lco->staticmembers[slot - lco->numberofinstancemembers]);
@@ -978,7 +1012,7 @@ const Instruction* executeNAMECALL(lua_State* L, const Instruction* pc, StkId ba
             offset = uint32_t(nvalue(found));
         }
 
-        luaR_checkprivateaccessfast(L, kv, inst->lclass, cl, offset);
+        luaR_checkobjectreadfast(L, kv, inst, cl, offset);
 
         // note: order of copies allows rb to alias ra+1 or ra
         setobj2s(L, ra + 1, rb);
@@ -1040,8 +1074,10 @@ const Instruction* executeNAMECALL(lua_State* L, const Instruction* pc, StkId ba
         }
     }
 
-    // intentional fallthrough to CALL
-    LUAU_ASSERT(LUAU_INSN_OP(*pc) == LOP_CALL || LUAU_INSN_OP(*pc) == LOP_CALLFB || LUAU_INSN_OP(*pc) == LOP_TAILCALL);
+    // intentional fallthrough to CALL, or to the guard that runtime inlining puts before it
+    LUAU_ASSERT(
+        LUAU_INSN_OP(*pc) == LOP_CALL || LUAU_INSN_OP(*pc) == LOP_CALLFB || LUAU_INSN_OP(*pc) == LOP_TAILCALL || LUAU_INSN_OP(*pc) == LOP_CMPPROTO
+    );
     return pc;
 }
 
@@ -1103,11 +1139,12 @@ const Instruction* executeFORGPREP(lua_State* L, const Instruction* pc, StkId ba
         // lvmexecute.cpp.
         // Luwu collections: a builtin container's loop needs no `__iter` (luaR_collectionprep)
         bool collection = false;
-        if (FFlag::LuwuClasses && LUAU_UNLIKELY(fn == NULL && ttisobject(ra)))
+        // Luwu Traits (rfcs/classes/traits.md): a class or trait value's `__iter` is in the value's metatable
+        if (FFlag::LuwuClasses && LUAU_UNLIKELY(fn == NULL && (ttisobject(ra) || ttisclass(ra))))
         {
             // a `v:groups(n)` loop raises when its container doesn't split into whole groups
             VM_PROTECT_PC();
-            collection = luaR_collectionprep(L, ra);
+            collection = ttisobject(ra) && luaR_collectionprep(L, ra);
             fn = collection ? NULL : luaT_gettmbyobj(L, ra, TM_ITER);
             // if the metamethod is not present, error.
             if (!collection && ttisnil(fn))
@@ -1194,10 +1231,10 @@ const Instruction* executeNEWOBJECT(lua_State* L, const Instruction* pc, StkId b
 
     LuauClass* classdef = classvalue(classReg);
 
-    // Luwu Symbols (rfcs/symbols.md): see VM_CASE(LOP_NEWOBJECT)
-    if (form == LBC_NEWOBJECT_SYMBOL)
+    // Luwu Tags (rfcs/tags.md): see VM_CASE(LOP_NEWOBJECT)
+    if (form == LBC_NEWOBJECT_TAG)
     {
-        VM_PROTECT(luaY_newclasssymbol(L, classdef, ra, form, aux));
+        VM_PROTECT(luaY_newclasstag(L, classdef, ra, form, aux));
         return pc;
     }
 
@@ -1216,8 +1253,8 @@ const Instruction* executeNEWOBJECT(lua_State* L, const Instruction* pc, StkId b
     LUAU_ASSERT((fieldsform || allocform) ? onlyprimaryinit : classdef->hascustominit == custominit);
     LUAU_ASSERT(custominit || allocform || !classdef->haspoddefaultsfn);
     LUAU_ASSERT(!classdef->istrait);
-    // Luwu Symbols (rfcs/symbols.md): a symbol class builds its values without the ALLOC form, traits or not
-    LUAU_ASSERT(custominit || allocform || classdef->numtraits == 0 || classdef->symbolid >= 0);
+    // Luwu Tags (rfcs/tags.md): a tag class builds its values without the ALLOC form, traits or not
+    LUAU_ASSERT(custominit || allocform || classdef->numtraits == 0 || classdef->tagid >= 0);
     LUAU_ASSERT(!fieldsform || classdef->numberofinstancemembers == aux);
     LUAU_ASSERT(!allocform || aux == 0);
     // the POD form takes at most one argument; more compile to a call, which raises
@@ -1241,10 +1278,10 @@ const Instruction* executeNEWOBJECT(lua_State* L, const Instruction* pc, StkId b
 
     VM_PROTECT_PC(); // the allocation below may fail due to OOM
 
-    // Luwu Symbols (rfcs/symbols.md): see VM_CASE(LOP_NEWOBJECT)
-    if (LUAU_UNLIKELY(classdef->symbolid >= 0 && !custominit))
+    // Luwu Tags (rfcs/tags.md): see VM_CASE(LOP_NEWOBJECT)
+    if (LUAU_UNLIKELY(classdef->tagid >= 0 && !custominit))
     {
-        luaY_newclasssymbol(L, classdef, ra, form, aux);
+        luaY_newclasstag(L, classdef, ra, form, aux);
         return pc;
     }
 
@@ -1362,11 +1399,11 @@ const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, St
     }
 
     // Luwu Traits (rfcs/classes/traits.md): the value of a field on the class value
-    if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD)
+    if (LBC_NEWCLASSMEMBER_ISFIELD(LUAU_INSN_B(insn)))
     {
         TValue* name = VM_KV(aux);
         LUAU_ASSERT(ttisstring(name));
-        luaR_addclassfield(L, classvalue(ra), tsvalue(name), rc, LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD);
+        luaR_addclassfield(L, classvalue(ra), tsvalue(name), rc, luaR_newmemberlookup(LUAU_INSN_B(insn)));
         return pc;
     }
 
@@ -1376,16 +1413,16 @@ const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, St
         TValue* name = VM_KV(aux);
         LUAU_ASSERT(ttisstring(name) && ttisclass(rc + 1));
         VM_PROTECT_PC();
-        luaR_addcompiledtraitcopy(L, classvalue(ra), classvalue(rc + 1), tsvalue(name), rc, LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDTRAITCOPY);
+        luaR_addcompiledtraitcopy(L, classvalue(ra), classvalue(rc + 1), tsvalue(name), rc, luaR_newmemberlookup(LUAU_INSN_B(insn)));
         return pc;
     }
 
     TValue* membername = VM_KV(aux);
     LUAU_ASSERT(ttisstring(membername));
-    LUAU_ASSERT(LUAU_INSN_B(insn) == 0 || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED);
+    LUAU_ASSERT(LUAU_INSN_B(insn) == 0 || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTS);
 
     VM_PROTECT_PC();
-    luaR_addclassmember(L, classvalue(ra), tsvalue(membername), rc, LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED);
+    luaR_addclassmember(L, classvalue(ra), tsvalue(membername), rc, luaR_newmemberlookup(LUAU_INSN_B(insn)));
 
     return pc;
 }
@@ -1404,6 +1441,24 @@ const Instruction* executeGETQUALIFIED(lua_State* L, const Instruction* pc, StkI
     LUAU_ASSERT(ttisstring(name));
 
     VM_PROTECT(luaR_getqualified(L, ra, rb, rc, tsvalue(name)));
+    return pc;
+}
+
+// Luwu Tags (rfcs/tags.md): LOP_DECLARETAG for native code (see FALLBACK_DECLARETAG)
+const Instruction* executeDECLARETAG(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    uint32_t aux = *pc++;
+    StkId ra = VM_REG(LUAU_INSN_A(insn));
+    uint8_t flags = LUAU_INSN_B(insn);
+
+    VM_PROTECT(luaY_declare(
+        L,
+        ra,
+        flags & LBC_DECLARETAG_NEW ? VM_KV(aux) : NULL,
+        flags & LBC_DECLARETAG_DEFAULT ? VM_REG(LUAU_INSN_C(insn)) : NULL
+    ));
     return pc;
 }
 
@@ -1532,6 +1587,19 @@ const Instruction* executeWRAPRESULT(lua_State* L, const Instruction* pc, StkId 
     VM_PROTECT_PC(); // raises when the result library isn't open, and allocates
     luaR_wrapresult(L, ra, LUAU_INSN_B(insn) == LBC_WRAPRESULT_ERR);
     VM_PROTECT(luaC_checkGC(L));
+    return pc;
+}
+
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): LOP_SETPOSITIONAL for native
+// code (see FALLBACK_SETPOSITIONAL)
+const Instruction* executeSETPOSITIONAL(lua_State* L, const Instruction* pc, StkId base, TValue* k)
+{
+    [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
+    Instruction insn = *pc++;
+    StkId ra = VM_REG(LUAU_INSN_A(insn));
+    StkId rb = VM_REG(LUAU_INSN_B(insn));
+
+    VM_PROTECT(luaV_setpositional(L, rb, LUAU_INSN_C(insn), ra));
     return pc;
 }
 

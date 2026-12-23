@@ -67,10 +67,10 @@ const char* getTagName(uint8_t tag)
         return "tvector";
     case LUA_TSYMNONE:
         return "tsymnone";
-    case LUA_TSYMBOL:
-        return "tsymbol";
-    case LUA_TGCSYMBOL:
-        return "tgcsymbol";
+    case LUA_TTAG:
+        return "ttag";
+    case LUA_TGCTAG:
+        return "tgctag";
     case LUA_TSTRING:
         return "tstring";
     case LUA_TTABLE:
@@ -392,6 +392,8 @@ const char* getCmdName(IrCmd cmd)
         return "CONCAT";
     case IrCmd::GET_UPVALUE:
         return "GET_UPVALUE";
+    case IrCmd::GET_CLOSURE_UPVALUE:
+        return "GET_CLOSURE_UPVALUE";
     case IrCmd::SET_UPVALUE:
         return "SET_UPVALUE";
     case IrCmd::CHECK_TAG:
@@ -414,8 +416,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_NODE_VALUE";
     case IrCmd::CHECK_OBJECT_CLASS:
         return "CHECK_OBJECT_CLASS";
-    case IrCmd::CHECK_SYMBOL_CLASS:
-        return "CHECK_SYMBOL_CLASS";
+    case IrCmd::CHECK_TAG_CLASS:
+        return "CHECK_TAG_CLASS";
     case IrCmd::TRY_OBJECT_MEMBER_ADDR:
         return "TRY_OBJECT_MEMBER_ADDR";
     case IrCmd::OBJECT_MEMBER_ADDR:
@@ -448,6 +450,14 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_CLASS_ALLOCATABLE";
     case IrCmd::NEW_OBJECT_DEFAULTS:
         return "NEW_OBJECT_DEFAULTS";
+    case IrCmd::CHECK_CLASS_TAG_CONSTRUCTIBLE:
+        return "CHECK_CLASS_TAG_CONSTRUCTIBLE";
+    case IrCmd::NEW_TAG_EXTRA:
+        return "NEW_TAG_EXTRA";
+    case IrCmd::MAKE_TAG_EXTRA:
+        return "MAKE_TAG_EXTRA";
+    case IrCmd::TAG_TVALUE:
+        return "TAG_TVALUE";
     case IrCmd::NEW_OBJECT:
         return "NEW_OBJECT";
     case IrCmd::TRY_OBJECT_NAMECALL_ADDR:
@@ -542,6 +552,10 @@ const char* getCmdName(IrCmd cmd)
         return "FALLBACK_WRAPRESULT";
     case IrCmd::OK_TEST:
         return "OK_TEST";
+    case IrCmd::FALLBACK_SETPOSITIONAL:
+        return "FALLBACK_SETPOSITIONAL";
+    case IrCmd::FALLBACK_DECLARETAG:
+        return "FALLBACK_DECLARETAG";
     case IrCmd::SUBSTITUTE:
         return "SUBSTITUTE";
     case IrCmd::MARK_USED:

@@ -1,6 +1,5 @@
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/BytecodeGraph.h"
-#include "Luau/BytecodeUtils.h"
 #include "Luau/BytecodeWire.h"
 
 #include "BytecodeGraphParser.h"
@@ -62,8 +61,8 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
 
     // store pointer to bytecode
     int32_t codesize = readVarInt(data, offset);
-    const Instruction* code = reinterpret_cast<const Instruction*>(data + offset);
-
+    std::unique_ptr<Instruction[]> code = std::make_unique<Instruction[]>(codesize);
+    memcpy(code.get(), data + offset, codesize * sizeof(Instruction));
     offset += codesize * sizeof(Instruction);
 
     // read constants
@@ -184,11 +183,14 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
             uint32_t shapeFlags = readVarInt(data, offset);
             shape.isTrait = (shapeFlags & LBC_CLASSSHAPE_TRAIT) != 0;
             shape.implementsTraits = (shapeFlags & LBC_CLASSSHAPE_IMPLEMENTS) != 0;
+            shape.isEnum = (shapeFlags & LBC_CLASSSHAPE_ENUM) != 0;
+            shape.isSealed = (shapeFlags & LBC_CLASSSHAPE_SEALED) != 0;
+            shape.isVariant = (shapeFlags & LBC_CLASSSHAPE_VARIANT) != 0;
 
             for (uint32_t j = 0; j < propertyCount; ++j)
             {
                 shape.propertyNames.push_back(readVarInt(data, offset));
-                shape.propertyFlags.push_back(uint16_t(readVarInt(data, offset)));
+                shape.propertyFlags.push_back(uint32_t(readVarInt(data, offset)));
                 shape.propertyDefaults.push_back(
                     (shape.propertyFlags.back() & LBC_CLASSMEMBER_CONSTDEFAULT) ? int32_t(readVarInt(data, offset)) : -1
                 );
@@ -200,7 +202,7 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
             for (uint32_t j = 0; j < methodCount; ++j)
             {
                 shape.methodNames.push_back(readVarInt(data, offset));
-                shape.methodFlags.push_back(uint16_t(readVarInt(data, offset)));
+                shape.methodFlags.push_back(uint32_t(readVarInt(data, offset)));
             }
 
             if (shapeFlags & LBC_CLASSSHAPE_EXPECTTARGETS)
@@ -211,6 +213,25 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
                     uint32_t member = readVarInt(data, offset);
                     uint8_t target = read<uint8_t>(data, offset);
                     shape.expectTargets.emplace_back(member, target);
+                }
+            }
+
+            if (shapeFlags & LBC_CLASSSHAPE_PARAMETERS)
+            {
+                shape.parameterFields.emplace();
+                uint32_t parameterCount = readVarInt(data, offset);
+                for (uint32_t j = 0; j < parameterCount; ++j)
+                    shape.parameterFields->push_back(readVarInt(data, offset));
+            }
+
+            if (shapeFlags & LBC_CLASSSHAPE_STATICPOSITIONS)
+            {
+                uint32_t positionCount = readVarInt(data, offset);
+                for (uint32_t j = 0; j < positionCount; ++j)
+                {
+                    uint32_t member = readVarInt(data, offset);
+                    uint32_t position = readVarInt(data, offset);
+                    shape.staticPositions.emplace_back(member, position);
                 }
             }
 
@@ -290,12 +311,26 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
     // Luwu bytecode versioning: BytecodeBuilder always writes the feedback vector and the inlining cost (upstream reads each only
     // when its flag is on)
     uint32_t feedbackvecsize = readVarInt(data, offset);
+    fn.feedbackSlots.resize(feedbackvecsize);
+
     for (uint32_t j = 0; j < feedbackvecsize; j++)
     {
         uint8_t slottype = read<uint8_t>(data, offset);
-        LUAU_ASSERT(slottype == LFT_CALLTARGET);
-        // read slot PC. ignore it for now.
-        readVarInt(data, offset);
+
+        BcFeedbackSlot& slot = fn.feedbackSlots[j];
+        slot.kind = static_cast<LuauFeedbackType>(slottype);
+
+        if (slottype == LFT_CALLTARGET)
+        {
+            uint32_t pc = readVarInt(data, offset);
+            LUAU_ASSERT(pc < uint32_t(codesize));
+            LUAU_ASSERT(LUAU_INSN_OP(code[pc]) == LOP_CALLFB);
+            slot.callTarget.inst = pc;
+        }
+        else
+        {
+            LUAU_ASSERT(!"unknown feedback slot kind");
+        }
     }
 
     if ((fn.flags & LPF_INLINABLE) != 0)
@@ -303,8 +338,14 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
 
     std::vector<uint32_t> insnsPC;
     BytecodeGraphParser<BcVmConst> graphParser(fn);
-    if (!graphParser.rebuildGraph(code, codesize, lines, insnsPC))
+    if (!graphParser.rebuildGraph(code.get(), codesize, lines, insnsPC))
         return {};
+
+    for (BcFeedbackSlot& slot : fn.feedbackSlots)
+    {
+        if (slot.kind == LFT_CALLTARGET)
+            slot.callTarget.inst = insnsPC[slot.callTarget.inst];
+    }
 
     for (TypedLocal& l : fn.localTypes)
     {
@@ -323,8 +364,8 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
 
 struct CompTimeBytecodeGraphSerializer : public BytecodeGraphSerializer<BcVmConst>
 {
-    std::vector<uint16_t>& consts;
-    CompTimeBytecodeGraphSerializer(BytecodeBuilder& bcb, CompTimeBcFunction& fn, std::vector<uint16_t>& consts)
+    std::vector<uint32_t>& consts;
+    CompTimeBytecodeGraphSerializer(BytecodeBuilder& bcb, CompTimeBcFunction& fn, std::vector<uint32_t>& consts)
         : BytecodeGraphSerializer<BcVmConst>(bcb, fn)
         , consts(consts)
     {
@@ -350,8 +391,9 @@ std::string toFunctionBytecode(BytecodeBuilder& bcb, CompTimeBcFunction& fn)
     for (auto& upval : fn.upvalueNames)
         bcb.pushDebugUpval({upval.data(), upval.size()});
 
-    std::vector<uint16_t> consts;
+    std::vector<uint32_t> consts;
     consts.reserve(fn.constants.size());
+
     for (auto& c : fn.constants)
     {
         switch (c.kind)
@@ -411,6 +453,26 @@ std::string toFunctionBytecode(BytecodeBuilder& bcb, CompTimeBcFunction& fn)
 
     CompTimeBytecodeGraphSerializer serializer(bcb, fn, consts);
     std::vector<uint32_t> insnsPC = serializer.emitBytecode();
+
+    for (uint32_t i = 0; i < fn.feedbackSlots.size(); ++i)
+    {
+        BcFeedbackSlot& slot = fn.feedbackSlots[i];
+        uint32_t slotId = ~0u;
+
+        if (slot.kind == LFT_CALLTARGET)
+        {
+            LUAU_ASSERT(slot.callTarget.inst < insnsPC.size());
+            LUAU_ASSERT(insnsPC[slot.callTarget.inst] != ~0u);
+
+            slotId = bcb.addCallTargetSlot(insnsPC[slot.callTarget.inst]);
+        }
+        else
+        {
+            LUAU_ASSERT(!"unknown feedback slot kind");
+        }
+
+        LUAU_ASSERT(slotId == i);
+    }
 
     for (auto& local : fn.localTypes)
     {

@@ -22,6 +22,7 @@
 #include "Luau/TimeTrace.h"
 #include "Luau/TypeArena.h"
 #include "Luau/TypeCheckLimits.h"
+#include "Luau/TagIdentity.h"
 #include "Luau/TypeChecker2.h"
 #include "Luau/TypeInfer.h"
 #include "Luau/TypeStateMap.h"
@@ -53,6 +54,7 @@ LUAU_FASTFLAG(DebugLuauCFG)
 LUAU_FASTFLAG(LuwuInLuwuDocs)
 LUAU_FASTFLAG(DebugLuauLogCFG)
 LUAU_FASTFLAG(DebugLuauDumpCFGJson)
+LUAU_FASTFLAG(DebugLuwuTags)
 LUAU_FASTFLAGVARIABLE(DebugLuauCyclicRequireTypeInference)
 
 namespace Luau
@@ -240,6 +242,11 @@ static void persistCheckedTypes(ModulePtr checkedModule, GlobalTypes& globals, S
         targetScope->exportedTypeBindings[name] = globalTy;
         targetScope->definitionFileTypeModules[name] = packageName;
 
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a declared class's nested class `Error.NotFound` is found
+        // as the member type `NotFound` of `Error`
+        if (size_t dot = name.rfind('.'); dot != std::string::npos)
+            targetScope->importedTypeBindings[name.substr(0, dot)][name.substr(dot + 1)] = globalTy;
+
         typesToPersist.push_back(globalTy.type);
     }
 
@@ -256,7 +263,8 @@ LoadDefinitionFileResult Frontend::loadDefinitionFile(
     const std::string& packageName,
     bool captureComments,
     bool typeCheckForAutocomplete,
-    Language language
+    Language language,
+    TypeCheckLimits limits
 )
 {
     LUAU_TIMETRACE_SCOPE("loadDefinitionFile", "Frontend");
@@ -270,11 +278,16 @@ LoadDefinitionFileResult Frontend::loadDefinitionFile(
         return LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), nullptr};
 
     Frontend::Stats dummyStats;
-    ModulePtr checkedModule =
-        check(sourceModule, Mode::Definition, {}, std::nullopt, /*forAutocomplete*/ false, /*recordJsonLog*/ false, dummyStats, {});
+    ModulePtr checkedModule = check(
+        sourceModule, Mode::Definition, {}, std::nullopt, /*forAutocomplete*/ false, /*recordJsonLog*/ false, dummyStats, std::move(limits)
+    );
 
     // Luwu: type errors don't stop a definition file from loading. Upstream fails the whole file, dropping every
-    // global it declares over one mistake. The errors stay in the module for callers to report.
+    // global it declares over one mistake. The errors stay in the module for callers to report. A check that timed out
+    // or was cancelled may have left types unsolved, so its definitions don't load.
+    if (checkedModule->timeout || checkedModule->cancelled)
+        return LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
+
     persistCheckedTypes(checkedModule, globals, std::move(targetScope), packageName);
 
     return LoadDefinitionFileResult{true, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
@@ -505,7 +518,7 @@ SolverMode Frontend::getLuauSolverMode() const
     return useNewLuauSolver.load();
 }
 
-void Frontend::parse(const ModuleName& name)
+void Frontend::parse(const ModuleName& name, const TypeCheckLimits& limits)
 {
     LUAU_TIMETRACE_SCOPE("Frontend::parse", "Frontend");
     LUAU_TIMETRACE_ARGUMENT("name", name.c_str());
@@ -514,7 +527,7 @@ void Frontend::parse(const ModuleName& name)
         return;
 
     std::vector<ModuleName> buildQueue;
-    parseGraph(buildQueue, name, {}, false);
+    parseGraph(buildQueue, name, limits, false);
 }
 
 void Frontend::parseModules(const std::vector<ModuleName>& names)
@@ -1387,7 +1400,7 @@ void Frontend::checkBuildQueueItem(BuildQueueItem& item)
 
     for (const ParseError& pe : sourceModule.parseErrors)
     {
-        parseErrors.emplace_back(pe.getLocation(), moduleInfo.name, SyntaxError{pe.what()});
+        parseErrors.emplace_back(pe.getLocation(), moduleInfo.name, SyntaxError{pe.what(), pe.getFixes()});
 
         // Luwu: a parse error's note follows it like a type error's
         if (const std::optional<ParseError::Note>& note = pe.getNote())
@@ -1935,6 +1948,14 @@ ModulePtr check(
         catch (const UserCancelError&)
         {
             module->cancelled = true;
+        }
+
+        // Luwu Tags (rfcs/tags.md): the compiler refuses these comparisons in every mode because they can't match
+        if (FFlag::DebugLuwuTags && mode != Mode::NoCheck)
+        {
+            for (const TagIdentityProblem& problem : findTagIdentityProblems(sourceModule.root))
+                if (problem.isCertain())
+                    module->errors.emplace_back(problem.location, module->name, UnsharedTagComparison{problem});
         }
 
         if (FFlag::LuauExportValueSyntax && FFlag::LuauExportValueTypecheck && !module->timeout && !module->cancelled)

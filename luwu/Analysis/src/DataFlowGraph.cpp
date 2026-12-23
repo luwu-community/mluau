@@ -567,44 +567,60 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatMatch* m)
     {
         PushScope ps{scopeStack, matchScope};
         visitMatchSubject(m->subject);
-        cf = visitMatchArmBlocks(m->arms, 0);
+        cf = visitMatchArmBlocks(m->arms);
     }
 
     outer->inherit(matchScope);
     return cf;
 }
 
-// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `arms[index]` and the arms after it, as an `if` whose
-// `else` is the rest
-ControlFlow DataFlowGraphBuilder::visitMatchArmBlocks(const AstArray<AstMatchArm>& arms, size_t index)
+// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): each arm and the arms after it run as an `if` whose `else`
+// is the rest. This loops over the arms because recursing once per arm overflows the stack on a long `match`.
+ControlFlow DataFlowGraphBuilder::visitMatchArmBlocks(const AstArray<AstMatchArm>& arms)
 {
-    if (index == arms.size)
-        return ControlFlow::None;
-
-    const AstMatchArm& arm = arms.data[index];
-    if (!arm.condition)
-        return visit(arm.body);
-
-    DfgScope* thenScope = makeChildScope();
-    DfgScope* restScope = makeChildScope();
-
-    if (arm.clauses.size == 0)
-        visitExpr(arm.condition);
-
-    ControlFlow thencf;
+    struct Branch
     {
-        PushScope ps{scopeStack, thenScope};
-        visitIfClauses(arm.clauses);
-        thencf = visit(arm.body);
+        DfgScope* thenScope;
+        DfgScope* restScope;
+        ControlFlow thencf;
+    };
+
+    std::vector<Branch> branches;
+    ControlFlow cf = ControlFlow::None;
+
+    for (const AstMatchArm& arm : arms)
+    {
+        if (!arm.condition)
+        {
+            cf = visit(arm.body);
+            break;
+        }
+
+        DfgScope* thenScope = makeChildScope();
+        DfgScope* restScope = makeChildScope();
+
+        if (arm.clauses.size == 0)
+            visitExpr(arm.condition);
+
+        ControlFlow thencf;
+        {
+            PushScope ps{scopeStack, thenScope};
+            visitIfClauses(arm.clauses);
+            thencf = visit(arm.body);
+        }
+
+        branches.push_back({thenScope, restScope, thencf});
+        // The arms after this one are visited inside `restScope`
+        scopeStack.push_back(restScope);
     }
 
-    ControlFlow restcf;
+    for (auto branch = branches.rbegin(); branch != branches.rend(); ++branch)
     {
-        PushScope ps{scopeStack, restScope};
-        restcf = visitMatchArmBlocks(arms, index + 1);
+        scopeStack.pop_back();
+        cf = joinBranches(branch->thenScope, branch->restScope, branch->thencf, cf);
     }
 
-    return joinBranches(thenScope, restScope, thencf, restcf);
+    return cf;
 }
 
 ControlFlow DataFlowGraphBuilder::visit(AstStatWhile* w)
@@ -945,6 +961,7 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatTypeAlias* t)
     visitGenerics(t->generics);
     visitGenericPacks(t->genericPacks);
     visitType(t->type);
+    visitErrorHint(t->errorHint);
 
     return ControlFlow::None;
 }
@@ -986,6 +1003,7 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatDeclareFunction* d)
     visitGenericPacks(d->genericPacks);
     visitTypeList(d->params);
     visitTypePack(d->retTypes);
+    visitErrorHint(d->errorHint);
 
     return ControlFlow::None;
 }
@@ -1001,6 +1019,12 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatDeclareExternType* d)
     for (AstDeclaredExternTypeProperty prop : d->props)
         visitType(prop.ty);
 
+    if (d->indexer)
+    {
+        visitType(d->indexer->indexType);
+        visitType(d->indexer->resultType);
+    }
+
     return ControlFlow::None;
 }
 
@@ -1009,9 +1033,11 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatClass* d)
     LUAU_ASSERT(FFlag::LuwuClasses);
     DefId def = defArena->freshCell(d->name, d->name->location);
 
+    // Luwu Tags (rfcs/tags.md): a tag declared in a function or block binds a local, and a class its global name
+    Symbol name = d->isLocalTag ? Symbol{d->name} : Symbol{d->name->name};
     graph.localDefs[d->name] = def;
-    currentScope()->bindings[d->name->name] = def;
-    captures[d->name->name].allVersions.push_back(def);
+    currentScope()->bindings[name] = def;
+    captures[name].allVersions.push_back(def);
 
     visitClassShape(d);
 
@@ -1441,6 +1467,7 @@ DataFlowResult DataFlowGraphBuilder::visitFunction(AstExprFunction* f, NotNull<D
 
     if (f->returnAnnotation)
         visitTypePack(f->returnAnnotation);
+    visitErrorHint(f->errorHint);
 
     // Luwu user-defined refinements: `@[truthy(param, Type)]`'s type is resolved in the signature like the return
     // annotation, and an expression in it (a `typeof(...)`) needs a def like one there
@@ -1449,6 +1476,10 @@ DataFlowResult DataFlowGraphBuilder::visitFunction(AstExprFunction* f, NotNull<D
         if (attr->refinedType)
             visitType(attr->refinedType);
     }
+
+    // Luwu try expressions: the function runs when it's called, not in the `try` around it
+    std::vector<OpenTry> enclosingTries = std::move(openTries);
+    openTries.clear();
 
     if (FFlag::LuwuDefaultArguments)
     {
@@ -1466,6 +1497,7 @@ DataFlowResult DataFlowGraphBuilder::visitFunction(AstExprFunction* f, NotNull<D
     // g() --> function: address
     // g() --> 5
     visit(f->body);
+    openTries = std::move(enclosingTries);
 
     return {defArena->freshCell(f->debugname, f->location), nullptr};
 }
@@ -1570,50 +1602,62 @@ DataFlowResult DataFlowGraphBuilder::visitExpr(AstExprMatch* m)
     {
         PushScope ps{scopeStack, matchScope};
         visitMatchSubject(m->subject);
-        visitMatchArmValues(m->arms, 0);
+        visitMatchArmValues(m->arms);
     }
 
     outer->inherit(matchScope);
     return {defArena->freshCell(Symbol{}, m->location), nullptr};
 }
 
-// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `arms[index]` and the arms after it, as an if-else
-// expression whose `else` is the rest. A last arm that matches every value is the only way out of the rest.
-void DataFlowGraphBuilder::visitMatchArmValues(const AstArray<AstMatchArm>& arms, size_t index)
+// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): each arm and the arms after it run as an if-else expression
+// whose `else` is the rest. A last arm that matches every value is the only way out of the rest. This loops over the arms
+// because recursing once per arm overflows the stack on a long `match`.
+void DataFlowGraphBuilder::visitMatchArmValues(const AstArray<AstMatchArm>& arms)
 {
-    if (index == arms.size)
-        return;
-
-    const AstMatchArm& arm = arms.data[index];
-    if (!arm.condition)
+    struct Branch
     {
-        visitExpr(arm.value);
-        return;
+        DfgScope* thenScope;
+        DfgScope* restScope;
+    };
+
+    std::vector<Branch> branches;
+
+    for (size_t index = 0; index < arms.size; ++index)
+    {
+        const AstMatchArm& arm = arms.data[index];
+        if (!arm.condition)
+        {
+            visitExpr(arm.value);
+            break;
+        }
+
+        DfgScope* thenScope = makeChildScope();
+        if (arm.clauses.size == 0)
+            visitExpr(arm.condition);
+
+        {
+            PushScope ps{scopeStack, thenScope};
+            visitIfClauses(arm.clauses);
+            visitExpr(arm.value);
+        }
+
+        if (index + 1 == arms.size && arm.catchAll)
+        {
+            currentScope()->inherit(thenScope);
+            break;
+        }
+
+        DfgScope* restScope = makeChildScope();
+        branches.push_back({thenScope, restScope});
+        // The arms after this one are visited inside `restScope`
+        scopeStack.push_back(restScope);
     }
 
-    DfgScope* thenScope = makeChildScope();
-    if (arm.clauses.size == 0)
-        visitExpr(arm.condition);
-
+    for (auto branch = branches.rbegin(); branch != branches.rend(); ++branch)
     {
-        PushScope ps{scopeStack, thenScope};
-        visitIfClauses(arm.clauses);
-        visitExpr(arm.value);
+        scopeStack.pop_back();
+        join(currentScope(), branch->thenScope, branch->restScope);
     }
-
-    if (index + 1 == arms.size && arm.catchAll)
-    {
-        currentScope()->inherit(thenScope);
-        return;
-    }
-
-    DfgScope* restScope = makeChildScope();
-    {
-        PushScope ps{scopeStack, restScope};
-        visitMatchArmValues(arms, index + 1);
-    }
-
-    join(currentScope(), thenScope, restScope);
 }
 
 // Luwu Do Expressions (rfcs/control-flow/do-expressions.md): the block always ends in a `give`, `return`, `break` or `continue`, so
@@ -1731,9 +1775,32 @@ ControlFlow DataFlowGraphBuilder::visit(AstStatGive* g)
 
 DataFlowResult DataFlowGraphBuilder::visitExpr(AstExprTry* t)
 {
+    DfgScope* outer = currentScope();
+    openTries.push_back(OpenTry{outer});
     visitExpr(t->expr);
 
+    OpenTry closed = std::move(openTries.back());
+    openTries.pop_back();
+
+    for (const auto& [symbol, versions] : closed.versions)
+        outer->bindings[symbol] = defArena->phi(versions);
+
     return {defArena->freshCell(Symbol{}, t->location), nullptr};
+}
+
+void DataFlowGraphBuilder::recordTryAssignment(Symbol symbol, DefId assigned)
+{
+    for (OpenTry& open : openTries)
+    {
+        std::optional<DefId> before = open.outer->lookup(symbol);
+        if (!before)
+            continue; // declared inside this `try`
+
+        std::vector<DefId>& versions = open.versions[symbol];
+        if (versions.empty())
+            versions.push_back(*before);
+        versions.push_back(assigned);
+    }
 }
 
 // Luwu ok operators: nothing refines through a chain or a `?`
@@ -1836,6 +1903,7 @@ DefId DataFlowGraphBuilder::visitLValue(AstExprLocal* l, DefId incomingDef)
         DefId updated = defArena->freshCell(l->local, l->location, containsSubscriptedDefinition(incomingDef));
         scope->bindings[l->local] = updated;
         captures[l->local].allVersions.push_back(updated);
+        recordTryAssignment(l->local, updated);
         return updated;
     }
     else
@@ -1849,6 +1917,7 @@ DefId DataFlowGraphBuilder::visitLValue(AstExprGlobal* g, DefId incomingDef)
     DefId updated = defArena->freshCell(g->name, g->location, containsSubscriptedDefinition(incomingDef));
     scope->bindings[g->name] = updated;
     captures[g->name].allVersions.push_back(updated);
+    recordTryAssignment(g->name, updated);
     return updated;
 }
 
@@ -1956,6 +2025,15 @@ void DataFlowGraphBuilder::visitType(AstTypeFunction* f)
     visitGenericPacks(f->genericPacks);
     visitTypeList(f->argTypes);
     visitTypePack(f->returnTypes);
+    visitErrorHint(f->errorHint);
+}
+
+// Luwu try expressions: the `! E` after a return type is resolved like the return type, and a `typeof(...)` in it needs
+// a def like one there
+void DataFlowGraphBuilder::visitErrorHint(AstType* errorHint)
+{
+    if (errorHint)
+        visitType(errorHint);
 }
 
 void DataFlowGraphBuilder::visitType(AstTypeTypeof* t)

@@ -46,7 +46,7 @@ enum
 // * Kn - VM proto constant slot, n in 0..2^23-1
 // * UPn - VM function upvalue slot, n in 0..199
 // * A, B, C, D, E, F, G are instruction arguments
-enum class IrCmd : uint8_t
+enum class IrCmd : uint16_t
 {
     NOP,
 
@@ -684,6 +684,11 @@ enum class IrCmd : uint8_t
     // A: UPn
     GET_UPVALUE,
 
+    // Load an upvalue of another function
+    // A: pointer (Closure)
+    // B: unsigned int (upvalue index)
+    GET_CLOSURE_UPVALUE,
+
     // Store TValue into a function upvalue
     // A: UPn
     // B: TValue
@@ -756,12 +761,12 @@ enum class IrCmd : uint8_t
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_OBJECT_CLASS,
 
-    // Luwu Symbols (rfcs/symbols.md): guard against a symbol not being a value of a specific symbol class
-    // A: int (the symbol's `extra`, which holds its declaration's id)
+    // Luwu Tags (rfcs/tags.md): guard against a tag not being a value of a specific tag class
+    // A: int (the tag's `extra`, which holds its declaration's id)
     // B: pointer (LuauClass, the expected class)
     // C: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
-    CHECK_SYMBOL_CLASS,
+    CHECK_TAG_CLASS,
 
     // Try to get the address of an instance member (field) on a Luwu Classes object using the cached
     // member slot at the given bytecode position, or jump if the slot is stale (out of range for
@@ -862,7 +867,7 @@ enum class IrCmd : uint8_t
     // Luwu Classes (rfcs/classes): guard that NEWOBJECT's FIELDS form can construct this class
     // natively, as a plain member-by-member copy. The compiler guarantees the class's shape (see
     // VM_CASE(LOP_NEWOBJECT)). Two things are left to check at runtime:
-    //  - the class isn't a symbol class (Luwu Symbols, rfcs/symbols.md), whose values aren't objects,
+    //  - the class isn't a tag class (Luwu Tags, rfcs/tags.md), whose values aren't objects,
     //  - the class has no constant defaults to preserve, and
     //  - if its `__init` is private, the construction happens inside the class
     //    (luaR_checkprivateconstructor's rule).
@@ -891,6 +896,38 @@ enum class IrCmd : uint8_t
     // A: pointer (LuauClass)
     NEW_OBJECT_DEFAULTS,
 
+    // Luwu Tags (rfcs/tags.md): guard that NEWTAG can build a tag of this class natively: the class is a tag class whose
+    // statement has implemented its traits (LuauClass::traitspending), and a private constructor is the running
+    // closure's class's (CHECK_CLASS_FIELDS_CONSTRUCTIBLE's rule). Jumps if a check fails; the VM then raises the error.
+    // A: pointer (LuauClass)
+    // B: block/vmexit/undef
+    CHECK_CLASS_TAG_CONSTRUCTIBLE,
+
+    // Luwu Tags (rfcs/tags.md): the `extra` word of a tag of a tag class holding one payload (luaY_settag): the class's
+    // declaration id, the payload's integer mode and the payload's tag. Jumps when the payload is nil, which takes the
+    // field's default, or one that's boxed.
+    // A: pointer (LuauClass)
+    // B: tag (the payload's)
+    // C: int (the payload's extra)
+    // D: block/vmexit
+    NEW_TAG_EXTRA,
+
+    // Luwu Tags (rfcs/tags.md): NEW_TAG_EXTRA for a tag made by a constructor (`Some` of `tag Some(value: T)`), whose
+    // `extra` holds the declaration id. Jumps when the payload is one that's boxed. A nil payload is stored.
+    // A: int (the constructor's extra)
+    // B: tag (the payload's)
+    // C: int (the payload's extra)
+    // D: block/vmexit
+    MAKE_TAG_EXTRA,
+
+    // Luwu Tags (rfcs/tags.md): the TValue of a tag holding the unboxed payload A: its value, the `extra` word B
+    // (NEW_TAG_EXTRA) and LUA_TGCTAG when the payload is a GC object, LUA_TTAG otherwise. It's stored whole, so a
+    // later load of the register isn't stalled by narrower stores.
+    // A: TValue (the payload)
+    // B: int (extra)
+    // C: tag (the payload's)
+    TAG_TVALUE,
+
     // Try to get the address of a static member on a Luwu Classes class object using the cached
     // member slot at the given bytecode position, or jump if the slot is stale (out of range for
     // static members, or doesn't name the expected member) -- see rfcs/classes
@@ -912,12 +949,12 @@ enum class IrCmd : uint8_t
     TRY_OBJECT_NAMECALL_ADDR,
 
     // Guard against access at specified offset with [min, max) range of bytes overflowing the buffer length
-    // When base offset source number is provided, instruction will additionally validate that the integer and double versions of base are exact
+    // When guard value is provided, instruction will additionally validate that it holds an exact integer value
     // A: pointer (buffer)
     // B: int (base offset)
     // C: int (access range min inclusive)
     // D: int (access range max exclusive)
-    // E: double/undef (base offset source double)
+    // E: double/undef (optional guard value)
     // F: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_BUFFER_LEN,
@@ -1004,6 +1041,7 @@ enum class IrCmd : uint8_t
     // A: Rn (function, followed by arguments)
     // B: int (argument count or -1 to use all arguments up to stack top)
     // C: int (result count or -1 to preserve all results and adjust stack top)
+    // D: int (optional, 1 when the call counts towards runtime inlining)
     // Note: return values are placed starting from Rn specified in 'A'
     CALL,
 
@@ -1201,6 +1239,20 @@ enum class IrCmd : uint8_t
     // C: int (LBC_WRAPRESULT_OK or LBC_WRAPRESULT_ERR)
     FALLBACK_WRAPRESULT,
 
+
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): LOP_SETPOSITIONAL, through
+    // the interpreter's implementation. Runs no Luau code, but raises when the position can't be written.
+    // A: unsigned int (bytecode instruction index)
+    // B: Rn (value)
+    // C: Rn (object)
+    FALLBACK_SETPOSITIONAL,
+
+    // Luwu Tags (rfcs/tags.md): LOP_DECLARETAG. Runs no Luau code, but can run the collector.
+    // A: unsigned int (bytecode instruction index)
+    // B: Rn (the tag: written, and read without LBC_DECLARETAG_NEW)
+    // C: Rn (the function computing the field's default) or undef
+    // D: int (LBC_DECLARETAG_* flags)
+    FALLBACK_DECLARETAG,
 
     // Instruction that passes value through, it is produced by constant folding and users substitute it with the value
     // A: operand of any type
@@ -1692,10 +1744,11 @@ struct BytecodeTypeInfo
 
 struct ValueRestoreLocation
 {
-    IrOp op;             // Operand representing the location (Rn/Kn)
-    IrValueKind kind;    // The kind of value at the restore location
-    IrCmd conversionCmd; // Type conversion instruction that was used to store the value at the restore location
-    bool lazy;           // This location comes from a DSE hint and is emitted on demand (see StoreLocationHint)
+    IrOp op;                                  // Operand representing the location (Rn/Kn)
+    IrValueKind kind;                         // The kind of value at the restore location
+    IrCmd conversionCmd;                      // Type conversion instruction that was used to store the value at the restore location
+    bool lazy;                                // This location comes from a DSE hint and is emitted on demand (see StoreLocationHint)
+    uint32_t sourceInstIdx = kInvalidInstIdx; // Instruction that is the source of the conversion
 };
 
 struct StoreLocationHint
@@ -1714,6 +1767,8 @@ struct VmExitStoreRecord
 struct VmExitStoreInfo
 {
     uint8_t reg = 0;
+    // The register's tag when only its value is stored: the tag store was removed because the tag was already known
+    uint8_t expectedTag = kUnknownTag;
     SmallVector<VmExitStoreRecord, 2> stores;
 };
 
@@ -1761,6 +1816,7 @@ struct IrFunction
     LoweringStats* stats = nullptr;
 
     bool recordCounters = false; // Taken from CompilationOptions for easy access
+    bool recordCallHits = false; // Calls with a feedback slot count towards runtime inlining
 
     uint64_t jitRngState = 0; // PCG32 state for NOP padding; seeded per-function in lowerFunction
 

@@ -87,7 +87,7 @@ void initFunctions(NativeContext& context)
     context.libm_tanh = tanh;
 
     context.forgLoopTableIter = forgLoopTableIter;
-    context.barrierSymbol = barrierSymbol;
+    context.barrierTag = barrierTag;
     context.forgLoopNodeIter = forgLoopNodeIter;
     context.forgLoopNonTableFallback = forgLoopNonTableFallback;
     context.forgLoopNonTableFallback_DEPRECATED = forgLoopNonTableFallback_DEPRECATED;
@@ -102,6 +102,9 @@ void initFunctions(NativeContext& context)
     context.callFallback = callFallback;
     context.tailcallFallback = tailcallFallback;
 
+    context.callPrologRecordHit = callPrologRecordHit;
+    context.callFallbackRecordHit = callFallbackRecordHit;
+
     context.executeGETGLOBAL = executeGETGLOBAL;
     context.executeSETGLOBAL = executeSETGLOBAL;
     context.executeGETTABLEKS = executeGETTABLEKS;
@@ -113,6 +116,7 @@ void initFunctions(NativeContext& context)
     context.executeNEWCLASSMEMBER = executeNEWCLASSMEMBER;
     context.executeINITTRAITS = executeINITTRAITS;
     context.executePRESIZETABLE = executePRESIZETABLE;
+    context.executeDECLARETAG = executeDECLARETAG;
     context.executeGETQUALIFIED = executeGETQUALIFIED;
     context.executeGETPOSITIONAL = executeGETPOSITIONAL;
     context.executeTABLEBUNDLE = executeTABLEBUNDLE;
@@ -120,6 +124,7 @@ void initFunctions(NativeContext& context)
     context.executePUSH = executePUSH;
     context.executePOP = executePOP;
     context.executeWRAPRESULT = executeWRAPRESULT;
+    context.executeSETPOSITIONAL = executeSETPOSITIONAL;
     context.executeGETVARARGSMultRet = executeGETVARARGSMultRet;
     context.executeGETVARARGSConst = executeGETVARARGSConst;
     context.executeDUPCLOSURE = executeDUPCLOSURE;

@@ -111,15 +111,15 @@ static const std::unordered_set<std::string> kUnreachableTypeFunctions{"refine",
 // hierarchy root rather than telling someone that `Dog` is an external type.
 static const char* externTypeNoun(TypeId t)
 {
-    const char* kind = get<ExternType>(t) ? luwuNominalKind(t) : nullptr;
-    return kind ? kind : "external type";
+    std::optional<LuwuNominalKind> kind = get<ExternType>(t) ? luwuNominalKindOf(t) : std::nullopt;
+    return kind ? luwuNominalKindName(*kind) : "external type";
 }
 
-// Luwu Classes (rfcs/classes): objects, classes and traits have members (fields and functions). Tables and embedder
-// types have keys.
+// Luwu Classes (rfcs/classes): objects, tags, classes, traits and vectors have members (fields and functions).
+// Tables and embedder types have keys.
 static const char* memberNoun(TypeId t)
 {
-    return luwuNominalKind(t) ? "Member" : "Key";
+    return luwuNominalKindOf(t) ? "Member" : "Key";
 }
 
 // Luwu: the libraries every Luau runtime has. Their tables are named `typeof(debug)` and so on, which is what
@@ -232,6 +232,39 @@ static std::string describeLuauOnlyMember(const LuauOnlyMember& member, bool inL
     return message + "; diagnostics for it may be limited.";
 }
 
+static std::string readThroughAny(const std::string& library, const std::string& key)
+{
+    return "(" + library + " :: any)." + key;
+}
+
+static bool isEnvironmentLibraryMember(const std::string& qualified)
+{
+    for (const char* member : kEnvironmentLibraryMembers)
+    {
+        if (qualified == member)
+            return true;
+    }
+    return false;
+}
+
+std::optional<std::string> UnknownProperty::suggestedExpression() const
+{
+    std::optional<std::string> library = standardLibraryName(follow(table));
+    if (!library)
+        return std::nullopt;
+
+    const std::string qualified = *library + "." + key;
+    for (const LuauOnlyMember& member : kLuauOnlyLibraryMembers)
+    {
+        if (qualified == member.name)
+            return language == Language::Luwu ? std::optional<std::string>{member.luwuEquivalent} : std::nullopt;
+    }
+
+    if (isEnvironmentLibraryMember(qualified))
+        return readThroughAny(*library, key);
+    return std::nullopt;
+}
+
 static std::string describeMissingLibraryMember(const std::string& library, const std::string& key, bool inLuwuFile)
 {
     const std::string qualified = library + "." + key;
@@ -241,15 +274,12 @@ static std::string describeMissingLibraryMember(const std::string& library, cons
             return describeLuauOnlyMember(member, inLuwuFile);
     }
 
-    for (const char* member : kEnvironmentLibraryMembers)
+    if (isEnvironmentLibraryMember(qualified))
     {
-        if (qualified == member)
-        {
-            return "This environment doesn't support '" + qualified + "'.\n\n" +
-                   "Help (environment-specific API):\n"
-                   "  - Some environments add '" + key + "' to the '" + library + "' library; this one doesn't\n"
-                   "  - To use it where it exists, read it through 'any': '(" + library + " :: any)." + key + "'";
-        }
+        return "This environment doesn't support '" + qualified + "'.\n\n" +
+               "Help (environment-specific API):\n"
+               "  - Some environments add '" + key + "' to the '" + library + "' library; this one doesn't\n"
+               "  - To use it where it exists, read it through 'any': '" + readThroughAny(library, key) + "'";
     }
     return "The '" + library + "' library has no member '" + key + "'";
 }
@@ -307,7 +337,7 @@ static std::optional<std::string> classTraitValueMismatch(TypeId given, TypeId w
     if (!givenIsValue)
         return std::nullopt;
 
-    bool otherRoot = (givenRoot->name == "class" || givenRoot->name == "trait") && givenRoot->name != wantedEtv->name;
+    bool otherRoot = (givenRoot->name == "class" || givenRoot->name == "trait" || givenRoot->name == "tag") && givenRoot->name != wantedEtv->name;
     if (!otherRoot)
         return std::nullopt;
 
@@ -337,6 +367,8 @@ static std::string valueOrObjectInWords(TypeId t, const char* kind, bool endsMes
         words = std::string("the ") + kind + " " + name;
     else if (std::string(kind) == "trait")
         words = "an object that implements " + name;
+    else if (luwuNominalKindOf(t) == LuwuNominalKind::Tag)
+        words = "a tag made by " + name;
     else
         words = "an object of class " + name;
 
@@ -388,7 +420,7 @@ static std::optional<std::string> tableOrStringNoun(TypeId wanted)
 // parameter as a table shape (`next` wants `{+ [K]: V +}`). Say what the value is instead of comparing it to that shape.
 static std::optional<std::string> luwuNominalWhereTableExpected(TypeId given, TypeId wanted)
 {
-    const char* kind = luwuNominalKind(given);
+    std::optional<LuwuNominalKind> kind = luwuNominalKindOf(given);
     if (!kind)
         return std::nullopt;
 
@@ -396,11 +428,26 @@ static std::optional<std::string> luwuNominalWhereTableExpected(TypeId given, Ty
     if (!wantedNoun)
         return std::nullopt;
 
-    std::string_view plural = "objects";
-    if (std::string_view(kind) == "class")
+    std::string_view plural;
+    switch (*kind)
+    {
+    case LuwuNominalKind::Object:
+        plural = "objects";
+        break;
+    case LuwuNominalKind::Tag:
+    case LuwuNominalKind::TagConstructor:
+        plural = "tags";
+        break;
+    case LuwuNominalKind::Class:
         plural = "classes";
-    else if (std::string_view(kind) == "trait")
+        break;
+    case LuwuNominalKind::Trait:
         plural = "traits";
+        break;
+    case LuwuNominalKind::Vector:
+        plural = "vectors";
+        break;
+    }
 
     return "Expected this to be " + *wantedNoun + ", but got " + describeLuwuNominalValue(given) + "; " + std::string(plural) + " are not tables";
 }
@@ -443,17 +490,15 @@ static std::optional<ObjectAgainstDeclaration> classifyObjectAgainstDeclaration(
             continue;
         }
 
-        const char* kind = luwuNominalKind(option);
         const ExternType* etv = get<ExternType>(option);
-        if (!etv || !kind || std::string_view(kind) != "object")
+        if (!etv || !isMadeByClass(option))
             return std::nullopt;
 
         ++objectCount;
 
         // the `object` root itself has no relation
         std::optional<TypeId> declaration = declaringValueOf(option);
-        const char* declarationKind = declaration ? luwuNominalKind(*declaration) : nullptr;
-        bool typedByTrait = declarationKind && std::string_view(declarationKind) == "trait";
+        bool typedByTrait = declaration && luwuNominalKindOf(*declaration) == LuwuNominalKind::Trait;
 
         // isSubclass also answers whether the object's class implements a trait, through `needs` too
         if (declarationObject && isSubclass(etv, declarationObject))
@@ -496,14 +541,16 @@ static std::optional<std::string> classComparisonHelp(const CannotCompareUnrelat
     if (!declarationEtv || !relation)
         return std::nullopt;
 
-    const char* kind = luwuNominalKind(declarationValue);
-    bool isTrait = kind && std::string_view(kind) == "trait";
+    bool isTrait = luwuNominalKindOf(declarationValue) == LuwuNominalKind::Trait;
     const std::string& name = declarationEtv->name;
     std::string display = nominalDisplayName(declarationValue).value_or(name);
+    const std::optional<LuwuNominalKind> madeByDeclaration = luwuNominalKindOfMade(declarationValue);
 
     std::string checkFunction = isTrait ? "class.implements" : "class.isinstance";
     std::string check = checkFunction + "(" + objectName.value_or("value") + ", " + declarationSpelling.value_or(name) + ")";
     std::string subject = objectName ? "'" + *objectName + "'" : "the value";
+    const bool comparesTag = luwuNominalKindOf(objectSide) == LuwuNominalKind::Tag;
+    const std::string noun = comparesTag ? "tag" : "object";
     std::string narrowLine = "To narrow " + subject + " into a '" + name + "', use '" + check + "'";
 
     std::vector<std::string> lines;
@@ -515,7 +562,7 @@ static std::optional<std::string> classComparisonHelp(const CannotCompareUnrelat
         if (std::optional<TypeId> declaration = declaringValueOf(objectSide))
         {
             std::string objectClass = nominalDisplayName(*declaration).value_or(objectEtv->name);
-            lines.push_back("the type annotation '" + toString(objectSide) + "' refers to an object of '" + objectClass + "'");
+            lines.push_back("the type annotation '" + toString(objectSide) + "' refers to " + (comparesTag ? "a tag" : "an object") + " of '" + objectClass + "'");
         }
         if (isTrait)
         {
@@ -524,20 +571,20 @@ static std::optional<std::string> classComparisonHelp(const CannotCompareUnrelat
         }
         else
         {
-            lines.push_back("'" + display + "' is a class itself (what you call to make '" + name + "' objects)");
+            lines.push_back("'" + display + "' is a class itself (what you call to make '" + name + "' " + (madeByDeclaration == LuwuNominalKind::Tag ? "tags" : "objects") + ")");
             lines.push_back("A '" + toString(objectSide) + "' cannot be a '" + name + "'");
         }
         break;
     }
     case ObjectAgainstDeclaration::AnyObject:
-        lines.push_back(isTrait ? "An object cannot be a trait" : "An object cannot be a class");
+        lines.push_back((comparesTag ? "A tag" : "An object") + std::string(isTrait ? " cannot be a trait" : " cannot be a class"));
         lines.push_back(narrowLine);
         break;
     case ObjectAgainstDeclaration::CouldBe:
     case ObjectAgainstDeclaration::Is:
     {
         bool is = *relation == ObjectAgainstDeclaration::Is;
-        std::string object = objectName ? "the object '" + *objectName + "'" : "the object";
+        std::string object = "the " + noun + (objectName ? " '" + *objectName + "'" : "");
 
         std::string claim = is ? " is a '" : " could be a '";
         std::string itself = "the class itself";
@@ -553,7 +600,7 @@ static std::optional<std::string> classComparisonHelp(const CannotCompareUnrelat
     }
     }
 
-    std::string help = std::string("Help (") + (isTrait ? "comparing trait with object" : "comparing class with object of class") + "):";
+    std::string help = std::string("Help (") + (isTrait ? "comparing trait with " + noun : "comparing class with " + noun + " of class") + "):";
     for (const std::string& line : lines)
         help += "\n  - " + line;
 
@@ -1007,7 +1054,7 @@ static std::optional<std::string> missingReflectedOperator(TypeId lhsTy, TypeId 
     rhsTy = follow(rhsTy);
 
     bool lhsIsPrimitive = get<PrimitiveType>(lhsTy) || get<SingletonType>(lhsTy);
-    if (!isObjectType(rhsTy) || !lhsIsPrimitive)
+    if (!isLuwuNominalValue(rhsTy) || !lhsIsPrimitive)
         return std::nullopt;
 
     std::optional<std::string> reflected = reflectedOperatorName("__" + function);
@@ -1250,7 +1297,7 @@ struct ErrorConverter
             case UnknownSymbol::Qualifier::PrivateMemberType:
                 return "Type '" + e.name + "' is private to '" + e.module + "'; only code in '" + e.module + "' can name it";
             case UnknownSymbol::Qualifier::SelfMemberType:
-                return "Write 'Self." + e.name + "' here: in its class, a member type is named through 'Self'";
+                return "Write 'Self." + e.name + "' here: a member type a class gets from its trait is named through 'Self'";
             case UnknownSymbol::Qualifier::Unknown:
                 break;
             }
@@ -1286,13 +1333,21 @@ struct ErrorConverter
             if (e.fieldOfItsObjects)
             {
                 std::string name = Luau::toString(t);
-                Helpifier{e.showHelp}.appendTo(
-                    message,
-                    "object field",
-                    {std::string(e.functionOfItsObjects ? "Function '" : "Field '") + e.key + "' is a member of objects of class '" + name +
-                     "'; did you mean to access it on an object of '" +
-                     name + "' instead of the class?"}
-                );
+                // Luwu Tags (rfcs/tags.md): `Some.value` reads the field of the tags `Some` makes
+                bool isConstructor = luwuNominalKindOf(t) == LuwuNominalKind::TagConstructor;
+                const bool makesTags = luwuNominalKindOfMade(t) == LuwuNominalKind::Tag;
+                if (isConstructor)
+                    Helpifier{e.showHelp}.appendTo(
+                        message, "tag field", {"'" + e.key + "' is a member of the tags '" + name + "(...)' makes, not of '" + name + "' itself"}
+                    );
+                else
+                    Helpifier{e.showHelp}.appendTo(
+                        message,
+                        makesTags ? "tag field" : "object field",
+                        {std::string(e.functionOfItsObjects ? "Function '" : "Field '") + e.key + "' is a member of " +
+                         (makesTags ? "tags" : "objects") + " of class '" + name + "'; did you mean to access it on " +
+                         (makesTags ? "a tag" : "an object") + " of '" + name + "' instead of the class?"}
+                    );
             }
             return message;
         }
@@ -2145,6 +2200,63 @@ struct ErrorConverter
         return luaIntegerUseMessage(e.language, e.name);
     }
 
+    std::string operator()(const ClassTypeofSpelling& e) const
+    {
+        const std::string kind = e.isTrait ? "trait" : "class";
+        const std::string spelling =
+            e.nameable ? "'" + kind + "<" + e.className + ">'" : "'" + kind + "<T>', where T is the type of '" + e.className + "' objects,";
+        const std::string target = e.isTrait ? "the trait '" + e.className + "'" : "the class of '" + e.className + "'";
+        return "Use " + spelling + " instead of '" + e.written + "' to get " + target;
+    }
+
+    std::string operator()(const ScopedFieldPlacement& e) const
+    {
+        const char* modifier = toString(e.placement);
+        const std::string member = e.traitName + "." + e.field;
+        std::string requirement = "shared";
+        if (e.placement == AstClassMemberPlacement::Default)
+            requirement = "a field of each object";
+        else if (e.placement == AstClassMemberPlacement::Static)
+            requirement = "static";
+
+        return "'" + member + "' must be " + requirement + " for '" + e.className + "' to implement '" + e.traitName + "': write '" +
+               (modifier ? std::string(modifier) + " " : "") + member + " = value'";
+    }
+
+    std::string operator()(const MetamethodMissingSelf& e) const
+    {
+        return "Add 'self' before '" + e.parameter + "': '" + e.metamethod + "' gets the table as its first argument";
+    }
+
+    std::string operator()(const ImpossiblePattern& e) const
+    {
+        std::string message = e.value + " can never be " + e.className + ": it's '" + toString(e.valueType) + "'";
+        if (e.missingTry)
+            message += ". Write 'try' before the call to test its result";
+        return message;
+    }
+
+    std::string operator()(const LoopVariableMistake& e) const
+    {
+        return e.message;
+    }
+
+    std::string operator()(const SealedTraitImplemented& e) const
+    {
+        return format(
+            "'%s' can't %s %s '%s': only the variants declared in its body can",
+            e.user.c_str(),
+            e.userIsTrait ? "need" : "implement",
+            e.traitIsEnum ? "enum" : "trait",
+            e.trait.c_str()
+        );
+    }
+
+    std::string operator()(const UnsharedTagComparison& e) const
+    {
+        return toString(e.problem);
+    }
+
     std::string operator()(const NoTypeUse& e) const
     {
         Helpifier helpifier{e.showHelp};
@@ -2197,26 +2309,42 @@ struct ErrorConverter
 
     std::string operator()(const PositionalDestructuring& e) const
     {
+        if (e.zeroOnObject)
+            return "Attempt to access a tag-only field on an object; did you mean position '.1' instead?";
+        if (e.positionOnTag)
+            return "Tags only have position '.0'; did you mean '.0' instead?";
         if (e.bundleSize)
             return "'" + e.className + "' has no position " + std::to_string(e.position + 1) + "; it holds " + MismatchWording::countValues(*e.bundleSize);
+        if (e.notObject && e.needsNarrowing)
+        {
+            std::string value = e.valueName.empty() ? "the value" : "'" + e.valueName + "'";
+            return "'" + e.className + "' has no positions; narrow " + value + " into something that has positions first";
+        }
         if (e.notObject && e.inPattern)
             return "'" + e.className + "' has no positions; destructure it by index with '.[...]' instead";
         if (e.notObject)
             return "'" + e.className + "' has no positions; index it with '[" + std::to_string(e.position + 1) + "]' instead";
 
-        if (!e.parameters)
+        if (!e.positions)
             return "'" + e.className + "' can't be destructured positionally without a primary constructor; take its fields by name with '.{...}'";
 
-        std::string result = "'" + e.className + "' has no position " + std::to_string(e.position + 1) + "; its primary constructor takes ";
-        if (e.parameters->empty())
-            return result + "no parameters";
+        // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the positions objects
+        // can read, which a primary constructor or the fields' `position(n)` gave
+        std::vector<std::string> readable;
+        for (size_t i = 0; i < e.positions->size(); ++i)
+            if (!(*e.positions)[i].empty())
+                readable.push_back("." + std::to_string(i + 1) + " ('" + (*e.positions)[i] + "')");
 
-        result += "only ";
-        for (size_t i = 0; i < e.parameters->size(); ++i)
+        std::string result = "'" + e.className + "' has no position " + std::to_string(e.position + 1) + "; ";
+        if (readable.empty())
+            return result + "its objects have no positions";
+
+        result += readable.size() == 1 ? "its objects have position " : "its objects have positions ";
+        for (size_t i = 0; i < readable.size(); ++i)
         {
             if (i > 0)
-                result += i + 1 == e.parameters->size() ? " and " : ", ";
-            result += "'" + (*e.parameters)[i] + "'";
+                result += i + 1 == readable.size() ? " and " : ", ";
+            result += readable[i];
         }
         return result;
     }
@@ -2562,7 +2690,7 @@ bool TypeMismatch::operator==(const TypeMismatch& rhs) const
 
 bool TypeMismatch::Explained::operator==(const Explained& rhs) const
 {
-    return wantedExpansion == rhs.wantedExpansion && givenExpansion == rhs.givenExpansion && notation == rhs.notation;
+    return wantedExpansion == rhs.wantedExpansion && givenExpansion == rhs.givenExpansion && notation == rhs.notation && wraps == rhs.wraps;
 }
 
 bool UnknownSymbol::operator==(const UnknownSymbol& rhs) const
@@ -2581,6 +2709,11 @@ static std::vector<std::string> typeNamesInScope(const Scope& scope)
             names.push_back(name);
         for (const auto& [name, _] : s->privateTypeBindings)
             names.push_back(name);
+        for (const Scope* body = s; body; body = body->enclosingBody)
+        {
+            for (const auto& [name, _] : body->nestedDeclarations)
+                names.push_back(name);
+        }
     }
     return names;
 }
@@ -2615,8 +2748,11 @@ UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& r
     }
 
     // Luwu Nested Declarations (rfcs/nested-declarations.md): `Response.Success.X` qualifies `X` with `Response.Success`
-    std::string module = reference.prefixKey();
-    std::string member = reference.name.value;
+    return unknownMemberType(scope, reference.prefixKey(), reference.name.value);
+}
+
+UnknownSymbol unknownMemberType(const Scope& scope, std::string module, std::string member)
+{
     UnknownSymbol error{module + "." + member, UnknownSymbol::Context::Type};
 
     for (const Scope* s = &scope; s; s = s->parent.get())
@@ -2711,6 +2847,46 @@ bool LuaIntegerUse::operator==(const LuaIntegerUse& rhs) const
     return name == rhs.name && language == rhs.language;
 }
 
+bool ClassTypeofSpelling::operator==(const ClassTypeofSpelling& rhs) const
+{
+    return className == rhs.className && isTrait == rhs.isTrait && written == rhs.written && nameable == rhs.nameable;
+}
+
+bool ScopedFieldPlacement::operator==(const ScopedFieldPlacement& rhs) const
+{
+    return traitName == rhs.traitName && field == rhs.field && className == rhs.className && placement == rhs.placement;
+}
+
+bool MetamethodMissingSelf::operator==(const MetamethodMissingSelf& rhs) const
+{
+    return metamethod == rhs.metamethod && parameter == rhs.parameter;
+}
+
+bool ImpossiblePattern::operator==(const ImpossiblePattern& rhs) const
+{
+    return value == rhs.value && className == rhs.className && *valueType == *rhs.valueType && missingTry == rhs.missingTry;
+}
+
+bool LoopVariableMistake::Fix::operator==(const Fix& rhs) const
+{
+    return title == rhs.title && range == rhs.range && replacement == rhs.replacement;
+}
+
+bool LoopVariableMistake::operator==(const LoopVariableMistake& rhs) const
+{
+    return message == rhs.message && fix == rhs.fix;
+}
+
+bool SealedTraitImplemented::operator==(const SealedTraitImplemented& rhs) const
+{
+    return user == rhs.user && userIsTrait == rhs.userIsTrait && trait == rhs.trait && traitIsEnum == rhs.traitIsEnum;
+}
+
+bool UnsharedTagComparison::operator==(const UnsharedTagComparison& rhs) const
+{
+    return problem == rhs.problem;
+}
+
 bool NoTypeUse::operator==(const NoTypeUse& rhs) const
 {
     return use == rhs.use && name == rhs.name && origin == rhs.origin && originMessage == rhs.originMessage && showHelp == rhs.showHelp;
@@ -2733,8 +2909,9 @@ bool ConstructorReadByName::operator==(const ConstructorReadByName& rhs) const
 
 bool PositionalDestructuring::operator==(const PositionalDestructuring& rhs) const
 {
-    return className == rhs.className && position == rhs.position && parameters == rhs.parameters && notObject == rhs.notObject &&
-           inPattern == rhs.inPattern && bundleSize == rhs.bundleSize;
+    return className == rhs.className && position == rhs.position && positions == rhs.positions && notObject == rhs.notObject &&
+           inPattern == rhs.inPattern && needsNarrowing == rhs.needsNarrowing && valueName == rhs.valueName && bundleSize == rhs.bundleSize &&
+           zeroOnObject == rhs.zeroOnObject && positionOnTag == rhs.positionOnTag;
 }
 
 bool PrivateConstructorAccess::operator==(const PrivateConstructorAccess& rhs) const
@@ -2823,7 +3000,7 @@ bool IncorrectGenericParameterCount::operator==(const IncorrectGenericParameterC
 
 bool SyntaxError::operator==(const SyntaxError& rhs) const
 {
-    return message == rhs.message;
+    return message == rhs.message && fixes == rhs.fixes;
 }
 
 bool CodeTooComplex::operator==(const CodeTooComplex&) const
@@ -3086,8 +3263,8 @@ bool TypeInstantiationCountMismatch::operator==(const TypeInstantiationCountMism
            maximumTypes == rhs.maximumTypes && providedTypePacks == rhs.providedTypePacks && maximumTypePacks == rhs.maximumTypePacks;
 }
 
-GenericBoundsMismatch::GenericBoundsMismatch(const std::string_view genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet)
-    : genericName(genericName)
+GenericBoundsMismatch::GenericBoundsMismatch(std::string genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet)
+    : genericName(std::move(genericName))
     , lowerBounds(lowerBoundSet.take())
     , upperBounds(upperBoundSet.take())
 {
@@ -3328,6 +3505,8 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
                        std::is_same_v<T, LuaIntegerUse>)
     {
     }
+    else if constexpr (std::is_same_v<T, ImpossiblePattern>)
+        e.valueType = clone(e.valueType);
     else if constexpr (std::is_same_v<T, InconsistentReturn>)
     {
         e.othersReturn = clone(e.othersReturn);
@@ -3337,6 +3516,11 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
     {
     }
     else if constexpr (std::is_same_v<T, PositionalDestructuring>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, LoopVariableMistake> || std::is_same_v<T, ClassTypeofSpelling> ||
+                       std::is_same_v<T, ScopedFieldPlacement> || std::is_same_v<T, MetamethodMissingSelf> ||
+                       std::is_same_v<T, SealedTraitImplemented> || std::is_same_v<T, UnsharedTagComparison>)
     {
     }
     else if constexpr (std::is_same_v<T, UninitializableClassField>)

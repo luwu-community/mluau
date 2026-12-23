@@ -769,7 +769,24 @@ bool ConstraintSolver::reduceRecursiveReturnsWithLowerBounds()
             if (!free || !inferredReturnSlots.contains(slot))
                 continue;
 
-            argument = free->lowerBound;
+            // A lower bound that leads back to this or another return slot gives the reduction nothing new. Taking it
+            // would count as progress on every pass and keep the solver from ever stopping.
+            TypeId bound = follow(free->lowerBound);
+            DenseHashSet<TypeId> visited{nullptr};
+            visited.insert(slot);
+            while (const FreeType* boundFree = get<FreeType>(bound))
+            {
+                if (!inferredReturnSlots.contains(bound) || visited.contains(bound))
+                    break;
+                visited.insert(bound);
+                bound = follow(boundFree->lowerBound);
+            }
+
+            const bool boundIsReturnSlot = get<FreeType>(bound) && inferredReturnSlots.contains(bound);
+            if (boundIsReturnSlot)
+                continue;
+
+            argument = bound;
             cgraph->removeDependencyOf(slot, c.get());
             unblocked = true;
         }
@@ -781,7 +798,10 @@ bool ConstraintSolver::reduceRecursiveReturnsWithLowerBounds()
 void ConstraintSolver::finalizeTypeFunctions()
 {
     // At this point, we've generalized. Let's try to finish reducing as much as we can, we'll leave warning to the typechecker
-    for (auto [t, constraint] : typeFunctionsToFinalize)
+
+    // Luwu: this loops over a copy because reducing a type function can add another one to the map.
+    const InsertionOrderedMap<TypeId, const Constraint*> toFinalize = typeFunctionsToFinalize;
+    for (const auto& [t, constraint] : toFinalize)
     {
         TypeId ty = follow(t);
         if (get<TypeFunctionInstanceType>(ty))
@@ -1057,6 +1077,8 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
         success = tryDispatch(*ptc, constraint, force);
     else if (auto inpc = get<InstantiateNominalPropConstraint>(*constraint))
         success = tryDispatch(*inpc, constraint, force);
+    else if (auto dvc = get<DefaultValueConstraint>(*constraint))
+        success = tryDispatch(*dvc, constraint, force);
     else
         LUAU_ASSERT(false);
 
@@ -1872,7 +1894,10 @@ void ConstraintSolver::fillInDiscriminantTypes(
         {
             std::optional<TypeId> positive = i < call.discriminantTypes.size() ? call.discriminantTypes[i] : std::nullopt;
             TypeId refined = builtinTypes->noRefineType;
-            if (positive && oneWayArgument != i)
+            // Luwu Tags (rfcs/tags.md): the value can still hold the tag another run of the declaration made
+            const ExternType* tag = positive ? get<ExternType>(follow(*positive)) : nullptr;
+            bool mayBeAnotherRuns = tag && tag->isNewEachRun;
+            if (positive && oneWayArgument != i && !mayBeAnotherRuns)
                 refined = arena->addType(NegationType{*positive});
 
             emplaceType<BoundType>(asMutable(follow(*negative)), refined);
@@ -2103,6 +2128,19 @@ struct PendingTypeFunctionFinder : TypeOnceVisitor
     }
 };
 
+bool ConstraintSolver::mustWaitForArgument(const FunctionType& callee, TypePackId arguments, bool force) const
+{
+    return !force && callee.magic && callee.magic->unfilledArgument(arguments);
+}
+
+std::optional<TypeId> ConstraintSolver::magicSignature(const FunctionType& callee, TypePackId arguments)
+{
+    if (!callee.magic)
+        return std::nullopt;
+
+    return callee.magic->signatureFor(NotNull{this}, arguments);
+}
+
 bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<const Constraint> constraint, bool force)
 {
     TypeId fn = follow(c.fn);
@@ -2210,6 +2248,16 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
     const FunctionType* ftv = get<FunctionType>(fn);
     if (ftv)
     {
+        // Luwu: the solver retries an unblocked constraint on every pass. A write to a table never unblocks a blocked one.
+        if (mustWaitForArgument(*ftv, argsPack, force))
+            return false;
+
+        if (std::optional<TypeId> signature = magicSignature(*ftv, argsPack))
+        {
+            fn = *signature;
+            ftv = get<FunctionType>(fn);
+        }
+
         if (ftv->magic && c.callSite)
         {
             usedMagic = ftv->magic->infer(MagicFunctionCallContext{NotNull{this}, constraint, NotNull{c.callSite}, c.argsPack, result});
@@ -2568,6 +2616,13 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
     if (!ftv)
         return true;
 
+    // Luwu: a comparator's parameters get their types here. This constraint has to wait for the same argument as the call.
+    if (mustWaitForArgument(*ftv, argsPack, force))
+        return false;
+
+    if (std::optional<TypeId> signature = magicSignature(*ftv, argsPack))
+        ftv = get<FunctionType>(*signature);
+
     DenseHashMap<TypeId, TypeId> replacements{nullptr};
     DenseHashMap<TypePackId, TypePackId> replacementPacks{nullptr};
 
@@ -2774,6 +2829,15 @@ bool ConstraintSolver::tryDispatch(const HasPropConstraint& c, NotNull<const Con
     TypeId found = result.value_or(builtinTypes->anyType);
     if (std::optional<TypeId> signature = methodSignatureInItsBody(found, constraint))
         found = *signature;
+
+    // Luwu Generic Nominals (rfcs/generics-on-extern-types.md): an instantiation builds its members on first read, so
+    // a type function its template applies to the class's generics (`typevalue<T>`) is copied here, and reduced
+    const ExternType* subjectExtern = get<ExternType>(follow(subjectType));
+    if (FFlag::LuwuGenericNominals && subjectExtern && subjectExtern->genericTemplate)
+    {
+        InstantiationQueuer queuer{constraint->scope, constraint->location, this};
+        queuer.run(found);
+    }
 
     bind(constraint, resultType, found);
     return true;
@@ -3049,7 +3113,7 @@ bool ConstraintSolver::tryDispatchPositional(
     if (const UnionType* union_ = get<UnionType>(subjectType))
     {
         for (TypeId option : union_)
-            options.push_back(follow(option));
+            options.push_back(option);
     }
     else
     {
@@ -3059,16 +3123,18 @@ bool ConstraintSolver::tryDispatchPositional(
     std::vector<TypeId> results;
     for (TypeId option : options)
     {
-        if (get<AnyType>(option))
-        {
-            results.push_back(builtinTypes->anyType);
-            continue;
-        }
-
-        // Luwu bundles: a bundle's positions are its class's type arguments, and an intersection reads its bundles'
+        // Luwu bundles: a bundle's positions are its class's type arguments, and an intersection reads its bundles'. It
+        // reads the whole intersection, before positionalObjectType keeps only its first class.
         if (std::optional<TypeId> read = readBundlePosition(builtinTypes, NotNull{arena}, option, position))
         {
             results.push_back(*read);
+            continue;
+        }
+
+        option = positionalObjectType(option);
+        if (get<AnyType>(option))
+        {
+            results.push_back(builtinTypes->anyType);
             continue;
         }
 
@@ -3718,6 +3784,26 @@ bool ConstraintSolver::tryDispatch(const SimplifyConstraint& c, NotNull<const Co
     return true;
 }
 
+bool ConstraintSolver::tryDispatch(const DefaultValueConstraint& c, NotNull<const Constraint> constraint, bool force)
+{
+    TypeId defaultType = follow(c.defaultType);
+    if (isBlocked(defaultType) && !force)
+        return block(defaultType, constraint);
+
+    // `if ready then Status.Finished else Status.NotStarted` is a union of variants, which has to be known in full
+    if (const UnionType* options = get<UnionType>(defaultType); options && !force)
+    {
+        for (TypeId option : options->options)
+        {
+            if (isBlocked(option))
+                return block(option, constraint);
+        }
+    }
+
+    bind(constraint, c.resultType, typeOfDefaultValue(NotNull{arena}, builtinTypes, defaultType));
+    return true;
+}
+
 bool ConstraintSolver::tryDispatch(const PushFunctionTypeConstraint& c, NotNull<const Constraint> constraint)
 {
     // NOTE: This logic could probably be combined with that of
@@ -3809,10 +3895,35 @@ bool ConstraintSolver::tryDispatch(const InstantiateNominalPropConstraint& c, No
         return true;
     }
 
+    std::vector<TypeId> typeParams = c.typeParams;
+    std::vector<TypeId> typeArguments = c.typeArguments;
+
+    // Luwu Traits (rfcs/classes/traits.md): a qualified read whose receiver wasn't solved during constraint generation
+    if (c.selfReceiver)
+    {
+        TypeId receiver = follow(c.selfReceiver->receiver);
+        if (isBlocked(receiver) && !force)
+            return block(receiver, constraint);
+
+        const ExternType* traitType = get<ExternType>(follow(c.templateType));
+        std::optional<TypeId> object = selfClassOfReceiver(builtinTypes, receiver);
+
+        // Without a class for `Self`, the function stays generic over it
+        if (!object || !traitType || !traitType->traitInfo)
+        {
+            bind(constraint, c.target, templateProp);
+            return true;
+        }
+
+        SelfSubstitution self = selfFunctionSubstitution(*traitType->traitInfo, c.selfReceiver->function, c.selfReceiver->scoped, *object);
+        typeParams.insert(typeParams.end(), self.params.begin(), self.params.end());
+        typeArguments.insert(typeArguments.end(), self.args.begin(), self.args.end());
+    }
+
     ApplyTypeFunction applyTypeFunction{arena};
 
-    for (size_t i = 0; i < c.typeParams.size() && i < c.typeArguments.size(); ++i)
-        applyTypeFunction.typeArguments[c.typeParams[i]] = c.typeArguments[i];
+    for (size_t i = 0; i < typeParams.size() && i < typeArguments.size(); ++i)
+        applyTypeFunction.typeArguments[typeParams[i]] = typeArguments[i];
 
     for (size_t i = 0; i < c.typePackParams.size() && i < c.typePackArguments.size(); ++i)
         applyTypeFunction.typePackArguments[c.typePackParams[i]] = c.typePackArguments[i];
@@ -4076,6 +4187,22 @@ bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Co
     return true;
 }
 
+// Whether following the tables of `ty`'s metatables, a metatable whose table is another metatable, leads back to one of
+// them. `x = setmetatable(setmetatable(x, {}), {})` with `x` unknown makes such a cycle.
+static bool metatableTablesCycle(TypeId ty)
+{
+    DenseHashSet<TypeId> seen{nullptr};
+    while (const MetatableType* metatable = get<MetatableType>(ty))
+    {
+        if (seen.contains(ty))
+            return true;
+
+        seen.insert(ty);
+        ty = follow(metatable->table);
+    }
+    return false;
+}
+
 bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint, bool force)
 {
     iteratorTy = follow(iteratorTy);
@@ -4188,14 +4315,14 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
         // Luwu: the same goes for an unsealed table that another unsolved constraint can still change. `t = {}` then
         // `table.insert(t, { ... })` gives `t` its indexer only when that call is solved, and the call waits for its
         // argument's expected type first. Upstream iterates `t` before that and binds the loop's variables to the error
-        // type, which then hides every mistake made with them.
+        // type. Every mistake made with those variables is then hidden.
         if (iteratorTable->state == TableState::Unsealed && !force && hasUnresolvedConstraints(iteratorTy))
             return block(iteratorTy, constraint);
 
         // Luwu: once nothing else can change it, an unsealed table whose element type is still free holds exactly what
         // was put in it: the free type's lower bound. Settle the element type there, as `t[#t + 1] = v` does. Left free,
-        // the uses of the loop's variables become its upper bounds instead, so `for _, e in t do e.x end` decided what
-        // `t` held and reported the mismatch at the `table.insert` that put the real value in.
+        // the uses of the loop's variables become its upper bounds instead. `for _, e in t do e.x end` then decided what
+        // `t` held. The mismatch was reported at the `table.insert` that put the real value in.
         if (iteratorTable->state == TableState::Unsealed && !force && iteratorTable->indexer)
         {
             TypeId element = follow(iteratorTable->indexer->indexResultType);
@@ -4210,8 +4337,8 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
             std::vector<TypeId> expectedVariables;
             // Add an intersection ReduceConstraint for the indexer result type to denote it can't be nil
             // Luwu: `refine`, not `intersect`, from upstream 0.734 (`LuauIterableConstraintMutatesIterator`). `intersect` can't
-            // reduce over a generic, so iterating a `{ T }` left the value as an unreduced `intersect<T, ~nil>`, and
-            // `table.insert(t, value)` reported a generic bounds mismatch with an empty lower bound.
+            // reduce over a generic. Iterating a `{ T }` therefore left the value as an unreduced `intersect<T, ~nil>`.
+            // The error was a generic bounds mismatch with an empty lower bound at `table.insert(t, value)`.
             const TypeId intersectionWithNotNil = arena->addTypeFunction(
                 builtinTypes->typeFunctions->refineFunc, {iteratorTable->indexer->indexResultType, builtinTypes->notNilType}
             );
@@ -4302,8 +4429,9 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
     {
         // If the metatable does not contain a `__iter` metamethod, then we iterate over the table part of the metatable.
         // Upstream 0.749 (LuauIterableMetatableSelfReference): a degenerate metatable whose table is the type itself
-        // (`x = setmetatable(x, {})` with `x` unknown) would recurse until the stack overflows.
-        if (follow(iteratorMetatable->table) == iteratorTy)
+        // (`x = setmetatable(x, {})` with `x` unknown) would recurse until the stack overflows, and so would a longer
+        // cycle through metatables whose tables are metatables.
+        if (metatableTablesCycle(iteratorTy))
         {
             unpack(builtinTypes->errorType);
             return true;
@@ -4599,7 +4727,8 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
     else if (auto utv = get<UnionType>(subjectType))
     {
         std::vector<TypeId> blocked;
-        std::set<TypeId> options;
+        // Luwu: a TypeIds keeps insertion order. Upstream's std::set orders the options by address.
+        TypeIds options;
 
         for (TypeId ty : utv)
         {
@@ -4615,11 +4744,11 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
         if (options.empty())
             return {{}, std::nullopt};
         else if (options.size() == 1)
-            return {{}, *begin(options)};
+            return {{}, options.front()};
         else if (options.size() == 2 && !suppressSimplification)
         {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
+            TypeId one = options.front();
+            TypeId two = *(options.begin() + 1);
 
             // if we're in an lvalue context, we need the _common_ type here.
             if (context == ValueContext::LValue)
@@ -4629,14 +4758,15 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
         }
         // if we're in an lvalue context, we need the _common_ type here.
         else if (context == ValueContext::LValue)
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
+            return {{}, arena->addType(IntersectionType{options.take()})};
         else
-            return {{}, arena->addType(UnionType{std::vector<TypeId>(begin(options), end(options))})};
+            return {{}, arena->addType(UnionType{options.take()})};
     }
     else if (auto itv = get<IntersectionType>(subjectType))
     {
         std::vector<TypeId> blocked;
-        std::set<TypeId> options;
+        // Luwu: a TypeIds keeps insertion order. Upstream's std::set orders the options by address.
+        TypeIds options;
 
         for (TypeId ty : itv)
         {
@@ -4652,15 +4782,15 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
         if (options.empty())
             return {{}, std::nullopt};
         else if (options.size() == 1)
-            return {{}, *begin(options)};
+            return {{}, options.front()};
         else if (options.size() == 2 && !suppressSimplification)
         {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
+            TypeId one = options.front();
+            TypeId two = *(options.begin() + 1);
             return {{}, simplifyIntersection(constraint->scope, constraint->location, one, two)};
         }
         else
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
+            return {{}, arena->addType(IntersectionType{options.take()})};
     }
     else if (auto pt = get<PrimitiveType>(subjectType))
     {

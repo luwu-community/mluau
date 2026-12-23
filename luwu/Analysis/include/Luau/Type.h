@@ -373,6 +373,19 @@ struct MagicFunction
         return false;
     }
 
+    // Luwu: an argument whose type the call can't be solved against yet. The new solver puts the call off until the argument
+    // has one or until nothing else can make progress.
+    virtual std::optional<TypeId> unfilledArgument(TypePackId arguments) const
+    {
+        return std::nullopt;
+    }
+
+    // Luwu: the signature without generics to solve this call with when the arguments decide the generic types
+    virtual std::optional<TypeId> signatureFor(NotNull<struct ConstraintSolver> solver, TypePackId arguments) const
+    {
+        return std::nullopt;
+    }
+
     virtual ~MagicFunction() {}
 };
 
@@ -688,8 +701,12 @@ struct ClassFieldUserData final : ClassUserData
 {
     std::set<Name> fieldNames;
     // Luwu Destructuring (rfcs/destructuring.md): the fields a positional pattern `.(a, b)` reads, the primary
-    // constructor's parameters in order. Unset when the class has no primary constructor.
+    // constructor's parameters in order unless the class gives positions
+    // (rfcs/classes/positional-fields-pattern-matching-destructuring.md). Unset when the class has neither.
     std::optional<std::vector<Name>> positionalFields;
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): a trait's positions on
+    // the class values of the classes implementing it, by name, "" for a skipped one
+    std::vector<Name> classValuePositionalFields;
 };
 
 struct Obj
@@ -825,6 +842,9 @@ struct ExternType
     // Luwu Nested Declarations (rfcs/nested-declarations.md): the declarations of the classes and traits nested in this
     // class or trait. Code in them isn't the class's code (isInsideClassDeclaration).
     std::vector<Location> nestedDefinitionLocations;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): how code reaches a nested class or trait (`List.Node`, or
+    // `Error.Argument` for `class InvalidArgument as Argument`), empty at the top level. `name` is the class's name alone.
+    Name path;
 
     /*
         If this ExternType is a class, contains the location of the class's `__init` method
@@ -854,6 +874,14 @@ struct ExternType
     // isNominalSubclass compares it, because the type function making them runs again in every module that uses it.
     std::shared_ptr<const GeneratedNominalKey> generatedKey;
 
+    // Luwu Enums (rfcs/nested-declarations.md): the class is a variant of the enum or trait it's declared in, the first of
+    // `implementedTraits`
+    bool isVariant = false;
+
+    // Luwu Tags (rfcs/tags.md): the tag is declared in a function or block and is new each time the declaration runs. A
+    // value of this type may hold another run's tag. A check that fails doesn't rule the type out.
+    bool isNewEachRun = false;
+
     // Luwu Traits (rfcs/classes/traits.md): set on the object type of a trait. A trait is modeled as a class whose object
     // type implementing classes are subtypes of.
     struct TraitInfo
@@ -862,6 +890,10 @@ struct ExternType
         std::map<Name, bool> expectations;
         // Whether the trait takes parameters, which keeps `needs` from implying it.
         bool hasParameters = false;
+        // Luwu Enums (rfcs/nested-declarations.md): the trait is an enum, and whether only its variants can implement or
+        // need it (AstStatClass::isSealed)
+        bool isEnum = false;
+        bool isSealed = false;
         // Whether the trait's members are written with `public`/`private` (all or none of them are), so a message showing
         // one of them as a class would write it says which.
         bool hasAccessSpecifiers = false;
@@ -901,9 +933,18 @@ struct ExternType
         // The trait's members that objects of implementing classes read and their class values don't
         // (`inherit(objects)`, `inherit(own & objects)`)
         std::set<Name> notOnClassValues;
+        // Luwu Tags (rfcs/tags.md): only tag classes get the members in this set: the ones tags read and objects do not, as
+        // with `inherit(tags)`
+        std::set<Name> notOnObjects;
+        // Luwu Tags (rfcs/tags.md): tag classes never get the members in this set: the ones objects read and tags do not, as
+        // with `inherit(objects)`
+        std::set<Name> notOnTags;
         // The trait's members that implementing classes' values have and the trait's value doesn't (`inherit(classes)`
         // without `own`), which `props` of the trait's value type leaves out
         Props classesOnlyProps;
+        // The trait's metamethods that implementing classes' values use as their own (`static function __lt(a, b)`,
+        // `inherit(classes) function __len(cls)`), which go in each class value's metatable
+        Props classValueMetamethods;
         // The trait's members that each trait needing it gets (`inherit(traits)`), as those traits' values read them
         Props forTraitsProps;
         // The members the trait expects of the traits needing it (`expect inherit(traits)`). A trait a class implements has
@@ -1513,10 +1554,11 @@ struct BuiltinTypes
 
     // Every nominal-type root, for logic that reasons about the whole extern
     // lattice rather than one type (e.g. the normalizer's top/unknown checks).
-    // These are the parentless extern-type tops: userdata/class/object/vector, and trait with traits enabled.
+    // These are the parentless extern-type tops: userdata/class/object/vector, trait with traits enabled, and tag with
+    // tags enabled.
     struct NominalRoots
     {
-        std::array<TypeId, 5> roots;
+        std::array<TypeId, 6> roots;
         size_t count;
 
         const TypeId* begin() const
@@ -1557,6 +1599,9 @@ public:
     const TypeId functionType;
     const TypeId externType;
     const TypeId objectType;
+    // Luwu Tags (rfcs/tags.md): the top of tag values (`Continue`, `Wins(40)`, `Some(1)`), a root of its own.
+    // Tags and objects are both made by classes and share what that gives them (see LuwuNominalKind).
+    const TypeId tagType;
     const TypeId classType;
     // Luwu Traits (rfcs/classes/traits.md): the top of trait values (`trait Name` binds one). It is its own root, not a
     // `class`: a trait can't be constructed or passed to `class.isinstance`.
@@ -1641,6 +1686,10 @@ TypePackId bundlePositionPack(NotNull<TypeArena> arena, const ExternType* etv);
 
 // Luwu bundles: the 0-based position the property name `name` reads (`"1"` is 0), or nullopt when it isn't a position
 std::optional<size_t> bundlePositionOfName(const std::string& name);
+
+// Luwu Traits (rfcs/classes/traits.md): the instantiation of `nominal`'s generic declaration that `cls` is, extends,
+// implements or needs, or nullptr. The caller compares the type arguments, which may differ from `nominal`'s.
+const ExternType* findNominalSupertype(const ExternType* cls, const ExternType* nominal);
 
 // Luwu Traits (rfcs/classes/traits.md): a trait, or an intersection of traits. Two of these may share instances even when neither is a subtype
 // of the other, unlike two classes, which are final.

@@ -77,10 +77,13 @@ struct WrittenClassModifier
         Expect,
         Target,
         Access,
+        // Luwu Enums (rfcs/nested-declarations.md): `variant` or `associated`
+        Variant,
         Scoped,
         Placement,
         Final,
         Const,
+        Position,
     };
 
     Rank rank;
@@ -133,7 +136,7 @@ private:
 
     static ParseResult finishParse(Parser& p, AstStatBlock* root, const char* buffer, size_t bufferSize);
 
-    bool blockFollow(const Lexeme& l);
+    static bool blockFollow(const Lexeme& l);
     // Luwu: extra `end` recovery (see Parser::parse)
     static ParseResult parseOnce(
         const char* buffer,
@@ -145,6 +148,8 @@ private:
         std::vector<Location>* extraEndSuspects
     );
     void noteEndClosing(const Position& openerBegin);
+    void noteDedentedClassEnd(const Location& classStart, const Location& header, AstName name);
+    bool reportDedentedClassEnd(const Location& outerStart, const char* outerKind, const Location& outerKeyword);
     void skipExtraEnd();
     bool blockEnds();
     bool classBodyEnds();
@@ -278,6 +283,7 @@ private:
 
     // Reports an attribute written as `@...` in a Luau or Lua module on a position upstream can't parse attributes on.
     void checkAttributeLanguage(const Location& location, const char* attributeName, bool hasArguments, AstAttr::Context context);
+    void addCommentAttributeFix(const Location& location);
 
     // attributes local function Name funcbody
     // attributes function funcname funcbody
@@ -377,7 +383,7 @@ private:
 
     // `declared` parses the shape of a `declare class` (see AstStatDeclareClass) and returns the AstStatClass for it.
     // Luwu Traits (rfcs/classes/traits.md): `isTrait` parses `trait Name ... end`, which is a class with trait members.
-    // Luwu Symbols (rfcs/symbols.md): `symbolKind` parses a bodyless `symbol Name` or a symbol class.
+    // Luwu Tags (rfcs/tags.md): `tagKind` parses a bodyless `tag Name` or a tag class.
     AstStat* parseClassStat(
         const Location& start,
         bool exported,
@@ -385,18 +391,38 @@ private:
         const AstArray<AstAttr*>& classAttributes = {nullptr, 0},
         bool declared = false,
         bool isTrait = false,
-        AstSymbolKind symbolKind = AstSymbolKind::None,
-        AstLocal* outerClassLocal = nullptr
+        AstTagKind tagKind = AstTagKind::None,
+        AstLocal* outerClassLocal = nullptr,
+        const std::optional<Name>& memberName = std::nullopt,
+        bool isEnum = false
     );
 
-    // Luwu Symbols (rfcs/symbols.md): `symbol Name`, `symbol A, B` or `symbol Name(...) ... end`, with the current token
-    // after `symbol`
-    AstStat* parseSymbolStat(const Location& start, bool exported, const Location& symbolLocation, const AstArray<AstAttr*>& attributes);
-    // Luwu Symbols (rfcs/symbols.md): whether the symbol whose name is the current lexeme declares a symbol class
-    bool symbolDeclaresClass();
-    // Luwu Symbols (rfcs/symbols.md): reports the unmatched `end` the chunk stopped at when it follows a bodyless symbol and
-    // functions, which most likely meant to close a symbol class. Returns whether it did.
-    bool reportEndAfterBodylessSymbol(AstStatBlock* chunk);
+    // Luwu Tags (rfcs/tags.md): parses what follows `tag` in `tag Name`, `tag A, B`, `tag Name(value: T)`, or
+    // `tag class Name ... end`
+    AstStat* parseTagStat(const Location& start, bool exported, const Location& tagLocation, const AstArray<AstAttr*>& attributes);
+    // Luwu Tags (rfcs/tags.md): gives every tag of `tag A, B implements C` the traits written after the last one
+    void shareTagListTraits(const std::vector<AstStatClass*>& tags);
+    AstExpr* copyTraitPath(AstExpr* path);
+    // Luwu Tags (rfcs/tags.md): reports a tag with a field in a comma list
+    void reportFieldInTagList(const std::vector<AstStatClass*>& tags);
+    // Luwu Tags (rfcs/tags.md): consumes the `class` of `tag class Name` and returns which kind of tag is declared
+    AstTagKind parseTagKind();
+    // Luwu Tags (rfcs/tags.md): what comes after the `)` that ends `tag Name(value: T)`
+    enum class OneValueTagTail
+    {
+        // code of the enclosing block or body
+        Enclosing,
+        // an `end` that closes nothing else
+        ExtraEnd,
+        // members indented under the tag, and an `end` in its column
+        Body,
+    };
+    OneValueTagTail oneValueTagTail(const Location& start);
+    // Whether the token after `end` is indented as part of the body around the declaration
+    bool enclosingBodyContinuesAfter(const Location& end, const Lexeme& next) const;
+    // Luwu Tags (rfcs/tags.md): reports the unmatched `end` the chunk stopped at when it follows a tag without a body and
+    // functions. That `end` most likely meant to close a tag class. Returns whether it reported one.
+    bool reportEndAfterBodylessTag(AstStatBlock* chunk);
 
     // Luwu Traits (rfcs/classes/traits.md): the entries of an `implements` or `needs` list, after the keyword.
     AstArray<AstClassTraitRef> parseClassTraitRefs(bool allowArgs, AstClassPrimaryConstructor* primaryConstructor);
@@ -408,12 +434,26 @@ private:
     // Luwu Nested Declarations (rfcs/nested-declarations.md): whether a `type`, `class` or `trait` declaration starts here in a
     // class or trait body
     bool nestedClassDeclarationFollows();
+    bool nestedClassKeywordFollowsEquals();
+    // Luwu Enums (rfcs/nested-declarations.md): makes the variants declared in `cls`'s body implement or need it
+    // (AstStatClass::variantOf), once `cls` is built
+    void markVariants(AstStatClass* cls);
+    // Luwu Enums (rfcs/nested-declarations.md): reports an `implements` or `needs` entry in `root`'s declaration that names
+    // a sealed trait declared there. Given a top-level class or trait.
+    void reportSealedTraitRefs(AstStatClass* root);
 
     // Luwu Traits (rfcs/classes/traits.md): reports a member's modifiers written out of order or twice
     void reportClassModifierOrder(const std::vector<WrittenClassModifier>& written);
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md)
+    bool numericalFieldNameFollows(const Lexeme& lexeme);
+    bool classPositionFollows();
+    AstClassPositionModifier parseClassPositionModifier();
+    Name parseClassNumericalFieldName(const std::optional<AstClassPositionModifier>& modifier);
+    void reportClassPositions(const AstStatClass& cls);
 
     // Luwu Traits (rfcs/classes/traits.md): `inherit(own & classes)`, from `inherit`, which a `(` follows
     AstClassInheritPattern* parseClassInheritPattern(bool isTrait);
+    void addListTraitFix(const Lexeme& name, const Location& start, bool parenthesized, const char* listKeyword);
     // Luwu Traits (rfcs/classes/traits.md): a pattern no keyword spells, which the runtime and Analysis can't run yet
 
     // Luwu Classes (rfcs/classes): parse a class's primary constructor parameter list, e.g. the
@@ -526,6 +566,8 @@ private:
     // `allowAttributes` is set for parameter lists only; a `local` or `for` binding cannot carry
     // attributes (an attribute on a local goes above the `local` keyword, on the statement).
     Binding parseBinding(bool isConst = false, bool allowDefault = false, bool allowAttributes = false);
+    // the annotation and default after a binding's name
+    Binding parseBindingAfterName(const Name& name, bool isConst, bool allowDefault, const AstArray<AstAttr*>& attributes);
     AstArray<Position> extractAnnotationColonPositions(const TempVector<Binding>& bindings);
 
     // bindinglist ::= (binding | `...') {`,' bindinglist}
@@ -727,6 +769,9 @@ private:
     bool matchExpressionsAvailable();
     bool patternFollows();
     bool inheritsPatternFollows();
+    bool patternWithoutValueFollows();
+    bool reportPatternBindingName(const Name& binding);
+    AstExpr* parsePatternWithoutValue();
     AstExpr* parseMatchPatternExpr(AstExpr* value, AstLocal* subject, const Location& start, const std::string& written);
     Pattern parsePattern(const std::string& subject);
     PatternAlternative parsePatternAlternative(const std::optional<std::string>& subject);
@@ -764,12 +809,14 @@ private:
     AstExpr* fieldsCondition(AstLocal* local, const DestructureTarget& target, const Location& location);
     bool fieldsHaveTests(const DestructureTarget& target);
     bool targetBinds(const DestructureTarget& target, AstName name);
+    bool fieldBinds(const DestructureTarget& field, AstName name);
     bool patternBinds(const Pattern& pattern, AstName name);
     AstExpr* makeUnreachable(const Location& location);
     AstExpr* patternValue(AstLocal* local, const Pattern& pattern, AstName name, const Location& location);
     AstExpr* targetValue(AstLocal* local, const DestructureTarget& target, AstName name, const Location& location);
     AstExprMatchPattern* appendAlternativesTest(const Pattern& pattern, AstLocal* local, std::vector<AstStat*>& out, const Location& location);
     void collectBoundNames(const DestructureTarget& target, std::vector<Name>& names);
+    void appendPatternKeys(const DestructureTarget& target, const std::vector<Name>& names, std::vector<AstStat*>& out);
     bool literalPatternFollows();
     std::optional<AstExpr*> parseNothingValue();
     struct PatternBindings;
@@ -794,7 +841,7 @@ private:
     AstMatchSubject parseMatchSubject(const Location& start, AstExprTry* tried = nullptr, AstExpr* okSubject = nullptr);
     AstMatchArm parseMatchArmHead(AstLocal* subject);
     AstExpr* parseMatchArmValue(const char* introducer, bool& isContinue);
-    AstStatBlock* parseMatchArmBlock();
+    AstStatBlock* parseMatchArmBlock(bool isElse);
     bool skipArmBeingTyped(bool report, const char* message);
     void recordArmContinues(AstArray<AstMatchArm>& arms, const std::vector<size_t>& continues);
     bool parseCaseHead(AstLocal* subject, std::vector<AstIfClause>& chain);
@@ -842,6 +889,7 @@ private:
 
     // stringinterp ::= <INTERP_BEGIN> exp {<INTERP_MID> exp} <INTERP_END>
     AstExpr* parseInterpString();
+    AstExpr* parseInterpDoubleBrace(const Location& location);
 
     // TypeInstantiation ::= `<' `<' [TypeList] `>' `>'
     AstArray<AstTypeOrPack> parseTypeInstantiationExpr(CstTypeInstantiation* cstNodeOut = nullptr, Location* endLocationOut = nullptr);
@@ -964,6 +1012,14 @@ private:
     // Luwu: an error with a note at `noteLocation` (ParseError::Note)
     void reportWithNote(const Location& location, const Location& noteLocation, const std::string& noteMessage, const char* format, ...)
         LUAU_PRINTF_ATTR(5, 6);
+    void addFixToReported(const Location& location, ParseError::Fix fix);
+    // Luwu: attaches a fix that writes `replacement` over the code at `range`, titled "Replace 'x' with 'y'", "Insert 'y'" or
+    // "Remove 'x'". Removed code takes the spaces around it, and words that would touch are kept apart.
+    void addEditToReported(const Location& location, const Location& range, std::string replacement);
+    // Luwu: the source code at `location`. It counts lines, so call it only for errors.
+    std::string sourceAt(const Location& location) const;
+    void addConfusableFix();
+    void reportDestructuringNeedsKeyword(const Location& location);
 
     void reportNameError(const char* context);
 
@@ -1121,6 +1177,8 @@ private:
     AstNameTable& names;
 
     std::vector<Comment> commentLocations;
+    // Luwu: whether a `<<<<<<<` was skipped and its `>>>>>>>` wasn't yet, so the markers between them aren't reported again
+    bool insideMergeConflict = false;
     std::vector<HotComment> hotcomments;
 
     // Luwu Attributes (rfcs/attributes-for-types-variables-fields-classes.md): the `--@[...]` comments between the
@@ -1134,6 +1192,9 @@ private:
 
     // Luwu: where the statement being parsed starts (see nextLineStartsStatement)
     Position statementStart{0, 0};
+
+    // Luwu: where the statement or declaration whose body is being parsed starts, or nullopt at the top level
+    std::optional<Position> enclosingBodyStart;
 
     unsigned int recursionCounter;
     // Luwu Nested Declarations (rfcs/nested-declarations.md): how many class bodies the declaration being parsed is in
@@ -1266,6 +1327,15 @@ private:
 
     // Luwu: `end`s that may be extra, each indented past the opener it closes with the block's code continuing after it
     std::vector<Location> extraEndSuspects;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the last nested class closed by a dedented `end`
+    struct DedentedClassEnd
+    {
+        Location header;
+        AstName name;
+        Position end;
+    };
+    std::optional<DedentedClassEnd> dedentedClassEnd;
     // Luwu: in a recovery parse, the `end` to report as extra and skip
     std::optional<Location> extraEnd;
 
@@ -1278,6 +1348,9 @@ private:
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the operands of patterns whose node a pattern's
     // plain-code meaning already uses (useOperand)
     DenseHashSet<AstExpr*> usedPatternOperands{nullptr};
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the hidden local holding each computed key that
+    // appendPatternKeys read once
+    DenseHashMap<AstExpr*, AstLocal*> patternKeyLocals{nullptr};
 
     // Luwu Traits (rfcs/classes/traits.md): the class or trait whose body is being parsed, which `Self` refers to
     struct SelfClassContext
@@ -1295,6 +1368,31 @@ private:
         bool inParameters = false;
     };
     std::optional<SelfClassContext> selfClass;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a name written in a class or trait body. A declaration
+    // nested in the body can come after the name, so names are matched to declarations when each body ends.
+    struct BodyName
+    {
+        // an AstExprGlobal, an AstExprLocal for a local declared outside the body, or an AstTypeReference
+        AstNode* node;
+        AstName name;
+        // The bodies whose declarations the name can mean, by depth. A local declared in a body is found before the
+        // declarations of the bodies around it. A body's declarations can't be named in its `implements` or `needs` list.
+        size_t minDepth;
+        size_t maxDepth;
+        // the name is assigned to, which a class or trait can't be
+        bool isAssigned = false;
+    };
+    std::vector<BodyName> bodyNames;
+    // the size of localStack at the start of each body being parsed
+    std::vector<size_t> bodyLocals;
+    // each local's index in localStack, for the locals declared inside a body
+    DenseHashMap<AstLocal*, size_t> bodyLocalIndices{nullptr};
+    bool inTraitList = false;
+
+    void pushLocalInScope(AstLocal* local);
+    void recordBodyName(AstNode* node, AstName name, AstLocal* local);
+    void resolveBodyNames(const AstArray<AstClassNestedDeclaration>& declarations, AstName outerName, size_t namesBegin);
 
     // Luwu Nested Declarations (rfcs/nested-declarations.md): what the type being parsed is the type of, which says
     // where to move a `type X = T` written there instead (parseMisplacedTypeDeclaration)
@@ -1325,12 +1423,30 @@ private:
     };
 
     std::vector<ParseError> parseErrors;
+    // Luwu: whether the last report was left out because the error before it is at the same location
+    bool skippedReport = false;
+
+    // Luwu Traits (rfcs/classes/traits.md): the class or trait whose body is being parsed, for errors about its members
+    struct ClassBody
+    {
+        AstName name;
+        // where its header ends: the name, the primary constructor, and the trait list
+        Position headerEnd;
+        // whether the header lists traits with `implements` or `needs`
+        bool listsTraits = false;
+    };
+    std::optional<ClassBody> classBody;
 
     std::vector<unsigned int> matchRecoveryStopOnToken;
 
     // Luwu: the line of the last "Incomplete statement" error. A word still being typed (`n o` on the way to `n or`)
     // splits into several statements on one line, and only the first is reported.
     std::optional<unsigned> incompleteStatementLine;
+
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): a lexer at the bracket that closes each bracket a
+    // `match` probe scanned, by the offset after the opening bracket. Later probes jump over the span, so nested `match`
+    // subjects are scanned once.
+    std::unordered_map<unsigned int, Lexer> probedBracketCloses;
 
     // Luwu: where the parentheses around a return statement's first value open, for the error on `return (a, b)`
     Position returnValueParen = Position::missing();
@@ -1392,6 +1508,10 @@ private:
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): the next block is a `match` statement's arm, which ends where
     // the next arm starts (see parseMatchArmBlock)
     bool nextBlockIsMatchArm = false;
+    // Whether that arm is the `else`
+    bool nextBlockIsElseArm = false;
+    // Whether the statements being parsed are directly in a `case` or `when` arm. A `case` after them is the next arm.
+    bool inArmBeforeAnother = false;
 
     // Luwu Declare Statements (rfcs/declare-statements.md): whether the block being parsed may contain `declare`
     // (the top level, or a `do` block there), and what the next block parseBlockNoScope starts should allow.

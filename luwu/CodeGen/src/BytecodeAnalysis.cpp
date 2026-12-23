@@ -1588,9 +1588,10 @@ static void analyzeBytecodeTypesPass(
             case LOP_JUMPXMATCH:
             case LOP_SETOBJECTMEMBER:
             case LOP_PRESIZETABLE:
-            case LOP_SETQUALIFIED:
             case LOP_PUSH:
             case LOP_SETTABLEBUNDLE:
+            case LOP_SETQUALIFIED:
+            case LOP_SETPOSITIONAL:
                 break;
             case LOP_APPENDTABLE:
             {
@@ -1602,8 +1603,11 @@ static void analyzeBytecodeTypesPass(
             case LOP_GETQUALIFIED:
             case LOP_INITTRAITS:
             case LOP_GETTABLEBUNDLE:
+            case LOP_NEWTAG:
+            case LOP_MAKETAG:
+            case LOP_DECLARETAG:
             {
-                // Luwu: A gets INITTRAITS's count, GETQUALIFIED's function or GETTABLEBUNDLE's value
+                // Luwu: A gets INITTRAITS's count, GETQUALIFIED's function, GETTABLEBUNDLE's value, or a tag
                 int ra = LUAU_INSN_A(*pc);
                 regTags[ra] = LBC_TYPE_ANY;
                 bcType.result = regTags[ra];
@@ -1650,6 +1654,19 @@ static void analyzeBytecodeTypesPass(
                 // Luwu ok operators: A gets whether B is ok
                 int ra = LUAU_INSN_A(*pc);
                 regTags[ra] = LBC_TYPE_BOOLEAN;
+                bcType.result = regTags[ra];
+                break;
+            }
+            case LOP_CMPPROTO:
+                // The next call can belong to the body inlined after this guard instead of the NAMECALL
+                knownNextCallResult = LBC_TYPE_ANY;
+                break;
+            case LOP_GETCLOSUREUPVAL:
+            {
+                int ra = LUAU_INSN_A(*pc);
+
+                bcType.a = LBC_TYPE_FUNCTION;
+                regTags[ra] = LBC_TYPE_ANY;
                 bcType.result = regTags[ra];
                 break;
             }
@@ -1746,6 +1763,7 @@ static void visitBytecodeRegWrites(const IrFunction& function, const std::vector
     case LOP_LENGTH:
     case LOP_GETOBJECTMEMBER:
     case LOP_GETPOSITIONAL:
+    case LOP_GETCLOSUREUPVAL:
         visit(ra, function.bcTypes[pc].result);
         break;
     case LOP_NEWOBJECT:
@@ -1756,6 +1774,9 @@ static void visitBytecodeRegWrites(const IrFunction& function, const std::vector
     case LOP_INITTRAITS:
     case LOP_GETQUALIFIED:
     case LOP_GETTABLEBUNDLE:
+    case LOP_NEWTAG:
+    case LOP_MAKETAG:
+    case LOP_DECLARETAG:
         visit(ra, uint8_t(LBC_TYPE_ANY));
         break;
     case LOP_APPENDTABLE:
@@ -1884,12 +1905,12 @@ static bool updateLocalTypeCandidates(
         );
     }
 
-    // Luwu try expressions: resuming at a handler writes the caught error and where it was raised (see LOP_WRAPRESULT)
+    // Luwu try expressions: resuming at a handler writes the caught error and its `Err` (see LOP_WRAPRESULT)
     for (int i = 0; i < function.proto->sizetryranges; i++)
     {
         const LuauTryRange& range = function.proto->tryranges[i];
 
-        for (int reg = range.target; reg < range.target + 4; reg++)
+        for (int reg = range.target; reg < range.target + 2; reg++)
             recordWrite(reg, LBC_TYPE_ANY, int(range.handlerpc));
     }
 

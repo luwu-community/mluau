@@ -14,9 +14,10 @@
 #include "Luau/Counters.h"
 #include "Luau/Coverage.h"
 #include "Luau/FileUtils.h"
+#include "Luau/FlagPresets.h"
 #include "Luau/Flags.h"
-#include "Luau/JitInliner.h"
 #include "Luau/LuwonJsonCommand.h"
+#include "Luau/RuntimeInliner.h"
 #include "Luau/Profiler.h"
 #include "Luau/ReplRequirer.h"
 #include "Luau/Require.h"
@@ -53,7 +54,7 @@ constexpr int MaxTraversalLimit = 50;
 
 static bool codegen = false;
 static bool codegenCold = false;
-static bool jitInliner = false;
+static bool runtimeInlining = false;
 static int program_argc = 0;
 char** program_argv = nullptr;
 
@@ -210,8 +211,11 @@ void setupState(lua_State* L)
     if (codegen)
         Luau::CodeGen::create(L);
 
-    if (jitInliner)
-        Luau::JitInliner::setup(L);
+    if (runtimeInlining)
+        Luau::RuntimeInliner::setup(L);
+
+    if (codegen && runtimeInlining)
+        Luau::CodeGen::enableRuntimeCompilation(L, Luau::CodeGen::CompilationOptions{});
 
     luaL_openlibs(L);
     // Luwu ast library: parsing source into syntax tree nodes
@@ -704,7 +708,10 @@ static void displayHelp(const char* argv0)
     printf("  --codegen-perf: execute code using native code generation and profile using perf (only on Linux)\n");
     printf("  --program-args,-a: declare start of arguments to be passed to the Luau program\n");
     printf("  --fflags=<flags>: comma-separated list of fast flags to enable/disable (--fflags=true,false,LuauFlag1=true,LuauFlag2=false).\n");
-    printf("  --jit-inliner: enable JIT bytecode inliner\n");
+    printf("    A preset's name (fixes, recommended, new, workinprogress) turns on its flags.\n");
+    printf("  --fflag-preset=<name>: turn on a fast flag preset the way embedders do (fixes, recommended, new, workinprogress).\n");
+    printf("    --fflags after it can change single flags.\n");
+    printf("  --runtime-inlining: inline functions into the callers that run them often, while the program runs\n");
     printf("  --json <file>: write a .luwon data file as JSON (or --luwon-to-json)\n");
     printf("  --luwon <file>: write a JSON or JSONC file as a .luwon data file (or --json-to-luwon; '-' reads stdin for both)\n");
 }
@@ -798,13 +805,23 @@ int replMain(int argc, char** argv)
         {
             FFlag::DebugLuauTimeTracing.value = true;
         }
-        else if (strcmp(argv[i], "--jit-inliner") == 0)
+        else if (strcmp(argv[i], "--runtime-inlining") == 0)
         {
-            jitInliner = true;
+            runtimeInlining = true;
         }
         else if (strncmp(argv[i], "--fflags=", 9) == 0)
         {
             setLuauFlags(argv[i] + 9);
+        }
+        else if (strncmp(argv[i], "--fflag-preset=", 15) == 0)
+        {
+            Luau::FlagPreset preset;
+            if (!Luau::flagPresetFromName(argv[i] + 15, preset))
+            {
+                fprintf(stderr, "Error: Unknown fast flag preset '%s'.\n", argv[i] + 15);
+                return 1;
+            }
+            Luau::setFlagPreset(preset);
         }
         else if (strcmp(argv[i], "--program-args") == 0 || strcmp(argv[i], "-a") == 0)
         {

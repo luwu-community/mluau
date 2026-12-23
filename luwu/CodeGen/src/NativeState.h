@@ -90,7 +90,7 @@ struct NativeContext
 
     // Helper functions
     bool (*forgLoopTableIter)(lua_State* L, LuaTable* h, int index, TValue* ra) = nullptr;
-    void (*barrierSymbol)(lua_State* L, uint64_t value, int extra, int tag) = nullptr;
+    void (*barrierTag)(lua_State* L, uint64_t value, int extra, int tag) = nullptr;
     bool (*forgLoopNodeIter)(lua_State* L, LuaTable* h, int index, TValue* ra) = nullptr;
     int (*forgLoopNonTableFallback)(lua_State* L, int insnA, int aux) = nullptr;
     bool (*forgLoopNonTableFallback_DEPRECATED)(lua_State* L, int insnA, int aux) = nullptr;
@@ -117,6 +117,7 @@ struct NativeContext
     const Instruction* (*executeNEWCLASSMEMBER)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executeINITTRAITS)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executePRESIZETABLE)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
+    const Instruction* (*executeDECLARETAG)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executeGETQUALIFIED)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executeGETPOSITIONAL)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executeTABLEBUNDLE)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
@@ -124,10 +125,15 @@ struct NativeContext
     const Instruction* (*executePUSH)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executePOP)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executeWRAPRESULT)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
+    const Instruction* (*executeSETPOSITIONAL)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     void (*executeGETVARARGSMultRet)(lua_State* L, const Instruction* pc, StkId base, int rai) = nullptr;
     void (*executeGETVARARGSConst)(lua_State* L, StkId base, int rai, int b) = nullptr;
     const Instruction* (*executeDUPCLOSURE)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
     const Instruction* (*executePREPVARARGS)(lua_State* L, const Instruction* pc, StkId base, TValue* k) = nullptr;
+
+    // Versions of callProlog and callFallback for calls that count towards runtime inlining
+    Closure* (*callPrologRecordHit)(lua_State* L, TValue* ra, StkId argtop, int nresults) = nullptr;
+    Closure* (*callFallbackRecordHit)(lua_State* L, StkId ra, StkId argtop, int nresults) = nullptr;
 
     // Fast call methods, implemented in C
     luau_FastFunction luauF_table[256] = {};

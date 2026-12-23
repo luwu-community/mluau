@@ -233,7 +233,10 @@ TypeId instantiateGenericNominal(
     instantiation.relation = templateEtv->relation;
     instantiation.initLocation = templateEtv->initLocation;
     instantiation.nestedDefinitionLocations = templateEtv->nestedDefinitionLocations;
+    instantiation.path = templateEtv->path;
     instantiation.implementedTraits = templateEtv->implementedTraits;
+    instantiation.isVariant = templateEtv->isVariant;
+    instantiation.isNewEachRun = templateEtv->isNewEachRun;
     instantiation.traitInfo = templateEtv->traitInfo;
     instantiation.traitIntersection = templateEtv->traitIntersection;
     instantiation.genericTemplate = genericTemplate;
@@ -438,7 +441,25 @@ struct PendingMemberFinder : TypeOnceVisitor
 
     bool visit(TypeId ty, const TypeFunctionInstanceType& tfit) override
     {
-        if (tfit.state == TypeFunctionInstanceState::Unsolved)
+        // A type function of the template's generics alone (`keyof<T>`) reduces only in an instantiation, which
+        // substitutes them into a copy
+        bool ofGenericsAlone = std::all_of(
+                                   tfit.typeArguments.begin(),
+                                   tfit.typeArguments.end(),
+                                   [](TypeId argument)
+                                   {
+                                       return is<GenericType>(follow(argument));
+                                   }
+                               ) &&
+                               std::all_of(
+                                   tfit.packArguments.begin(),
+                                   tfit.packArguments.end(),
+                                   [](TypePackId argument)
+                                   {
+                                       return is<GenericTypePack>(follow(argument));
+                                   }
+                               );
+        if (tfit.state == TypeFunctionInstanceState::Unsolved && !ofGenericsAlone)
             found = ty;
         return !found;
     }

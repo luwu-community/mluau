@@ -34,6 +34,7 @@ LUAU_FASTFLAG(LuauInstantiateInSubtyping)
 LUAU_FASTFLAG(LuwuGenericNominals)
 LUAU_FASTFLAG(LuwuClasses)
 LUAU_FASTFLAG(LuwuTraits)
+LUAU_FASTFLAG(DebugLuwuTags)
 
 namespace Luau
 {
@@ -897,6 +898,7 @@ BuiltinTypes::BuiltinTypes()
     , functionType(arena->addType(Type{PrimitiveType{PrimitiveType::Function}, /*persistent*/ true}))
     , externType(arena->addType(Type{ExternType{"userdata", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
     , objectType(arena->addType(Type{ExternType{"object", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
+    , tagType(arena->addType(Type{ExternType{"tag", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
     , classType(arena->addType(Type{ExternType{"class", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
     , traitType(arena->addType(Type{ExternType{"trait", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
     , vectorType(arena->addType(Type{ExternType{"vector", {}, std::nullopt, std::nullopt, {}, {}, {}, {}}, /*persistent*/ true}))
@@ -960,9 +962,14 @@ TypePackId BuiltinTypes::errorRecoveryTypePack(TypePackId guess) const
 
 BuiltinTypes::NominalRoots BuiltinTypes::nominalRoots() const
 {
-    // Luwu Traits (rfcs/classes/traits.md): no value is a trait without traits, so `trait` stays out of the top
-    size_t count = FFlag::LuwuClasses && FFlag::LuwuTraits ? 5 : 4;
-    return {{externType, classType, objectType, vectorType, traitType}, count};
+    // Luwu Traits (rfcs/classes/traits.md): no value is a trait without traits, so `trait` stays out of the top. Luwu
+    // Tags (rfcs/tags.md): the same goes for `tag`.
+    NominalRoots roots{{externType, classType, objectType, vectorType}, 4};
+    if (FFlag::LuwuClasses && FFlag::LuwuTraits)
+        roots.roots[roots.count++] = traitType;
+    if (FFlag::LuwuClasses && FFlag::DebugLuwuTags)
+        roots.roots[roots.count++] = tagType;
+    return roots;
 }
 
 // A nominal type's root is its parent's root (or the parent itself, if the
@@ -1074,6 +1081,9 @@ const char* nominalValueKind(const ExternType& etv)
         return "class";
     if (rootEtv && rootEtv->name == "trait")
         return "trait";
+    // Luwu Tags (rfcs/tags.md): `Some` of `tag Some(value: T)`
+    if (rootEtv && rootEtv->name == "tag")
+        return "tag";
     return nullptr;
 }
 
@@ -1322,7 +1332,8 @@ static bool sameNominalTypeArg(TypeId a, TypeId b)
     return false;
 }
 
-static bool isSameGenericNominalInstantiation(const ExternType* a, const ExternType* b)
+// Whether two extern types come from one declaration, whatever their type arguments
+static bool isSameNominalDeclaration(const ExternType* a, const ExternType* b)
 {
     if (a->name != b->name || a->definitionModuleName != b->definitionModuleName || a->definitionLocation != b->definitionLocation)
         return false;
@@ -1331,7 +1342,12 @@ static bool isSameGenericNominalInstantiation(const ExternType* a, const ExternT
     // the same AstStatClass, so they share name, module and location. `root` is what tells them
     // apart (`class` vs `object`); without this, `local c: class<Cat> = someCat` and
     // `local o: Cat = Cat` both typecheck.
-    if (a->root != b->root)
+    return a->root == b->root;
+}
+
+static bool isSameGenericNominalInstantiation(const ExternType* a, const ExternType* b)
+{
+    if (!isSameNominalDeclaration(a, b))
         return false;
 
     if (a->instantiatedTypeParams.size() != b->instantiatedTypeParams.size())
@@ -1363,12 +1379,7 @@ static bool isSameGenericNominalInstantiation(const ExternType* a, const ExternT
 // up on the canonical extern type object.
 static bool isBareGenericNominalRoot(const ExternType* cls, const ExternType* parent)
 {
-    if (cls->name != parent->name || cls->definitionModuleName != parent->definitionModuleName || cls->definitionLocation != parent->definitionLocation)
-        return false;
-
-    // See isSameGenericNominalInstantiation: the class value and its object type are otherwise
-    // indistinguishable here.
-    if (cls->root != parent->root)
+    if (!isSameNominalDeclaration(cls, parent))
         return false;
 
     for (TypeId param : parent->instantiatedTypeParams)
@@ -1577,6 +1588,39 @@ static bool implementsTrait(const ExternType* cls, const ExternType* trait)
     }
 
     return false;
+}
+
+const ExternType* findNominalSupertype(const ExternType* cls, const ExternType* nominal)
+{
+    std::vector<const ExternType*> pending{cls};
+    DenseHashSet<const ExternType*> visited{nullptr};
+    visited.insert(cls);
+
+    auto push = [&](TypeId next)
+    {
+        const ExternType* nextCls = get<ExternType>(follow(next));
+        if (nextCls && !visited.contains(nextCls))
+        {
+            visited.insert(nextCls);
+            pending.push_back(nextCls);
+        }
+    };
+
+    // Breadth first: a type `cls` lists itself is found before one reached through `needs`.
+    for (size_t i = 0; i < pending.size(); ++i)
+    {
+        const ExternType* current = pending[i];
+        if (isSameNominalDeclaration(current, nominal))
+            return current;
+
+        if (current->parent)
+            push(*current->parent);
+
+        for (TypeId implemented : current->implementedTraits)
+            push(implemented);
+    }
+
+    return nullptr;
 }
 
 static bool isSubclassOrImplements(const ExternType* cls, const ExternType* parent)

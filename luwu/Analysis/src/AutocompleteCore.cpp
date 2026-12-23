@@ -36,6 +36,7 @@ LUAU_FASTFLAG(LuwuIfLocal)
 LUAU_FASTFLAG(LuwuTableComprehensions)
 LUAU_FASTFLAG(LuwuDoExpr)
 LUAU_FASTFLAG(DebugLuwuLiteralTypes)
+LUAU_FASTFLAG(DebugLuwuNestedDeclarations)
 LUAU_FASTFLAGVARIABLE(DebugLuauMagicVariableNames)
 LUAU_FASTFLAGVARIABLE(LuauAutocompleteExport)
 LUAU_FASTFLAG(LuauExportValueSyntax)
@@ -763,16 +764,16 @@ static void autocompleteProps(
     };
 
     // Luwu Traits (rfcs/classes/traits.md): `__create` and `__implemented` run on the trait itself (`Trait(...)`, and
-    // when a class implements it). A value typed by the trait is an object, which has neither.
-    const char* rootKind = luwuNominalKind(rootTy);
-    bool onObject = rootKind && std::string_view(rootKind) == "object";
+    // when a class implements it). A value typed by the trait is an object, which has neither. Luwu Tags (rfcs/tags.md): a
+    // tag class's `__wrap` runs on the class too, before its tag exists.
+    bool onObject = isMadeByClass(rootTy);
 
     auto fillProps = [&](const ExternType::Props& props, const ExternType* owner)
     {
         for (const auto& [name, prop] : props)
         {
             const ClassMemberName* special = onObject ? findClassMemberName(name.c_str()) : nullptr;
-            if (special && special->kind == ClassMemberNameKind::TraitHook)
+            if (special && (special->kind == ClassMemberNameKind::TraitHook || special->kind == ClassMemberNameKind::TagFactory))
                 continue;
 
             // We are walking up the class hierarchy, so if we encounter a property that we have
@@ -785,9 +786,9 @@ static void autocompleteProps(
                 // class's definition block.
                 if (prop.isPrivate)
                 {
-                    bool insideOwningClass =
-                        owner && !nodes.empty() && isInsideClassDeclaration(owner, module.name, nodes.back()->location);
-                    if (!insideOwningClass)
+                    bool readable =
+                        owner && !nodes.empty() && canReadPrivateMember(owner, prop, module.name, nodes.back()->location);
+                    if (!readable)
                         continue;
                 }
                 Luau::TypeId type;
@@ -1005,6 +1006,18 @@ AutocompleteEntryMap autocompleteProps(
     AutocompleteEntryMap result;
     autocompleteProps(module, typeArena, builtinTypes, ty, indexType, nodes, result);
     return result;
+}
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): calls `visit` with the name and declaration of everything declared
+// in the class body `scope` is for and in the bodies around it, innermost first
+template<typename F>
+static void forEachNestedDeclaration(const ScopePtr& scope, F&& visit)
+{
+    for (const Scope* body = scope.get(); body; body = body->enclosingBody)
+    {
+        for (const auto& [name, nested] : body->nestedDeclarations)
+            visit(name, nested);
+    }
 }
 
 AutocompleteEntryMap autocompleteModuleTypes(const Module& module, const ScopePtr& scopeAtPosition, Position position, std::string_view moduleName)
@@ -1388,6 +1401,14 @@ AutocompleteEntryMap autocompleteTypeNames(
                     ty.type->documentationSymbol
                 };
         }
+
+        forEachNestedDeclaration(
+            scope,
+            [&](const Name& name, const Scope::NestedDeclaration& nested)
+            {
+                result.try_emplace(name, AutocompleteEntry{AutocompleteEntryKind::Type, nested.type.type});
+            }
+        );
 
         for (const auto& [name, _] : scope->importedTypeBindings)
         {
@@ -1804,6 +1825,19 @@ static AutocompleteEntryMap autocompleteStatement(
             }
         }
 
+        forEachNestedDeclaration(
+            scope,
+            [&](const Name& name, const Scope::NestedDeclaration& nested)
+            {
+                if (!nested.value)
+                    return;
+
+                AutocompleteEntry entry{AutocompleteEntryKind::Binding, nested.value->typeId};
+                entry.parens = getParenRecommendation(nested.value->typeId, ancestry, TypeCorrectKind::None);
+                result.try_emplace(name, std::move(entry));
+            }
+        );
+
         scope = scope->parent;
     }
 
@@ -2013,6 +2047,21 @@ static AutocompleteContext autocompleteExpression(
                     };
                 }
             }
+
+            forEachNestedDeclaration(
+                scope,
+                [&](const Name& name, const Scope::NestedDeclaration& nested)
+                {
+                    if (!nested.value)
+                        return;
+
+                    TypeId ty = nested.value->typeId;
+                    TypeCorrectKind typeCorrect = checkTypeCorrectKind(module, typeArena, builtinTypes, node, position, ty);
+                    AutocompleteEntry entry{AutocompleteEntryKind::Binding, ty, /* deprecated= */ false, /* wrongIndexType= */ false, typeCorrect};
+                    entry.parens = getParenRecommendation(ty, ancestry, typeCorrect);
+                    result.try_emplace(name, std::move(entry));
+                }
+            );
 
             scope = scope->parent;
         }
@@ -3306,7 +3355,7 @@ AutocompleteResult autocomplete_(
     else if (auto typeReference = node->as<AstTypeReference>())
     {
         if (typeReference->prefix)
-            return {autocompleteModuleTypes(*module, scopeAtPosition, position, typeReference->prefix->value), ancestry, AutocompleteContext::Type};
+            return {autocompleteModuleTypes(*module, scopeAtPosition, position, typeReference->prefixKey()), ancestry, AutocompleteContext::Type};
         else
             return {autocompleteTypeNames(*module, scopeAtPosition, position, ancestry), ancestry, AutocompleteContext::Type};
     }
@@ -3642,6 +3691,13 @@ AutocompleteResult autocomplete_(
             ret["scoped"] = {AutocompleteEntryKind::Keyword};
         }
 
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a trait or enum says which of its declarations are variants
+        if (FFlag::DebugLuwuNestedDeclarations && classStat->isTrait)
+        {
+            ret["variant"] = {AutocompleteEntryKind::Keyword};
+            ret["associated"] = {AutocompleteEntryKind::Keyword};
+        }
+
         // Luwu Traits (rfcs/classes/traits.md): on the declaration's own line, before its first member, the next word may
         // start its `implements` (a class) or `needs` (a trait) list
         unsigned headerLine = classStat->name->location.end.line;
@@ -3649,9 +3705,9 @@ AutocompleteResult autocomplete_(
             headerLine = classStat->primaryConstructor->argLocation.end.line;
 
         bool onHeaderLine = position.line == headerLine;
-        if (FFlag::LuwuTraits && onHeaderLine && classStat->isTrait && classStat->needs.size == 0)
+        if (FFlag::LuwuTraits && onHeaderLine && classStat->isTrait && !classStat->needsLocation)
             ret["needs"] = {AutocompleteEntryKind::Keyword};
-        else if (FFlag::LuwuTraits && onHeaderLine && !classStat->isTrait && classStat->implements.size == 0)
+        else if (FFlag::LuwuTraits && onHeaderLine && !classStat->isTrait && !classStat->implementsLocation)
             ret["implements"] = {AutocompleteEntryKind::Keyword};
 
         if (FFlag::LuwuTraits && !onHeaderLine && !classStat->isTrait)

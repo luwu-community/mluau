@@ -169,6 +169,20 @@ private:
     };
     std::vector<GiveExit> giveExits;
 
+    // Luwu try expressions: a `try` whose expression is being visited. An error can leave it before or after any assignment
+    // in it, so the code after the `try` sees every version of the variables it assigned.
+    struct OpenTry
+    {
+        // The scope around the `try`
+        DfgScope* outer;
+        // Each variable from outside that the `try` assigned, with its def before the `try` and every def after
+        DenseHashMap<Symbol, std::vector<DefId>> versions{Symbol{}};
+    };
+    // Innermost last, within the innermost function
+    std::vector<OpenTry> openTries;
+
+    void recordTryAssignment(Symbol symbol, DefId assigned);
+
     void join(DfgScope* p, DfgScope* a, DfgScope* b);
     void joinBindings(DfgScope* p, const DfgScope& a, const DfgScope& b);
     void joinProps(DfgScope* result, const DfgScope& a, const DfgScope& b);
@@ -185,8 +199,8 @@ private:
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md)
     ControlFlow visit(AstStatMatch* m);
     void visitMatchSubject(const AstMatchSubject& subject);
-    ControlFlow visitMatchArmBlocks(const AstArray<AstMatchArm>& arms, size_t index);
-    void visitMatchArmValues(const AstArray<AstMatchArm>& arms, size_t index);
+    ControlFlow visitMatchArmBlocks(const AstArray<AstMatchArm>& arms);
+    void visitMatchArmValues(const AstArray<AstMatchArm>& arms);
     ControlFlow visit(AstStatWhile* w);
     ControlFlow visit(AstStatRepeat* r);
     ControlFlow visit(AstStatBreak* b);
@@ -256,6 +270,7 @@ private:
     void visitType(AstTypeReference* r);
     void visitType(AstTypeTable* t);
     void visitType(AstTypeFunction* f);
+    void visitErrorHint(AstType* errorHint);
     void visitType(AstTypeTypeof* t);
     void visitType(AstTypeUnion* u);
     void visitType(AstTypeIntersection* i);

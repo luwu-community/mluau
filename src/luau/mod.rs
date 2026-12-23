@@ -70,11 +70,16 @@ pub static ENABLED_FFLAGS: &[&str] = &[
     "DebugLuwuNestedDeclarations",
     // `symbol` declarations and the symbol values `Some` and `Ok` become
     #[cfg(feature = "luwu")]
-    "DebugLuwuSymbols",
+    "DebugLuwuTags",
     // getfenv and setfenv raise; proper tail calls need it
     "LuwuNoFenv",
     // `return f(...)` reuses the caller's stack frame (LOP_TAILCALL)
-    "DebugLuwuProperTailCalls"
+    "DebugLuwuProperTailCalls",
+    // `math` and `vector` extensions (`math.ulp`, `vector.ulp` and the folded constants)
+    "LuwuMathExtensions",
+    // positional class fields (`1: string`)
+    #[cfg(feature = "luwu")]
+    "DebugLuwuNamelessFields"
 ];
 
 pub static RESTRICTED_FFLAGS: &[&str] = &[

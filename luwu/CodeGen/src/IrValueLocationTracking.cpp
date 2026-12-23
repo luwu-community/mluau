@@ -127,6 +127,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
         invalidateRestoreVmRegs(vmRegOp(OP_A(inst)), function.uintOp(OP_B(inst)));
         break;
     case IrCmd::GET_UPVALUE:
+    case IrCmd::GET_CLOSURE_UPVALUE:
         break;
     case IrCmd::CALL:
     case IrCmd::TAILCALL:
@@ -164,6 +165,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
         invalidateRestoreVmRegs(vmRegOp(OP_C(inst)), 2 + function.intOp(OP_D(inst)));
         break;
     case IrCmd::FALLBACK_GETQUALIFIED:
+    case IrCmd::FALLBACK_DECLARETAG:
         invalidateRestoreVmRegs(vmRegOp(OP_B(inst)), 1);
         break;
     case IrCmd::FALLBACK_WRAPRESULT:
@@ -206,6 +208,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::FALLBACK_SETTABLEKS:
     case IrCmd::FALLBACK_SETQUALIFIED:
     case IrCmd::FALLBACK_PUSH:
+    case IrCmd::FALLBACK_SETPOSITIONAL:
     case IrCmd::FALLBACK_PREPVARARGS:
     case IrCmd::ADJUST_STACK_TO_TOP:
     case IrCmd::GET_TYPEOF:
@@ -296,7 +299,7 @@ void IrValueLocationTracking::afterInstLowering(IrInst& inst, uint32_t instIdx)
                 if (!function.cfg.captured.regs.test(reg) && vmRegDependent[reg] == kInvalidInstIdx)
                 {
                     IrCmd forwardCmd = inst.cmd == IrCmd::NUM_TO_UINT ? IrCmd::UINT_TO_NUM : IrCmd::INT_TO_NUM;
-                    function.recordRestoreLocation(instIdx, {ownerLoc.op, IrValueKind::Double, forwardCmd});
+                    function.recordRestoreLocation(instIdx, {ownerLoc.op, IrValueKind::Double, forwardCmd, /* lazy */ false, OP_A(inst).index});
 
                     vmRegDependent[reg] = instIdx;
 
@@ -348,7 +351,7 @@ void IrValueLocationTracking::recordRestoreOp(uint32_t instIdx, IrOp location)
 
             if (!captured)
             {
-                function.recordRestoreLocation(depInstIdx, {location, getCmdValueKind(inst.cmd), inst.cmd});
+                function.recordRestoreLocation(depInstIdx, {location, getCmdValueKind(inst.cmd), inst.cmd, /* lazy */ false, instIdx});
 
                 if (logger && logger->options.includeRegSpills)
                     logger->formatAppendWithPrefix("  ; %%%u can be restored from R%d%s\n", depInstIdx, reg, getConversionCmdSuffix(inst.cmd));
@@ -464,6 +467,64 @@ void IrValueLocationTracking::invalidateRestoreVmRegs(int start, int count)
 
     for (int reg = start; reg <= end; reg++)
         invalidateRestoreOp(IrOp{IrOpKind::VmReg, uint8_t(reg)}, /*skipValueInvalidation*/ false);
+}
+
+// Luwu: from upstream's LuauCodegenImprovedExitSync (0.743). An exit sync block starts with the register state of the
+// guard it came from, so the value tracking is rebuilt from the exit's arguments instead of restoring them into registers.
+void IrValueLocationTracking::setupExitSyncEntry(uint32_t blockIdx)
+{
+    // Reset value tracking for the sync block
+    vmRegValue.fill(kInvalidInstIdx);
+    vmRegDependent.fill(kInvalidInstIdx);
+
+    const uint32_t* guardInstIdx = function.blockToVmExitMap.find(blockIdx);
+
+    if (!guardInstIdx)
+        return;
+
+    const VmExitSyncInfo* syncInfo = function.vmExitInfo.find(*guardInstIdx);
+
+    if (!syncInfo)
+        return;
+
+    for (IrOp op : syncInfo->argOps)
+    {
+        if (op.kind != IrOpKind::Inst)
+            continue;
+
+        IrInst& inst = function.instOp(op);
+        uint32_t instIdx = op.index;
+
+        if (!inst.needsReload)
+            continue;
+
+        ValueRestoreLocation location = function.findRestoreLocation(instIdx, /* limitToCurrentBlock */ false);
+
+        if (location.op.kind != IrOpKind::VmReg)
+            continue;
+
+        int reg = vmRegOp(location.op);
+
+        if (reg > maxReg)
+            maxReg = reg;
+
+        if (location.conversionCmd == IrCmd::NOP)
+        {
+            CODEGEN_ASSERT(vmRegValue[reg] == kInvalidInstIdx || vmRegValue[reg] == instIdx); // Unset or same
+            vmRegValue[reg] = instIdx;
+        }
+        else
+        {
+            CODEGEN_ASSERT(vmRegDependent[reg] == kInvalidInstIdx);
+            vmRegDependent[reg] = instIdx;
+
+            CODEGEN_ASSERT(vmRegValue[reg] == kInvalidInstIdx || vmRegValue[reg] == location.sourceInstIdx); // Unset or same
+            vmRegValue[reg] = location.sourceInstIdx;
+        }
+
+        if (logger && logger->options.includeRegSpills)
+            logger->formatAppendWithPrefix("  ; %%%u can be restored from R%d%s\n", instIdx, reg, getConversionCmdSuffix(location.conversionCmd));
+    }
 }
 
 } // namespace CodeGen

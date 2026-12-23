@@ -7,6 +7,8 @@
 #include "Luau/Location.h"
 #include "Luau/NotNull.h"
 #include "Luau/ParseOptions.h"
+#include "Luau/ParseResult.h"
+#include "Luau/TagIdentity.h"
 #include "Luau/Type.h"
 #include "Luau/TypeFunctionError.h"
 #include "Luau/TypeIds.h"
@@ -125,6 +127,9 @@ struct TypeMismatch
         // `MismatchNotation` bits used by `reason`.
         uint8_t notation = 0;
 
+        // What the message says to put around the value, like `{ ` and ` }`, with one entry per choice it gives
+        std::vector<std::pair<std::string, std::string>> wraps;
+
         bool operator==(const Explained& rhs) const;
     };
 
@@ -212,6 +217,8 @@ struct UnknownSymbol
 
 // The error for a type reference that names no type in `scope`.
 UnknownSymbol unknownTypeReference(const Scope& scope, const AstTypeReference& reference);
+// The error for `module.member`, which names no type in `scope`. `module` may be a path, `Status.Markers`.
+UnknownSymbol unknownMemberType(const Scope& scope, std::string module, std::string member);
 
 struct UnknownProperty
 {
@@ -233,6 +240,10 @@ struct UnknownProperty
     Name library;
     // Luwu: whether the message carries help (see Helpifier)
     bool showHelp = true;
+
+    // Luwu: what the message says to write in place of a missing standard library member: `class.of` for `class.classof`,
+    // `(debug :: any).profilebegin` for one only some environments have
+    std::optional<std::string> suggestedExpression() const;
 
     bool operator==(const UnknownProperty& rhs) const;
 };
@@ -342,6 +353,8 @@ struct IncorrectGenericParameterCount
 struct SyntaxError
 {
     std::string message;
+    // Luwu: the edits the message's "Did you mean" suggests, for tools to offer as quick fixes
+    std::vector<ParseError::Fix> fixes;
 
     bool operator==(const SyntaxError& rhs) const;
 };
@@ -769,6 +782,101 @@ struct NoTypeUse
     bool operator==(const NoTypeUse& rhs) const;
 };
 
+// Luwu: a for-in loop whose variables don't fit what it iterates over: more variables than the iteratee produces, or
+// one variable over an array or map named like its elements. Upstream reports the first as "next() does not return
+// enough values" and says nothing about the second.
+struct LoopVariableMistake
+{
+    // The edit the message suggests, for tools to offer as a quick fix
+    struct Fix
+    {
+        // What the fix does, leading with the action: "Remove the placeholder"
+        std::string title;
+        // The code the fix replaces: empty for an insertion
+        Location range;
+        std::string replacement;
+
+        bool operator==(const Fix& rhs) const;
+    };
+
+    std::string message;
+    // Unset when no single edit fits: removing every variable, or rewriting one with an annotation
+    std::optional<Fix> fix;
+
+    bool operator==(const LoopVariableMistake& rhs) const;
+};
+
+// Luwu Enums (rfcs/nested-declarations.md): an `implements` or `needs` entry naming a sealed trait (an enum) from outside
+// its variants. Only the variants declared in its body implement it.
+struct SealedTraitImplemented
+{
+    // the class or trait whose list has the entry, and whether it's a trait
+    Name user;
+    bool userIsTrait = false;
+    // the sealed trait, and whether it's an enum
+    Name trait;
+    bool traitIsEnum = false;
+
+    bool operator==(const SealedTraitImplemented& rhs) const;
+};
+
+// Luwu Tags (rfcs/tags.md): a comparison that can't match. The tag is new each time its function or loop body runs and the
+// other value was made by another run. The compiler refuses it too.
+struct UnsharedTagComparison
+{
+    TagIdentityProblem problem;
+
+    bool operator==(const UnsharedTagComparison& rhs) const;
+};
+
+// Luwu Classes (rfcs/classes): a class's or trait's value annotated as `typeof(Cat)` instead of `class<Cat>` or `trait<Cat>`
+struct ClassTypeofSpelling
+{
+    std::string className;
+    bool isTrait = false;
+    // the `typeof` as written
+    std::string written;
+    // whether `className` names the type here: an imported class or a shadowed name has no bare spelling
+    bool nameable = false;
+
+    bool operator==(const ClassTypeofSpelling& rhs) const;
+};
+
+// Luwu Push and Pop Operators (rfcs/push-pop-operators.md): a metamethod written without `self`, whose first parameter's
+// type can't hold the table it gets. Reported at that parameter.
+struct MetamethodMissingSelf
+{
+    std::string metamethod;
+    std::string parameter;
+
+    bool operator==(const MetamethodMissingSelf& rhs) const;
+};
+
+// Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): `x is C` where no value of x's type can be a C.
+struct ImpossiblePattern
+{
+    // the value and the class as the message calls them, quoted when they have a name
+    std::string value;
+    std::string className;
+    TypeId valueType = nullptr;
+    // `Ok` or `Err` tested on a value that isn't a result: the call it comes from is probably missing its `try`
+    bool missingTry = false;
+
+    bool operator==(const ImpossiblePattern& rhs) const;
+};
+
+// Luwu Traits (rfcs/classes/traits.md): a scoped field given a value in a class or trait with the wrong modifier.
+struct ScopedFieldPlacement
+{
+    std::string traitName;
+    std::string field;
+    std::string className;
+    // the placement the trait declares it with
+    AstClassMemberPlacement placement = AstClassMemberPlacement::Default;
+
+    bool operator==(const ScopedFieldPlacement& rhs) const;
+};
+
 // Luwu: a remark on code that an error elsewhere explains. It isn't an error (it changes no error count), so it is kept
 // in `Module::notes`; editors show it less prominently.
 struct DiagnosticNote
@@ -810,14 +918,23 @@ struct PositionalDestructuring
     Name className;
     // The position read, 0 for the first
     size_t position = 0;
-    // The primary constructor's parameters, unset when the class has none
-    std::optional<std::vector<Name>> parameters;
+    // The fields objects of the class read by position, position 1 first, "" for a position they skip. Unset when the
+    // class has no positions.
+    std::optional<std::vector<Name>> positions;
     // Only objects have positions: `className` is the type of something else, a table say
     bool notObject = false;
     // An element of a positional pattern rather than `x.1`
     bool inPattern = false;
     // Luwu bundles: the number of values of the bundle read past its end, whose type `className` is
     std::optional<size_t> bundleSize;
+    // `className` is `unknown` or one option of a union with positions: the value needs narrowing, not indexing
+    bool needsNarrowing = false;
+    // The value read from as written (`v.type`), empty when it isn't a read path
+    std::string valueName;
+    // Luwu Tags (rfcs/tags.md): `x.0` on an object, whose positions start at `.1`
+    bool zeroOnObject = false;
+    // Luwu Tags (rfcs/tags.md): `x.1` or a later position on a tag, whose one field is `.0`
+    bool positionOnTag = false;
 
     bool operator==(const PositionalDestructuring& rhs) const;
 };
@@ -976,11 +1093,11 @@ struct RecursiveRestraintViolation
 // Error during subtyping when the inferred bounds of a generic type are incompatible
 struct GenericBoundsMismatch
 {
-    std::string_view genericName;
+    std::string genericName;
     std::vector<TypeId> lowerBounds;
     std::vector<TypeId> upperBounds;
 
-    GenericBoundsMismatch(std::string_view genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet);
+    GenericBoundsMismatch(std::string genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet);
 
     bool operator==(const GenericBoundsMismatch& rhs) const;
 };
@@ -1121,7 +1238,14 @@ using TypeErrorData = Variant<
     DocSyntaxError,
     InconsistentReturn,
     PositionalDestructuring,
-    LuaIntegerUse>;
+    LuaIntegerUse,
+    LoopVariableMistake,
+    SealedTraitImplemented,
+    UnsharedTagComparison,
+    ClassTypeofSpelling,
+    ScopedFieldPlacement,
+    MetamethodMissingSelf,
+    ImpossiblePattern>;
 
 struct TypeErrorSummary
 {

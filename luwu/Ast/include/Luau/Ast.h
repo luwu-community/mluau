@@ -213,6 +213,7 @@ public:
     explicit AstNode(int classIndex, const Location& location)
         : classIndex(classIndex)
         , location(location)
+        , walkNumber(kNoWalkNumber)
     {
     }
 
@@ -258,6 +259,12 @@ public:
     // Luwu-only syntax apart from Luau syntax. Upstream Luau has no such field.
     // Children of a Luwu-only node aren't marked unless their own syntax is Luwu-only.
     bool luwuOnly = false;
+
+    // Luwu unified AST walk: the node's number in the compiler's walk of the module, so looking a node up costs no hash
+    // map. The compiler checks it against its list of walked nodes before trusting it. The 24 bits fit in the padding
+    // after `luwuOnly`, so nodes don't grow.
+    uint32_t walkNumber : 24;
+    static constexpr uint32_t kNoWalkNumber = (1u << 24) - 1;
 };
 
 class AstAttr : public AstNode
@@ -612,6 +619,15 @@ public:
     // Luwu Traits (rfcs/classes/traits.md): written `Self` in a class's body, or in a trait function without `self`.
     // `name` is the class or trait, so `Self` compiles and type checks exactly like its name.
     bool writtenAsSelf = false;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a class or trait nested in a body this expression is in, named
+    // by scope. `name` is its qualified name (`Status.Markers`) and this is the name in the source (`Markers`). Unset for
+    // every other global.
+    AstName writtenName;
+
+    AstName sourceName() const
+    {
+        return writtenName.value ? writtenName : name;
+    }
 };
 
 class AstExprVarargs : public AstExpr
@@ -1342,6 +1358,10 @@ struct AstDestructureField
     // `[key] as name` reads `value[key]`, and `5 as name` reads position 5 (keyIsPosition)
     AstExpr* keyExpr = nullptr;
     bool keyIsPosition = false;
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): in a pattern whose alternatives bind, the hidden
+    // local a clause reads `keyExpr` into once. A visitor that sees the clauses doesn't visit `keyExpr` here, and the
+    // compiler reads the key from the local.
+    AstLocal* keyLocal = nullptr;
 };
 
 class AstStatLocal : public AstStat
@@ -1819,6 +1839,8 @@ enum AstClassInheritWord : uint8_t
     AstClassInherit_Objects = 1 << 2,
     // `traits`: each trait that needs the declaring one gets a copy
     AstClassInherit_Traits = 1 << 3,
+    // Luwu Tags (rfcs/tags.md) `tags`: the tags of implementing tag classes, and tags implementing the trait
+    AstClassInherit_Tags = 1 << 4,
 };
 
 // Luwu Traits (rfcs/classes/traits.md): a word of `inherit(own & classes)` as written, for printing
@@ -1868,6 +1890,16 @@ ClassMemberNamePlacement toClassMemberNamePlacement(AstClassMemberPlacement plac
 template<>
 std::optional<AstClassMemberVisibility> fromString<AstClassMemberVisibility>(std::string_view s);
 
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): `position(n)` or
+// `position(none)` written on a field or a primary constructor parameter
+struct AstClassPositionModifier
+{
+    // the whole modifier, `position(...)`
+    Location location;
+    // n, or nullopt for `position(none)`
+    std::optional<unsigned> position;
+};
+
 struct AstClassProperty
 {
     std::optional<Location> qualifierLocation = std::nullopt;
@@ -1910,6 +1942,8 @@ struct AstClassProperty
     // Luwu Traits (rfcs/classes/traits.md): the trait in a class's `Animal.species = value`, which gives that trait's scoped
     // field `species` its value for the class. nullptr otherwise.
     AstExpr* qualifiedTrait = nullptr;
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the field's `position(n)`
+    std::optional<AstClassPositionModifier> positionModifier = std::nullopt;
 };
 
 struct AstClassMethod
@@ -1955,6 +1989,8 @@ using AstClassMember = Variant<AstClassProperty, AstClassMethod>;
 // shared, and any other function, a class method (`Self`) among them, is static. A placement written on the function is
 // returned as written.
 AstClassMemberPlacement effectivePlacement(const AstClassMethod& method);
+// Luwu Traits (rfcs/classes/traits.md): effectivePlacement for a function the parser hasn't built an AstClassMethod for yet
+AstClassMemberPlacement effectivePlacement(AstClassMemberPlacement placement, AstName name, const AstExprFunction& function);
 // Luwu Traits (rfcs/classes/traits.md): `placement` as a trait (`isTrait`) or a class means it. In a class, `own` and `static` both put a member on
 // the class value, so `own` is `Static` there.
 AstClassMemberPlacement classMemberPlacementIn(bool isTrait, AstClassMemberPlacement placement);
@@ -1972,17 +2008,36 @@ bool isObjectField(const AstClassProperty& prop);
 
 // Luwu Traits (rfcs/classes/traits.md): whether a class's function takes `self` first, as a method does
 bool hasSelfParameter(const AstExprFunction& fn);
+
+// Luwu Integers (rfcs/integers.md): whether an integer literal is a constant that fits inline. `negated` is for
+// a literal after `-`. A bigint literal is built at load time. Negating an unsigned literal raises.
+bool isInlineIntegerConstant(const AstExprConstantInteger* literal, bool negated);
+
+// Luwu Classes (rfcs/classes): a field default that is a compile-time constant can be stored on
+// the class itself and copied into every new instance without a `__defaults` closure. Anything else --
+// a table literal, a call, a concatenation of locals -- needs the closure to evaluate it again on each
+// construction (a `= {}` default must hand out a *fresh* table).
+// Deliberately syntactic: the compiler asks in ClassMemberSynthesis, before constant folding, and only
+// needs a subset of what folding will later recognize (see getConstantIndex).
+bool isConstantClassDefault(AstExpr* expr);
 // Luwu Traits (rfcs/classes/traits.md): whether a class's function takes `Self` first, as a class method does
 bool hasClassParameter(const AstExprFunction& fn);
 
-// Luwu Traits (rfcs/classes/traits.md): whether only the class or trait value reads a member, by the placement written on
-// it: `static`, `own`, or a pattern with `own` or `classes` and no `objects`. Such a member may share an object field's name.
-bool isClassOnlyPlacement(AstClassMemberPlacement placement, const AstClassInheritPattern* pattern);
+// Luwu Traits (rfcs/classes/traits.md): whether only the class or trait value reads a member with these
+// classPlacementBits: `static`, `own`, a class method (`Self`), a function without `self`, or a pattern with `own` or
+// `classes` and no `objects`. Such a member may share its name with a member only objects read.
+bool isClassOnlyPlacement(uint8_t bits);
 
-// Luwu Traits (rfcs/classes/traits.md): whether a metamethod is the class or trait value's own rather than its objects':
-// `function __tostring(Self)` (or `static function __tostring(Self)`) in a class, `own function __tostring(trait)`
-// in a trait. ClassMemberName::onValues says which names can be.
-bool isValueMetamethod(const AstClassMethod& method);
+// Luwu Traits (rfcs/classes/traits.md): the AstClassInherit_Own and AstClassInherit_Classes bits of the values that
+// use a metamethod as their own. A written placement gives a metamethod to every value it names (`static function
+// __lt(a, b)` in a trait gives it to the trait value and each implementing class's value), and so does a first parameter
+// `Self`. Without either, a metamethod is only its objects'. ClassMemberName::onValues says which names can be.
+uint8_t valueMetamethodBits(const AstClassMethod& method);
+
+// Luwu Traits (rfcs/classes/traits.md): whether a metamethod is the declaring value's alone, which the compiler puts in
+// that value's metatable without a member slot: `function __tostring(Self)` or `static function __tostring(Self)` in a
+// class, `own function __tostring(trait)` in a trait.
+bool isValueMetamethod(const AstClassMethod& method, bool inTrait);
 
 // Luwu Classes (rfcs/classes): the access specifier and modifiers written directly on a primary
 // constructor parameter, Kotlin-style: `class SshKey(public const public_key: string)`. A parameter
@@ -1998,6 +2053,9 @@ struct AstClassPrimaryConstructorParamQualifiers
     // Luwu Declare Statements (rfcs/declare-statements.md): the `=` of `name = T` in a declared class's primary
     // constructor, where the parameter's type is its annotation and it has a default.
     std::optional<Location> declaredDefaultLocation = std::nullopt;
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the parameter's
+    // `position(n)`, which replaces the position of its index
+    std::optional<AstClassPositionModifier> positionModifier = std::nullopt;
 };
 
 // Luwu Classes (rfcs/classes): the primary constructor of a class, `class Cat(name: string, age = 0)`.
@@ -2037,15 +2095,21 @@ struct AstClassTraitRef
     // class's primary constructor parameters in scope.
     AstArray<AstExpr*> args{nullptr, 0};
     Location argsLocation;
+    // Luwu Enums (rfcs/nested-declarations.md): the unwritten first entry a variant gets for the trait or enum it's declared
+    // in. `location` is the `variant` word, or the declaration's keyword when it has none.
+    bool isVariantOf = false;
 };
 
-// Luwu Symbols (rfcs/symbols.md): which kind of symbol a class declaration declares, if any
-enum class AstSymbolKind
+// Luwu Tags (rfcs/tags.md): which kind of tag a class declaration declares, if any
+enum class AstTagKind
 {
     None,
-    // `symbol Continue`: no body, no `end`, and no class at runtime
+    // `tag Continue`: no body, no `end`, and no class at runtime
     Bodyless,
-    // `symbol Meters(value: number) ... end`: a class whose values are symbols
+    // `tag Wins(count: number)`: a tag that holds one value. It has no body and no `end`. `Wins` is a tag too, and calling it
+    // makes the tags that hold a value. There's no class at runtime.
+    OneValue,
+    // `tag class Meters(value: number) ... end`: a class whose values are tags
     Class,
 };
 
@@ -2057,18 +2121,31 @@ struct AstClassNestedDeclaration
 {
     std::optional<Location> qualifierLocation = std::nullopt;
     AstClassMemberVisibility visibility = AstClassMemberVisibility::Public;
-    // `own` unless written otherwise; a nested class or trait is always `own const`
+    // `own` unless written otherwise (classPlacementBits)
     AstClassMemberPlacement placement = AstClassMemberPlacement::Default;
     std::optional<Location> placementLocation = std::nullopt;
     AstClassInheritPattern* inheritPattern = nullptr;
+    // A nested class or trait is `own const` by default. With a placement written it's const only when `const` is written
+    // too: `own class Child` is a field the outer value can reassign.
+    bool isConst = true;
+    std::optional<Location> constLocation = std::nullopt;
+    // Luwu Enums (rfcs/nested-declarations.md): the `variant` or `associated` written before the declaration. A class,
+    // trait or enum declared in an enum is a variant unless it's written `associated`, and one declared in a trait is a
+    // variant only when it's written `variant`.
+    std::optional<Location> variantLocation = std::nullopt;
+    std::optional<Location> associatedLocation = std::nullopt;
     AstStatTypeAlias* typeAlias = nullptr;
     AstStatClass* classDecl = nullptr;
 
     Location location() const;
 };
 
-// Luwu Nested Declarations (rfcs/nested-declarations.md): whether a member type of a trait is a member type of the
-// classes implementing it too (`static`, `shared` or an `inherit(...)` with `classes`)
+// Luwu Nested Declarations (rfcs/nested-declarations.md): the AstClassInheritWord bits of a nested declaration's
+// placement, `own` when none is written
+uint8_t classPlacementBits(const AstClassNestedDeclaration& nested);
+
+// Luwu Nested Declarations (rfcs/nested-declarations.md): whether a type, class or trait declared in a trait is a member
+// of the classes implementing it too (`static`, `shared` or an `inherit(...)` with `classes`)
 bool reachesImplementingClasses(const AstClassNestedDeclaration& nested);
 
 class AstStatClass : public AstStat
@@ -2109,12 +2186,16 @@ public:
     // Luwu Traits (rfcs/classes/traits.md): `trait Name ... end` is parsed as a class with this set. A trait's primary
     // constructor holds its trait parameters (`trait Element(tag: string)`), and `keywordLocation` is its `trait`.
     bool isTrait = false;
+    // Luwu Enums (rfcs/nested-declarations.md): `enum Name ... end` is a trait with this set too. Only the variants
+    // declared in its body implement it, and `keywordLocation` is its `enum`.
+    bool isEnum = false;
     // Luwu Traits (rfcs/classes/traits.md): the object a trait's field defaults initialize, when one of them uses `Self`
     // (the class of this object). The compiler's `__traitinit` takes it as its `self`.
     AstLocal* initSelf = nullptr;
     // Luwu Traits (rfcs/classes/traits.md): a class's `implements` list. Always empty on a trait.
     AstArray<AstClassTraitRef> implements{nullptr, 0};
-    // Luwu Traits (rfcs/classes/traits.md): the `implements` and `needs` keywords; nullopt when the list is absent
+    // Luwu Traits (rfcs/classes/traits.md): the `implements` and `needs` keywords; nullopt when the list is absent.
+    // Luwu Tags (rfcs/tags.md): in `tag A, B implements C`, both tags have the list and only `B` has its location.
     std::optional<Location> implementsLocation = std::nullopt;
     std::optional<Location> needsLocation = std::nullopt;
     // Luwu Traits (rfcs/classes/traits.md): a trait's `needs` list; entries never have trait arguments. Always empty on a class.
@@ -2127,11 +2208,14 @@ public:
     std::optional<Location> openLocation = std::nullopt;
     std::optional<Location> extendsLocation = std::nullopt;
     AstExpr* extendsBase = nullptr;
-    // Luwu Symbols (rfcs/symbols.md): a symbol or symbol class, whose `keywordLocation` is its `symbol`
-    AstSymbolKind symbolKind = AstSymbolKind::None;
-    // Luwu Symbols (rfcs/symbols.md): this bodyless symbol follows the previous one after a comma
-    // (`symbol Cats(n), Dogs(n)` is two declarations)
-    bool continuesSymbolList = false;
+    // Luwu Tags (rfcs/tags.md): a tag or tag class, whose `keywordLocation` is its `tag`
+    AstTagKind tagKind = AstTagKind::None;
+    // Luwu Tags (rfcs/tags.md): this bodyless tag follows the previous one after a comma
+    // (`tag Cats, Dogs` is two declarations)
+    bool continuesTagList = false;
+    // Luwu Tags (rfcs/tags.md): a tag declared in a function or block, whose name is a local like any other. Each run of
+    // the statement declares a new tag. Its tagKind is Bodyless or OneValue.
+    bool isLocalTag = false;
 
     // Luwu Nested Declarations (rfcs/nested-declarations.md): the types, classes and traits declared in the body, in
     // declaration order
@@ -2140,8 +2224,33 @@ public:
     // nested class's `name` is its qualified name, `List.Node`, which no expression can spell.
     AstStatClass* outerClass = nullptr;
 
-    // Luwu Nested Declarations (rfcs/nested-declarations.md): the name as written after `class`, `Node` for `List.Node`
+    // Luwu Enums (rfcs/nested-declarations.md): the trait or enum this class, trait or enum is a variant of: its outer
+    // class when it's written `variant`, or declared in an enum without `associated`. A variant class implements it, and a
+    // variant trait or enum needs it, through the first entry of `implements` or `needs` (AstClassTraitRef::isVariantOf).
+    AstStatClass* variantOf = nullptr;
+
+    // Luwu Enums (rfcs/nested-declarations.md): whether only the variants declared in this trait's body can implement or
+    // need it, which is so for an enum. Any class can implement a trait that is one of the variants.
+    bool isSealed() const;
+    // Luwu Enums (rfcs/nested-declarations.md): the keyword that declares it: "class", "trait" or "enum"
+    const char* kindName() const;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): `own const Argument = class InvalidArgument ... end` declares
+    // a nested class under another member name. `name`'s path ends in the member name (`Error.Argument`), and the class's
+    // name is the one written after `class`. Both are nullopt without a member name.
+    std::optional<Location> memberNameLocation = std::nullopt;
+    std::optional<Location> equalsLocation = std::nullopt;
+    AstName writtenName;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the class's name, as written after `class`: `Node` for
+    // `List.Node`, `InvalidArgument` for `own const Argument = class InvalidArgument`
     const char* declaredName() const;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the member of the outer class that holds a nested class:
+    // `Node` for `List.Node`, `Argument` for `own const Argument = class InvalidArgument`
+    const char* memberName() const;
+    // Luwu Tags (rfcs/tags.md): the field a tag class declares in its body, which its tags hold; nullptr when it
+    // declares none there
+    const AstClassProperty* tagField() const;
 };
 
 // Luwu Traits (rfcs/classes/traits.md): a class's or trait's members by name, from one pass over its body, for the checks
@@ -2177,12 +2286,62 @@ public:
     bool hasConstructor = false;
     // a `__create` that isn't an expectation
     bool definesCreate = false;
+    // Luwu Tags (rfcs/tags.md): a `__wrap`, which only a tag class defines
+    bool definesWrap = false;
     // an expected `__init`
     bool expectsInit = false;
 
 private:
     const AstClassPrimaryConstructor* primaryConstructor;
     std::unordered_map<std::string_view, Entry> entries;
+};
+
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the position a numerical
+// field's name spells (`1: string`), or nullopt for any other name
+std::optional<unsigned> classNumericalFieldPosition(AstName name);
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): whether any primary
+// constructor parameter has a `position(n)` or `position(none)` modifier. Then every one needs one, and a parameter
+// without one has no position.
+bool classParametersWritePositions(const AstClassPrimaryConstructor& ctor);
+
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the position a body field
+// writes, with `position(n)` or its numerical name; nullopt for none or `position(none)`
+std::optional<unsigned> classFieldWrittenPosition(const AstClassProperty& prop);
+
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the member at a position
+struct AstClassPosition
+{
+    // the field's name; empty for a position nothing has
+    AstName name;
+    // where the position comes from: the `position(n)` modifier, a numerical name, or the parameter
+    Location location;
+    // whether a `position(n)` modifier gives the position
+    bool fromModifier = false;
+};
+
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the positions of a class or
+// trait. A primary constructor parameter has the position of its index unless it's written `position(n)` or
+// `position(none)`, and a body field that claims a position takes it from the parameter that had it implicitly.
+struct AstClassPositions
+{
+    // two members that claim one position, which only the parser reports
+    struct Overlap
+    {
+        AstClassPosition first;
+        AstClassPosition second;
+        unsigned position = 0;
+    };
+
+    // the positions objects read, position 1 first. Entries with an empty name are skipped positions.
+    std::vector<AstClassPosition> objects;
+    // the positions the class or trait value reads (`static`, `own`, `shared`), position 1 first
+    std::vector<AstClassPosition> values;
+    // a trait's: the positions it gives or expects on the class values of its classes (`static`, `shared`,
+    // `inherit(classes)`, `expect own`)
+    std::vector<AstClassPosition> classValues;
+    std::vector<Overlap> overlaps;
+
+    explicit AstClassPositions(const AstStatClass& cls);
 };
 
 // Luwu Declare Statements (rfcs/declare-statements.md): `[export] declare class`, a class that exists at runtime but
@@ -2313,9 +2472,13 @@ public:
     // Empty for `name` and `prefix.name`; when it isn't, `prefix` is the first qualifier's name.
     AstArray<AstTypeReferenceQualifier> qualifiers{nullptr, 0};
 
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): when the reference's first name is a declaration nested in a
+    // body the reference is in, that declaration's qualified name: `Status.Markers` for `Markers` and `Markers.Complete`
+    AstName nestedName;
+
     // Luwu Nested Declarations (rfcs/nested-declarations.md): the key a type's scope binds this reference's prefix under
-    // (Scope::importedTypeBindings), the qualifiers joined with `.`: `m.Response` for `m.Response.Success`. Only for a
-    // reference with a prefix.
+    // (Scope::importedTypeBindings), the qualifiers joined with `.`: `m.Response` for `m.Response.Success`. The first
+    // is `nestedName` when that's set. Only for a reference with a prefix.
     std::string prefixKey() const;
     // Luwu Nested Declarations (rfcs/nested-declarations.md): the type arguments of every qualifier and then the
     // reference's, which is the order a member type's parameters are in (the outer type's come first). That's
@@ -2845,12 +3008,14 @@ public:
     }
 
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md): does this visitor visit the clauses a pattern makes
-    // (AstIfClause::fromPattern)? Tools that work on the source don't. The type checker's passes and the compiler's
-    // analyses of locals do, so every local they see has its declaration.
-    virtual bool visitsPatternClauses() const
-    {
-        return visitsPatternChecks();
-    }
+    // (AstIfClause::fromPattern)? With LuwuVisitPatternClauses every visitor does unless it overrides this to opt out,
+    // so every local a visitor sees has its declaration. Tools that work on the source opt out.
+    virtual bool visitsPatternClauses() const;
+
+    // Luwu unified AST walk: runs after a node's children, for every node whose `visit` was called, including when it
+    // returned false. A visitor that needs context ("inside class X") pushes it in `visit` and pops it here instead of
+    // walking the children by hand. It also runs while an exception unwinds the walk, so it must not throw.
+    virtual void endVisit(class AstNode*) {}
 
     virtual bool visit(class AstNode*)
     {

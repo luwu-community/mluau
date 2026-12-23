@@ -9,8 +9,8 @@ namespace CodeGen
 {
 
 bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra);
-// Luwu Symbols (rfcs/symbols.md): luaC_barriersymbol for a symbol native code holds as its parts
-void barrierSymbol(lua_State* L, uint64_t value, int extra, int tag);
+// Luwu Tags (rfcs/tags.md): luaC_barriertag for a tag native code holds as its parts
+void barrierTag(lua_State* L, uint64_t value, int extra, int tag);
 bool forgLoopNodeIter(lua_State* L, LuaTable* h, int index, TValue* ra);
 int forgLoopNonTableFallback(lua_State* L, int insnA, int aux);
 bool forgLoopNonTableFallback_DEPRECATED(lua_State* L, int insnA, int aux);
@@ -32,6 +32,9 @@ void getImport(lua_State* L, StkId res, unsigned id, unsigned pc);
 Closure* callFallback(lua_State* L, StkId ra, StkId argtop, int nresults);
 Closure* tailcallFallback(lua_State* L, StkId ra, StkId argtop);
 
+Closure* callPrologRecordHit(lua_State* L, TValue* ra, StkId argtop, int nresults);
+Closure* callFallbackRecordHit(lua_State* L, StkId ra, StkId argtop, int nresults);
+
 const Instruction* executeGETGLOBAL(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeSETGLOBAL(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId base, TValue* k);
@@ -43,8 +46,10 @@ const Instruction* executeNEWOBJECT(lua_State* L, const Instruction* pc, StkId b
 const Instruction* executeNEWCLASSMEMBER(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeINITTRAITS(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executePRESIZETABLE(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeDECLARETAG(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeGETQUALIFIED(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeGETPOSITIONAL(lua_State* L, const Instruction* pc, StkId base, TValue* k);
+const Instruction* executeSETPOSITIONAL(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeTABLEBUNDLE(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executeSETQUALIFIED(lua_State* L, const Instruction* pc, StkId base, TValue* k);
 const Instruction* executePUSH(lua_State* L, const Instruction* pc, StkId base, TValue* k);

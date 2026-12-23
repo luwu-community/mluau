@@ -53,6 +53,9 @@ struct BuiltinTypeFunctions
     // Luwu Integers (rfcs/integers.md): `integer<T>` when `T` isn't known yet where it's written
     TypeFunction integerFunc;
     TypeFunction classFunc;
+    // Luwu Tags (rfcs/tags.md): `typevalue<T>` is the type of the value that describes T at runtime, what a
+    // container of T holds in `v.type`
+    TypeFunction typevalueFunc;
 
     TypeFunction weakoptionalFunc;
     // Luwu: `unlessnever<refined, fallback, tests...>` is `refined`, or `fallback` when `refined` is uninhabited
@@ -79,6 +82,10 @@ const BuiltinTypeFunctions& builtinTypeFunctions_DEPRECATED();
 
 // Luwu Classes (rfcs/classes): the object type of a class or trait value (what `object<C>` gives), or nullopt for any other type
 std::optional<TypeId> objectTypeOfClassValue(NotNull<BuiltinTypes> builtinTypes, TypeId classValue);
+
+// Luwu Traits (rfcs/classes/traits.md): the object type of a qualified read's receiver when it's a class or an object of
+// one, and not a trait or an object typed as one: the class a scoped function's `Self` is
+std::optional<TypeId> selfClassOfReceiver(NotNull<BuiltinTypes> builtinTypes, TypeId receiver);
 
 // Luwu Traits (rfcs/classes/traits.md): the trait whose value has type `traitValue`, or nullptr when it's no trait's value
 const ExternType* traitOfValue(TypeId traitValue);

@@ -9,7 +9,7 @@
 #include "lfunc.h"
 #include "lobject.h"
 #include "lstring.h"
-#include "lsymbol.h"
+#include "ltag.h"
 #include "lvector.h"
 
 #include "lgc.h"
@@ -813,7 +813,6 @@ static int loadsafe(
                 size_t peekOffset = offset;
                 bool hasConstDefaults = false;
                 bool hasPrimaryInit = false;
-                int numPositional = 0;
 
                 for (uint32_t idx = 0; idx < numMembers; idx++)
                 {
@@ -831,12 +830,9 @@ static int loadsafe(
                         hasConstDefaults = true;
                     }
 
-                    // so is a primary constructor parameter's position
+                    // so is a field's position
                     if (idx < numProperties && (flags & LBC_CLASSMEMBER_POSITIONAL))
-                    {
                         readVarInt(data, size, peekOffset);
-                        numPositional++;
-                    }
                 }
 
                 // A class without a custom `__init` still has an `__init` member, which only exists to
@@ -848,11 +844,11 @@ static int loadsafe(
                 // Luwu Traits (rfcs/classes/traits.md): read by luaR_sealclassshape below
                 lco->istrait = (shapeFlags & LBC_CLASSSHAPE_TRAIT) != 0;
                 lco->traitspending = (shapeFlags & LBC_CLASSSHAPE_IMPLEMENTS) != 0;
+                // Luwu Enums (rfcs/nested-declarations.md): read by luaR_collecttraits
+                lco->isenum = (shapeFlags & LBC_CLASSSHAPE_ENUM) != 0;
+                lco->issealed = (shapeFlags & LBC_CLASSSHAPE_SEALED) != 0;
+                lco->isvariant = (shapeFlags & LBC_CLASSSHAPE_VARIANT) != 0;
 
-                // Luwu Destructuring (rfcs/destructuring.md): only a primary constructor's parameters have positions
-                LUAU_ASSERT(hasPrimaryInit || numPositional == 0);
-                if (hasPrimaryInit)
-                    luaR_newpositionalmembers(L, lco, numPositional);
 
                 // A reserved `__init` goes before the members only the class value can read (luaR_isclassonly),
                 // which the compiler writes last, so those stay at the end.
@@ -879,7 +875,7 @@ static int loadsafe(
                     uint32_t mid = readVarInt(data, size, offset);
                     TValue* memberName = &p->k[mid];
                     LUAU_ASSERT(ttisstring(memberName));
-                    uint16_t flags = uint16_t(readVarInt(data, size, offset));
+                    uint32_t flags = uint32_t(readVarInt(data, size, offset));
 
                     if (!initPlaced && luaR_isclassonly(flags))
                     {
@@ -906,8 +902,8 @@ static int loadsafe(
                     if (idx < numProperties && (flags & LBC_CLASSMEMBER_POSITIONAL))
                     {
                         uint32_t position = readVarInt(data, size, offset);
-                        LUAU_ASSERT(int(position) < lco->numberofpositional);
-                        lco->positionalmembers[position] = memberOffset;
+                        LUAU_ASSERT(position < 255);
+                        luaR_setmemberposition(L, lco, memberOffset, int(position) + 1);
                     }
 
                     // Luwu Traits (rfcs/classes/traits.md): a static member may share an object field's name, and a scoped
@@ -946,11 +942,46 @@ static int loadsafe(
                     }
                 }
 
-                // Luwu Symbols (rfcs/symbols.md): its field is the first property, when it has one
-                if (shapeFlags & LBC_CLASSSHAPE_SYMBOL)
+                // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the field each
+                // primary constructor parameter fills
+                if (shapeFlags & LBC_CLASSSHAPE_PARAMETERS)
+                {
+                    int numParameters = int(readVarInt(data, size, offset));
+                    lco->numberofparameters = numParameters;
+                    if (numParameters > 0)
+                        lco->parametermembers = luaM_newarray(L, numParameters, uint32_t, lco->memcat);
+
+                    for (int i = 0; i < numParameters; i++)
+                    {
+                        uint32_t idx = readVarInt(data, size, offset);
+                        LUAU_ASSERT(idx < numProperties);
+                        lco->parametermembers[i] = idx >= reservedInitIdx ? idx + 1 : idx;
+                    }
+                }
+
+                // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the positions of
+                // the members in static slots
+                if (shapeFlags & LBC_CLASSSHAPE_STATICPOSITIONS)
+                {
+                    uint32_t numPositions = readVarInt(data, size, offset);
+                    for (uint32_t i = 0; i < numPositions; i++)
+                    {
+                        uint32_t idx = readVarInt(data, size, offset);
+                        uint32_t position = readVarInt(data, size, offset);
+                        uint32_t memberOff = idx >= reservedInitIdx ? idx + 1 : idx;
+                        LUAU_ASSERT(memberOff < lco->numberofallmembers && position < 255);
+                        luaR_setmemberposition(L, lco, memberOff, int(position) + 1);
+                    }
+                }
+
+                luaR_buildpositions(L, lco, hasPrimaryInit && !lco->istrait);
+
+                // Luwu Tags (rfcs/tags.md): its field is the first property, when it has one
+                if (shapeFlags & LBC_CLASSSHAPE_TAG)
                 {
                     TString* field = numProperties > 0 ? lco->offsettomember[0] : NULL;
-                    lco->symbolid = luaY_register(L, lco->name, field, lco, /* pinned= */ false);
+                    lco->tagid = luaY_register(L, lco->name, field, lco, /* pinned= */ false);
+                    L->global->tags[lco->tagid].hidden = (shapeFlags & LBC_CLASSSHAPE_HIDDENTAG) != 0;
                 }
 
                 luaR_sealclassshape(L, lco);
@@ -986,15 +1017,17 @@ static int loadsafe(
                 break;
             }
 
-            case LBC_CONSTANT_SYMBOL:
+            case LBC_CONSTANT_TAG:
             {
-                // Luwu Symbols (rfcs/symbols.md): loading a chunk declares its bodyless symbols, each load anew. The
-                // constant is the symbol without a payload.
+                // Luwu Tags (rfcs/tags.md): loading a chunk declares its top-level tags, each load anew. In a function or
+                // block, the constant is what LOP_DECLARETAG makes new tags like.
                 uint32_t nameid = readVarInt(data, size, offset);
-                LUAU_ASSERT(nameid >= 1 && nameid <= strings.count);
+                uint32_t fieldid = readVarInt(data, size, offset);
+                LUAU_ASSERT(nameid >= 1 && nameid <= strings.count && fieldid <= strings.count);
 
-                int id = luaY_register(L, strings.data[nameid - 1], NULL, NULL, /* pinned= */ false);
-                luaY_setsymbol(L, &p->k[j], id, NULL);
+                TString* field = fieldid ? strings.data[fieldid - 1] : NULL;
+                int id = luaY_register(L, strings.data[nameid - 1], field, NULL, /* pinned= */ false);
+                luaY_settag(L, &p->k[j], id, NULL);
                 break;
             }
 
@@ -1155,8 +1188,9 @@ static int loadsafe(
                     range.endpc = readVarInt(data, size, offset);
                     range.handlerpc = readVarInt(data, size, offset);
                     range.target = read<uint8_t>(data, size, offset);
+                    range.needserr = read<uint8_t>(data, size, offset) != 0;
                     LUAU_ASSERT(range.startpc < range.endpc && range.endpc <= range.handlerpc);
-                    LUAU_ASSERT(range.handlerpc < uint32_t(p->sizecode) && range.target + 3 < p->maxstacksize);
+                    LUAU_ASSERT(range.handlerpc < uint32_t(p->sizecode) && range.target + 1 < p->maxstacksize);
                 }
             }
         }

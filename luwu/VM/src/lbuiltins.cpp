@@ -4,7 +4,7 @@
 #include "linteger.h"
 
 #include "lstate.h"
-#include "lsymbol.h"
+#include "ltag.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "lgc.h"
@@ -50,6 +50,14 @@ static bool numtoint(double n, int& result)
 
     result = int(n);
     return true;
+}
+
+// Luwu: `n` converted to int the way x86-64's cvttsd2si converts it, which is what native code uses: NaN and anything
+// outside int's range give INT_MIN. Upstream casts with int(), which is undefined behavior for those values.
+static int numtointwrapped(double n)
+{
+    int result;
+    return numtoint(n, result) ? result : INT_MIN;
 }
 
 static int luauF_assert(lua_State* L, StkId res, TValue* arg0, int nresults, StkId args, int nparams)
@@ -234,7 +242,7 @@ static int luauF_ldexp(lua_State* L, StkId res, TValue* arg0, int nresults, StkI
     {
         double a1 = nvalue(arg0);
         double a2 = nvalue(args);
-        setnvalue(res, ldexp(a1, int(a2)));
+        setnvalue(res, ldexp(a1, numtointwrapped(a2)));
         return 1;
     }
 
@@ -453,7 +461,7 @@ static int luauF_arshift(lua_State* L, StkId res, TValue* arg0, int nresults, St
 
         unsigned u;
         luai_num2unsigned(u, a1);
-        int s = int(a2);
+        int s = numtointwrapped(a2);
 
         // note: we only specialize fast-path that doesn't require further conditionals (negative shifts and shifts greater or equal to bit width can
         // be handled generically)
@@ -625,7 +633,7 @@ static int luauF_extract(lua_State* L, StkId res, TValue* arg0, int nresults, St
 
         unsigned n;
         luai_num2unsigned(n, a1);
-        int f = int(a2);
+        int f = numtointwrapped(a2);
 
         if (nparams == 2)
         {
@@ -641,9 +649,9 @@ static int luauF_extract(lua_State* L, StkId res, TValue* arg0, int nresults, St
         else if (ttisnumber(args + 1))
         {
             double a3 = nvalue(args + 1);
-            int w = int(a3);
+            int w = numtointwrapped(a3);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            if (f >= 0 && w > 0 && w <= 32 - f)
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n >> f) & m;
@@ -666,13 +674,13 @@ static int luauF_lrotate(lua_State* L, StkId res, TValue* arg0, int nresults, St
 
         unsigned u;
         luai_num2unsigned(u, a1);
-        int s = int(a2);
+        int s = numtointwrapped(a2);
 
         // MSVC doesn't recognize the rotate form that is UB-safe
 #ifdef _MSC_VER
         uint32_t r = _rotl(u, s);
 #else
-        uint32_t r = (u << (s & 31)) | (u >> ((32 - s) & 31));
+        uint32_t r = (u << (s & 31)) | (u >> ((32u - unsigned(s)) & 31));
 #endif
 
         setnvalue(res, double(r));
@@ -691,7 +699,7 @@ static int luauF_lshift(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 
         unsigned u;
         luai_num2unsigned(u, a1);
-        int s = int(a2);
+        int s = numtointwrapped(a2);
 
         // note: we only specialize fast-path that doesn't require further conditionals (negative shifts and shifts greater or equal to bit width can
         // be handled generically)
@@ -718,7 +726,7 @@ static int luauF_replace(lua_State* L, StkId res, TValue* arg0, int nresults, St
         unsigned n, v;
         luai_num2unsigned(n, a1);
         luai_num2unsigned(v, a2);
-        int f = int(a3);
+        int f = numtointwrapped(a3);
 
         if (nparams == 3)
         {
@@ -734,9 +742,9 @@ static int luauF_replace(lua_State* L, StkId res, TValue* arg0, int nresults, St
         else if (ttisnumber(args + 2))
         {
             double a4 = nvalue(args + 2);
-            int w = int(a4);
+            int w = numtointwrapped(a4);
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            if (f >= 0 && w > 0 && w <= 32 - f)
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n & ~(m << f)) | ((v & m) << f);
@@ -759,13 +767,13 @@ static int luauF_rrotate(lua_State* L, StkId res, TValue* arg0, int nresults, St
 
         unsigned u;
         luai_num2unsigned(u, a1);
-        int s = int(a2);
+        int s = numtointwrapped(a2);
 
         // MSVC doesn't recognize the rotate form that is UB-safe
 #ifdef _MSC_VER
         uint32_t r = _rotr(u, s);
 #else
-        uint32_t r = (u >> (s & 31)) | (u << ((32 - s) & 31));
+        uint32_t r = (u >> (s & 31)) | (u << ((32u - unsigned(s)) & 31));
 #endif
 
         setnvalue(res, double(r));
@@ -784,7 +792,7 @@ static int luauF_rshift(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 
         unsigned u;
         luai_num2unsigned(u, a1);
-        int s = int(a2);
+        int s = numtointwrapped(a2);
 
         // note: we only specialize fast-path that doesn't require further conditionals (negative shifts and shifts greater or equal to bit width can
         // be handled generically)
@@ -1158,8 +1166,8 @@ static int luauF_format(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 
 static int luauF_class_isinstance(lua_State* L, StkId res, TValue* arg0, int nresults, StkId args, int nparams)
 {
-    // Luwu Symbols (rfcs/symbols.md): symbols take the library's path (luaY_isinstance)
-    if (nparams >= 2 && nresults <= 1 && ttisclass(args) && !ttissymbol(arg0))
+    // Luwu Tags (rfcs/tags.md): tags take the library's path (luaY_isinstance)
+    if (nparams >= 2 && nresults <= 1 && ttisclass(args) && !ttistag(arg0))
     {
         setbvalue(res, ttisobject(arg0) && objectvalue(arg0)->lclass == classvalue(args));
         return 1;
@@ -1415,8 +1423,8 @@ static int luauF_integercast(lua_State* L, StkId res, TValue* arg0, int nresults
 
 static int luauF_class_of(lua_State* L, StkId res, TValue* arg0, int nresults, StkId args, int nparams)
 {
-    // Luwu Symbols (rfcs/symbols.md): symbols take the library's path (luaY_pushdeclaration)
-    if (nparams >= 1 && nresults <= 1 && !ttissymbol(arg0))
+    // Luwu Tags (rfcs/tags.md): tags take the library's path (luaY_pushdeclaration)
+    if (nparams >= 1 && nresults <= 1 && !ttistag(arg0))
     {
         if (ttisobject(arg0))
         {
@@ -1459,10 +1467,10 @@ static int luauF_payloadconstruct(lua_State* L, StkId res, TValue* arg0, int nre
     if (!classdef || nresults > 1 || nparams < 1)
         return -1;
 
-    // Luwu Symbols (rfcs/symbols.md): a symbol class's value is a symbol holding the first argument
-    if (classdef->symbolid >= 0)
+    // Luwu Tags (rfcs/tags.md): a tag class's value is a tag holding the first argument
+    if (classdef->tagid >= 0)
     {
-        luaY_setsymbol(L, res, classdef->symbolid, arg0);
+        luaY_settag(L, res, classdef->tagid, arg0);
         return 1;
     }
 

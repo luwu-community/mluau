@@ -4,6 +4,7 @@
 
 #include "lapi.h"
 #include "linteger.h"
+#include "lstate.h"
 #include "lstring.h"
 #include "lnumutils.h"
 #include "lunicode.h"
@@ -1087,12 +1088,8 @@ static void addformattedinteger(lua_State* L, luaL_Strbuf* b, int arg, const cha
 // Luwu Integers (rfcs/integers.md): `%q` writes an integer as the literal that reads back as it, suffix included
 static void addquotedinteger(lua_State* L, luaL_Strbuf* b, int arg)
 {
-    const TValue* value = luaA_toobject(L, arg);
-    // pushing the digits can move the stack `value` is on, so the suffix is read first
-    const char* suffix = luaZ_modename(integermode(value));
-    luaZ_pushstring(L, value);
+    luaZ_pushliteral(L, luaA_toobject(L, arg));
     luaL_addvalue(b);
-    luaL_addstring(b, suffix);
 }
 
 static int str_format(lua_State* L)
@@ -1511,6 +1508,45 @@ static int str_trimend(lua_State* L)
     return trimEdges(L, /* fromStart */ false, /* fromEnd */ true);
 }
 
+// Removes one copy of the first needle that argument 1 starts (or ends) with. The first needle (argument 2) is required; the
+// rest are alternatives.
+static int cutEdge(lua_State* L, bool atEnd)
+{
+    size_t length;
+    const char* s = luaL_checklstring(L, 1, &length);
+    luaL_checkstring(L, 2);
+
+    // a trailing nil is an absent needle, like the trims' trailing nils
+    int top = lua_gettop(L);
+    while (top > 2 && lua_isnil(L, top))
+        top--;
+
+    for (int arg = 2; arg <= top; arg++)
+    {
+        size_t needleLength;
+        const char* needle = luaL_checklstring(L, arg, &needleLength);
+
+        if (needleLength > 0 && spanAtEdge(needle, needleLength, s, length, atEnd))
+        {
+            lua_pushlstring(L, atEnd ? s : s + needleLength, length - needleLength);
+            return 1;
+        }
+    }
+
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
+static int str_cutstart(lua_State* L)
+{
+    return cutEdge(L, /* atEnd */ false);
+}
+
+static int str_cutend(lua_State* L)
+{
+    return cutEdge(L, /* atEnd */ true);
+}
+
 // Whether argument 1 passes the test for any needle. The first needle (argument 2) is required; the rest are
 // alternatives.
 static int testAnyNeedle(lua_State* L, NeedleTest test)
@@ -1803,6 +1839,8 @@ static const luaL_Reg strlibextensions[] = {
     {"trim", str_trim},
     {"trimstart", str_trimstart},
     {"trimend", str_trimend},
+    {"cutstart", str_cutstart},
+    {"cutend", str_cutend},
     {"startswith", str_startswith},
     {"endswith", str_endswith},
     {"contains", str_contains},
@@ -2368,6 +2406,8 @@ static void createmetatable(lua_State* L)
 */
 int luaopen_string(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     luaL_register(L, LUA_STRLIBNAME, strlib);
     if (FFlag::LuwuStringExtensions)
         luaL_register(L, NULL, strlibextensions);

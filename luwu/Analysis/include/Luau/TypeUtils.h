@@ -497,24 +497,87 @@ std::optional<std::string> describeOptionalOperands(TypeId left, std::optional<T
  */
 bool isInsideClassDeclaration(const ExternType* cls, const ModuleName& moduleName, const Location& location);
 
+// Luwu Nested Declarations (rfcs/nested-declarations.md): whether code at `location` may read `prop`, a private member of
+// `cls`. Only the class's code may, except that a private nested class is for all code in the body it's declared in, the
+// classes nested there included.
+bool canReadPrivateMember(const ExternType* cls, const Property& prop, const ModuleName& moduleName, const Location& location);
+
 /**
- * Luwu Classes (rfcs/classes): "object", "class" or "trait" when `ty` is an object, a class value or a trait value
- * (or one of those roots itself), and nullptr for anything else. These are the words `type` and `typeof` answer at
- * runtime. A union answers only when every member has the same kind.
+ * Luwu Classes (rfcs/classes): the kinds of OOP-like value, each the values under one nominal root. Objects and tags
+ * are made by classes, so they share fields, positions, methods, traits, `is` patterns and `class.of` (isMadeByClass),
+ * and only `type` and `typeof` tell them apart. Class values, trait values and vectors have members too.
  */
-const char* luwuNominalKind(TypeId ty);
+enum class LuwuNominalKind
+{
+    Object,
+    // Luwu Tags (rfcs/tags.md): `Continue`, `Wins(40)`, `Some(1)`
+    Tag,
+    // Luwu Tags (rfcs/tags.md): the `Some` that `tag Some(value: T)` declares, called to make tags
+    TagConstructor,
+    Class,
+    Trait,
+    Vector,
+};
+
+/**
+ * Luwu Classes (rfcs/classes): the kind of `ty` when it's an OOP-like value's type (or one of the roots itself), and
+ * nullopt for anything else. A union has a kind only when every member has the same one.
+ */
+std::optional<LuwuNominalKind> luwuNominalKindOf(TypeId ty);
+
+/**
+ * Luwu Classes (rfcs/classes): what `type` and `typeof` answer for values of `kind` ("object", "tag", "class",
+ * "trait", "vector"), except that builtin classes name their objects and tags themselves ("vec", "some")
+ */
+const char* luwuNominalKindName(LuwuNominalKind kind);
+
+/**
+ * Luwu Classes (rfcs/classes): whether values of `kind` are made by classes: objects and tags
+ */
+bool isMadeByClass(LuwuNominalKind kind);
+
+/**
+ * Luwu Classes (rfcs/classes): whether `ty`'s kind is one made by classes, which is false for anything that has no kind
+ */
+bool isMadeByClass(TypeId ty);
+
+/**
+ * Luwu Classes (rfcs/classes): whether `root` is the root of values made by classes: `object`, or `tag`
+ */
+bool isMadeByClassRoot(NotNull<BuiltinTypes> builtinTypes, TypeId root);
+
+/**
+ * Luwu Classes (rfcs/classes): the type of any value a class makes: `object`, or `object | tag` with tags
+ */
+TypeId anyMadeByClassType(NotNull<BuiltinTypes> builtinTypes, NotNull<TypeArena> arena);
+
+// Luwu Traits (rfcs/classes/traits.md): whether `ty` is an object, class or trait value, whose own metamethods the VM finds
+bool isLuwuNominalValue(TypeId ty);
+
+/**
+ * Luwu Classes (rfcs/classes): the kind of value that calling a class or tag of type `declaration` makes. An error about
+ * `Wins` from `tag class Wins(...)` calls its values tags. nullopt for a type that declares nothing.
+ */
+std::optional<LuwuNominalKind> luwuNominalKindOfMade(TypeId declaration);
 
 /**
  * Luwu Classes (rfcs/classes): `ty` described for an error message: "an object of class 'Cat'", "an object implementing
- * 'Named'" (a value typed by a trait), "class 'Cat'", "trait 'Named'", or the quoted type for anything else.
+ * 'Named'" (a value typed by a trait), "tag 'Wins'", "class 'Cat'", "trait 'Named'", "a vector", or the quoted type
+ * for anything else.
  */
 std::string describeLuwuNominalValue(TypeId ty);
+
+/**
+ * Luwu Nested Declarations (rfcs/nested-declarations.md): how code refers to a class or trait: its name, or its path when
+ * it's nested (`List.Node`).
+ */
+std::string nominalPath(const ExternType& etv);
 
 /**
  * Luwu Classes (rfcs/classes): the check to use instead of comparing with a class or trait (`obj == Cat`,
  * `typeof(obj) == "Cat"`): `class.isinstance(value, Cat)`, or `class.implements(value, Named)` for a trait.
  */
-std::string luwuNominalCheckSuggestion(const std::string& declarationName, bool isTrait);
+std::string luwuNominalCheckSuggestion(const ExternType& declaration, bool isTrait);
 
 /**
  * Luwu Attributes (rfcs/attributes-for-types-variables-fields-classes.md): marks `prop` deprecated when the
@@ -544,6 +607,12 @@ ExternType* declaringValueOf(ExternType* objectType);
  * object of a class gives the class's value. Nothing for any other type, a union included.
  */
 std::optional<TypeId> classValueOfObjectType(NotNull<BuiltinTypes> builtinTypes, TypeId objectType);
+
+/**
+ * Luwu Enums (rfcs/nested-declarations.md): the type a field or parameter without an annotation gets from its default's
+ * type. A variant gives the enum or trait it's declared in, so `status = Status.NotStarted` can hold every Status.
+ */
+TypeId typeOfDefaultValue(NotNull<TypeArena> arena, NotNull<BuiltinTypes> builtinTypes, TypeId defaultType);
 
 /**
  * Luwu Classes (rfcs/classes): what calling the class or trait value `ty` calls -- the class's constructor, or a trait's
@@ -620,5 +689,8 @@ private:
  * objects. Null for any other type, extern types included.
  */
 const ClassFieldUserData* getClassFieldUserData(TypeId ty);
+// Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the class type in `ty`, an
+// object's type that a refinement intersected with a table (`Cat & { read name: "Taz" }`), or `ty` itself
+TypeId positionalObjectType(TypeId ty);
 
 } // namespace Luau

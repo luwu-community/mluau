@@ -41,19 +41,19 @@ LUAI_FUNC l_noret luaG_missingmembererror(lua_State* L, const TValue* p1, const 
 // when `onobject` is set and on the class otherwise
 LUAI_FUNC l_noret luaG_classmembererror(lua_State* L, const LuauClass* classdef, bool onobject, const TString* key);
 LUAI_FUNC l_noret luaG_instancefieldonclasserror(lua_State* L, const TValue* p1, const TValue* p2);
-LUAI_FUNC l_noret luaG_positionalerror(lua_State* L, const LuauClass* classdef, int position);
+LUAI_FUNC l_noret luaG_positionalerror(lua_State* L, const LuauClass* classdef, int position, bool onvalue);
 // Luwu structured runtime errors: `target` is the readonly table, when the raise site has it
 LUAI_FUNC l_noret luaG_readonlyerror(lua_State* L, const TValue* target = NULL);
 LUAI_FUNC l_noret luaG_privateaccesserror(lua_State* L, const TValue* p2, const TString* className);
 LUAI_FUNC l_noret luaG_constassignerror(lua_State* L, const TValue* object, const TValue* key);
-LUAI_FUNC l_noret luaG_blockedinitaccesserror(lua_State* L, const TString* className);
+LUAI_FUNC l_noret luaG_blockedinitaccesserror(lua_State* L, const LuauClass* classdef);
 LUAI_FUNC l_noret luaG_constassignnotselferror(lua_State* L, const TValue* object, const TValue* key);
 // Luwu structured runtime errors: the errors the VM and the base libraries raise as variants of `Error`
 LUAI_FUNC l_noret luaG_invalidkeyerror(lua_State* L, const TValue* indexed, const TValue* key);
 LUAI_FUNC l_noret luaG_stackoverflowerror(lua_State* L, bool cstack);
 LUAI_FUNC l_noret luaG_notyieldableerror(lua_State* L);
 LUAI_FUNC l_noret luaG_argumenterror(lua_State* L, int narg, const char* fname, const char* extramsg);
-LUAI_FUNC l_noret luaG_unexpectedtypeerror(lua_State* L, int narg, const char* fname, const char* tname);
+LUAI_FUNC l_noret luaG_invalidtypeerror(lua_State* L, int narg, const char* fname, const char* tname);
 LUAI_FUNC l_noret luaG_assertionerror(lua_State* L, const TValue* message);
 LUAI_FUNC l_noret luaG_privateconstructorerror(lua_State* L, const TString* className);
 // Luwu Traits (rfcs/classes/traits.md): a class method (`function f(Self)`) called with something other than its class as `Self`
@@ -84,17 +84,32 @@ LUAI_FUNC void luaG_breakpoint(lua_State* L, Proto* p, int line, bool enable);
 LUAI_FUNC bool luaG_onbreak(lua_State* L);
 
 LUAI_FUNC int luaG_getline(Proto* p, int pc);
-// Luwu try expressions: the trace lua_debugtrace writes, for the top `levels` frames only
-LUAI_FUNC TString* luaG_traceback(lua_State* L, int levels);
+// Luwu try expressions: a saved frame is a value holding the frame's function (a C closure or a Luau function's
+// Proto). The value's `extra` holds the frame's current line, or `~line` for a frame that a tail call put in place of its
+// caller's. Only the collector and the functions below read one.
 
-// The number of stack levels that level walks can see: the frames above the call boundary
+// How many levels of the stack a traceback from the error down to `ci` shows. A function inlined at runtime and a function
+// that a tail call replaced each have a level and no CallInfo.
+LUAI_FUNC int luaG_levelsdownto(lua_State* L, CallInfo* ci);
+// How many frames of a stack `levels` deep are saved: all of them, or the ones lua_debugtrace shows of a deeper stack
+LUAI_FUNC int luaG_savedframecount(int levels);
+// Saves luaG_savedframecount(levels) of the top `levels` frames to `frames`
+LUAI_FUNC void luaG_saveframes(lua_State* L, int levels, TValue* frames);
+// Saves the innermost frame that isn't a C function's to `frame`, or nil without one. Gives its line, or 0.
+LUAI_FUNC int luaG_saveraisingframe(lua_State* L, TValue* frame);
+// The trace lua_debugtrace writes, for the frames luaG_saveframes saved with the same `levels`
+LUAI_FUNC TString* luaG_savedtraceback(lua_State* L, const TValue* frames, int levels);
+// The name of the module a frame luaG_saveraisingframe saved is in, or NULL
+LUAI_FUNC TString* luaG_savedmodule(lua_State* L, const TValue* frame);
+
+// The number of stack levels that level walks can see: the frames above the sandbox boundary
 inline int luaG_visiblelevels(lua_State* L)
 {
-    int visible = int(L->ci - L->base_ci) - L->callboundary;
+    int visible = int(L->ci - L->base_ci) - L->sandboxboundary;
     return visible > 0 ? visible : 0;
 }
 
-// The frame at `level`, or NULL past the call boundary. Every API that takes a stack level finds its frame here.
+// The frame at `level`, or NULL past the sandbox boundary. Every API that takes a stack level finds its frame here.
 inline CallInfo* luaG_levelci(lua_State* L, int level)
 {
     if (unsigned(level) >= unsigned(luaG_visiblelevels(L)))
@@ -102,6 +117,21 @@ inline CallInfo* luaG_levelci(lua_State* L, int level)
 
     return L->ci - level;
 }
+
+// One level of the call stack as Lua code sees it. A function inlined at runtime has a level but shares its caller's CallInfo.
+typedef struct StackFrame
+{
+    CallInfo* ci;
+    int site;       // index in the proto's inlinesites, or -1 when the frame is the function that ci called
+    int calleesite; // the site of the inlined call this frame is waiting on, or -1
+    bool elided;    // the function that a tail call replaced with the one ci runs (ci->tailp)
+} StackFrame;
+
+LUAI_FUNC bool luaG_getframe(lua_State* L, int level, StackFrame* frame);
+// Moves to the caller of `frame`. Returns false at the end of the stack.
+LUAI_FUNC bool luaG_callerframe(lua_State* L, StackFrame* frame);
+// lua_getinfo for a frame
+LUAI_FUNC void luaG_getframeinfo(lua_State* L, const StackFrame* frame, const char* what, lua_Debug* ar);
 
 LUAI_FUNC int luaG_isnative(lua_State* L, int level);
 LUAI_FUNC int luaG_hasnative(lua_State* L, int level);

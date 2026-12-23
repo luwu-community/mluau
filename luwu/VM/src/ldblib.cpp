@@ -2,6 +2,7 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lualib.h"
 
+#include "lstate.h"
 #include "lvm.h"
 
 #include <algorithm>
@@ -60,7 +61,15 @@ static int db_info(lua_State* L)
 
     lua_Debug ar;
     if (!lua_getinfo(L1, level, options, &ar))
+    {
+        // Luwu sandbox boundary: every level past the visible ones is under a sandboxed call, and its function stays
+        // out of reach
+        bool pastboundary = level >= 0 && L1->sandboxboundary > 0 && level >= lua_stackdepth(L1);
+        if (pastboundary && strchr(options, 'f'))
+            luaL_error(L, "Attempt to access a function across a sandbox-protected boundary");
+
         return 0;
+    }
 
     int results = 0;
     bool occurs[26] = {};
@@ -116,6 +125,11 @@ static int db_info(lua_State* L)
             results++;
             break;
 
+        case 'e':
+            lua_pushboolean(L, ar.iselided);
+            results++;
+            break;
+
         default:
             // restore stack state of another thread as 'f' option might not have been visited yet
             if (L != L1)
@@ -141,12 +155,12 @@ static int db_traceback(lua_State* L)
     return 1;
 }
 
-// Luwu: `debug.fflags(which)`, the sorted names of the boolean fast flags that are "enabled",
+// Luwu: `debug.fflags(which)`, the sorted names of the boolean fast flags that are "enabled" (the default),
 // "disabled", or "all" of them, for `types.analyze`'s `fflags` option
 static int db_fflags(lua_State* L)
 {
     static const char* const options[] = {"all", "enabled", "disabled", NULL};
-    int which = luaL_checkoption(L, 1, "all", options);
+    int which = luaL_checkoption(L, 1, "enabled", options);
 
     std::vector<const char*> names;
     for (Luau::FValue<bool>* flag = Luau::FValue<bool>::list; flag; flag = flag->next)
@@ -181,6 +195,8 @@ static const luaL_Reg dblib[] = {
 
 int luaopen_debug(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     luaL_register(L, LUA_DBLIBNAME, dblib);
 
     if (FFlag::DebugLuwuFFlagsReflection)

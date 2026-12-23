@@ -623,7 +623,9 @@ static BuiltinImplResult translateBuiltinBit32Extract(IrBuilder& build, int npar
     if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
-    if (nparams == 2 && args.kind == IrOpKind::Constant && unsigned(int(build.function.doubleOp(args))) >= 32)
+    // Luwu: a constant field must truncate to [0, 32). It's compared as a double: casting NaN or a number outside int's
+    // range is undefined behavior.
+    if (nparams == 2 && args.kind == IrOpKind::Constant && !(build.function.doubleOp(args) > -1.0 && build.function.doubleOp(args) < 32.0))
         return {BuiltinImplType::None, -1};
 
     builtinCheckDouble(build, build.vmReg(arg), pcpos);
@@ -671,9 +673,11 @@ static BuiltinImplResult translateBuiltinBit32Extract(IrBuilder& build, int npar
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vc);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
 
-        // f >= 0 && w > 0 && f + w <= 32
-        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
+        // f >= 0 && w > 0 && f + w <= 32. Luwu: f and w are also checked to be at most 32 (f as unsigned, which covers f >= 0),
+        // so f + w can't wrap around past INT_MAX and pass the last check.
+        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedLessEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(32), build.cond(IrCondition::UnsignedLessEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
 
         IrOp shift = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
@@ -789,9 +793,11 @@ static BuiltinImplResult translateBuiltinBit32Replace(IrBuilder& build, int npar
         IrOp w = build.inst(IrCmd::NUM_TO_INT, vd);
         IrOp fw = build.inst(IrCmd::ADD_INT, f, w);
 
-        // f >= 0 && w > 0 && f + w <= 32
-        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(0), build.cond(IrCondition::GreaterEqual), build.vmExit(pcpos));
+        // f >= 0 && w > 0 && f + w <= 32. Luwu: f and w are also checked to be at most 32 (f as unsigned, which covers f >= 0),
+        // so f + w can't wrap around past INT_MAX and pass the last check.
+        build.inst(IrCmd::CHECK_CMP_INT, f, build.constInt(32), build.cond(IrCondition::UnsignedLessEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(0), build.cond(IrCondition::Greater), build.vmExit(pcpos));
+        build.inst(IrCmd::CHECK_CMP_INT, w, build.constInt(32), build.cond(IrCondition::UnsignedLessEqual), build.vmExit(pcpos));
         build.inst(IrCmd::CHECK_CMP_INT, fw, build.constInt(32), build.cond(IrCondition::LessEqual), build.vmExit(pcpos));
 
         IrOp shift1 = build.inst(IrCmd::BITLSHIFT_UINT, build.constInt(0xfffffffe), build.inst(IrCmd::SUB_INT, w, build.constInt(1)));
@@ -980,7 +986,9 @@ static BuiltinImplResult translateBuiltinBufferIsFrozen(IrBuilder& build, int np
 // class-pointer comparison instead of a call into the class library.
 static BuiltinImplResult translateBuiltinClassIsinstance(IrBuilder& build, int nparams, int ra, int arg, IrOp args, int nresults, int pcpos)
 {
-    if (nparams < 2 || nresults > 1)
+    // FASTCALL2K passes a number constant as an IR constant, which has no tag or pointer to load, and is never a class
+    bool loadable = args.kind == IrOpKind::VmReg || args.kind == IrOpKind::VmConst;
+    if (nparams < 2 || nresults > 1 || !loadable)
         return {BuiltinImplType::None, -1};
 
     // the second argument must be a class; deopt to the interpreter (which raises the argument error) otherwise
@@ -988,8 +996,8 @@ static BuiltinImplResult translateBuiltinClassIsinstance(IrBuilder& build, int n
 
     IrOp valueTag = build.inst(IrCmd::LOAD_TAG, build.vmReg(arg));
 
-    // Luwu Symbols (rfcs/symbols.md): CLASS_ISINSTANCE reads an object's class, so a symbol is tested by the interpreter
-    build.exitIfSymbolTag(valueTag, pcpos);
+    // Luwu Tags (rfcs/tags.md): CLASS_ISINSTANCE reads an object's class, so a tag is tested by the interpreter
+    build.exitIfTagValue(valueTag, pcpos);
 
     IrOp valuePtr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(arg));
     IrOp classPtr = build.inst(IrCmd::LOAD_POINTER, args);

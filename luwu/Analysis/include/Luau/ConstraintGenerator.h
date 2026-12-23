@@ -93,8 +93,9 @@ struct ClassDeclRecord
 
     // Luwu Classes (rfcs/classes): for a generic class, the type of each instance method as read
     // through the class value, blocked until the method is generalized (see GeneralizationConstraint).
-    // A non-generic class shares the instance member's type instead.
-    DenseHashMap<AstName, TypeId> classValueMethodTypes{AstName{""}};
+    // A non-generic class shares the instance member's type instead. Keyed by the method's function: a method only objects
+    // read may share its name.
+    DenseHashMap<const AstExprFunction*, TypeId> classValueMethodTypes{nullptr};
 
     // Luwu Traits (rfcs/classes/traits.md): the types of the `static` members, which `memberTypes` doesn't have: a static
     // member may share its name with an object field
@@ -142,6 +143,9 @@ struct ConstraintGenerator final : TraitConstraints
         DenseHashSet<Scope*> exitScopeSet{nullptr};
     };
     std::vector<GiveContext> giveContexts;
+
+    // Luwu try expressions: the scope around the outermost `try` being checked, or null
+    Scope* tryScope = nullptr;
 
     // Luwu Do Expressions (rfcs/control-flow/do-expressions.md): for `x or return` and `x and return`, keyed by the right operand, what
     // holds when the expression completes: `x`'s truthiness refinement, or its negation after `and`. A statement whose
@@ -319,7 +323,9 @@ struct ConstraintGenerator final : TraitConstraints
     std::function<void(const ModuleName&, const ScopePtr&)> prepareModuleScope;
     std::vector<RequireCycle> requireCycles;
 
-    DenseHashMap<TypeId, TypeIds> localTypes{nullptr};
+    // Luwu: keeps insertion order. Each blocked type in it is bound to a union that can hold the others. Upstream binds
+    // them ordered by the addresses of the types.
+    InsertionOrderedMap<TypeId, TypeIds> localTypes;
 
     DenseHashMap<AstExpr*, Inference> inferredExprCache{nullptr};
 
@@ -386,6 +392,10 @@ private:
 
     DenseHashMap<std::pair<TypeId, std::string>, TypeId, PairHash<TypeId, std::string>> propIndexPairsSeen{{nullptr, ""}};
 
+    // Luwu: the unsolved type found in each type function instance and union that applyRefinements searched, or null
+    // if it has none
+    DenseHashMap<TypeId, TypeId> simplificationBlockers{nullptr};
+
     // Used to keep track of when we are inside a large table and should
     // opt *not* to do type inference for singletons.
     size_t largeTableDepth = 0;
@@ -436,6 +446,10 @@ private:
     TypeId resolveLHSType(const ScopePtr& scope, Location location, const CFG::LValue& lv);
 
     NotNull<Constraint> addConstraint(const ScopePtr& scope, const Location& location, ConstraintV cv);
+
+    // Luwu Enums (rfcs/nested-declarations.md): the type a field or parameter without an annotation gets from its default
+    // (see typeOfDefaultValue)
+    TypeId inferFromDefault(const ScopePtr& scope, const AstExpr* defaultValue, TypeId defaultType);
 
     /**
      * Adds a constraint to a given scope.
@@ -586,16 +600,22 @@ private:
         const DenseHashMap<AstName, AstStatClass*>& classesByName,
         MemberTypeParents& parents
     );
+    // fills in Scope::nestedDeclarations for the body of `classDecl` and of the classes nested in it
+    void bindNestedNames(const ScopePtr& scope, AstStatClass* classDecl, bool declared, const Scope* enclosingBody);
     // the entries of the table types in `type`, but not the entries of those entries
     static std::vector<AstStatTypeAlias*> collectTypeEntries(AstType* type);
     void resolveMemberType(AstStatTypeAlias* member);
-    // the classes and traits declared in a class's body, which are `own const` fields of its class value
+    // the classes and traits declared in a class's body. Each is a const member that `staticProps`, the objects of
+    // `classInstanceTy` and a trait's TraitInfo get by its placement (`own` when none is written).
+    std::optional<TypeId> nestedClassValue(const ScopePtr& scope, AstStatClass* inner, bool declared);
     void prototypeNestedClasses(
         const ScopePtr& scope,
         const ScopePtr& defnScope,
         AstStatClass* classDecl,
+        bool declared,
         DenseHashMap<Name, Location>& typeNameLocations,
         TableType::Props& staticProps,
+        TypeId classInstanceTy,
         const std::vector<GenericTypeDefinition>& typeParams,
         const std::vector<GenericTypePackDefinition>& typePackParams
     );
@@ -646,11 +666,11 @@ private:
 
     // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md)
     ControlFlow visit(const ScopePtr& scope, AstStatMatch* match);
-    ControlFlow visitMatchArms(const ScopePtr& scope, AstStatMatch* match, size_t index);
+    ControlFlow visitMatchArms(const ScopePtr& scope, AstStatMatch* match);
     BranchScopes checkMatchArmCondition(const ScopePtr& scope, const AstMatchArm& arm, AstNode* branch);
     ScopePtr matchRestScope(const ScopePtr& scope, const AstArray<AstMatchArm>& arms, size_t index, const Location& matchLocation, RefinementId refinement);
     void checkMatchSubject(const ScopePtr& scope, const AstMatchSubject& subject);
-    Inference checkMatchArms(const ScopePtr& scope, AstExprMatch* match, size_t index, std::optional<TypeId> expectedType);
+    Inference checkMatchArms(const ScopePtr& scope, AstExprMatch* match, std::optional<TypeId> expectedType);
     ScopePtr ifClausesScope(const AstArray<AstIfClause>& clauses, AstNode* branch, const ScopePtr& parent);
     RefinementId checkIfClauses(const ScopePtr& chainScope, const AstArray<AstIfClause>& clauses);
     ControlFlow visit(const ScopePtr& scope, AstStatTypeAlias* alias);
@@ -738,6 +758,7 @@ private:
     Inference check(const ScopePtr& scope, AstExprInterpString* interpString);
     Inference check(const ScopePtr& scope, AstExprInstantiate* explicitTypeInstantiation);
     Inference check(const ScopePtr& scope, AstExprTry* tryExpr);
+    void setAssignedType(const ScopePtr& scope, DefId def, TypeId ty);
     Inference check(const ScopePtr& scope, AstExprOkStep* step);
     Inference check(const ScopePtr& scope, AstExprOkTest* test);
     Inference check(const ScopePtr& scope, AstExprOkChain* chain);

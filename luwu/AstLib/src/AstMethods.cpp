@@ -3,6 +3,8 @@
 
 #include "AstNodes.gen.h"
 
+#include "Luau/StringUtils.h"
+
 #include "lualib.h"
 
 #include "ldo.h"
@@ -35,7 +37,7 @@ static bool isidentifier(Builder& b, LuauObject* self)
 // The root of the parse a Builder reads
 static AstStatBlock* rootof(Builder& b)
 {
-    return b.state->result.root;
+    return b.state->root;
 }
 
 // Pushes a table of the objects for `nodes`
@@ -54,30 +56,29 @@ static void pushnodes(Builder& b, const std::vector<T*>& nodes)
 ** Declarations, uses and assignments
 */
 
-// Finds the statement declaring a local, and the index of the local in it
-struct DeclarationFinder : AstVisitor
+// Records the statement declaring each local, and the index of the local in it
+struct InitializerIndexer : AstVisitor
 {
-    const AstLocal* local;
-    AstStat* found = nullptr;
-    size_t index = 0;
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md):
+    // the library works on the code as written, not the clauses a pattern makes
+    bool visitsPatternClauses() const override
+    {
+        return false;
+    }
+
+    ArenaMap<const AstLocal*, DocumentState::Declaration>* declarations = nullptr;
 
     bool visit(AstStatLocal* node) override
     {
-        for (size_t i = 0; i < node->vars.size && !found; ++i)
-        {
-            if (node->vars.data[i] != local)
-                continue;
-            found = node;
-            index = i;
-        }
-        return !found;
+        for (size_t i = 0; i < node->vars.size; ++i)
+            declarations->emplace(node->vars.data[i], DocumentState::Declaration{node, i});
+        return true;
     }
 
     bool visit(AstStatLocalFunction* node) override
     {
-        if (node->name == local)
-            found = node;
-        return !found;
+        declarations->emplace(node->name, DocumentState::Declaration{node, 0});
+        return true;
     }
 };
 
@@ -96,30 +97,44 @@ static AstExpr* valueat(AstStatLocal* declaration, size_t index)
 
 // The expression a local was declared with, or NULL when there's none, it comes from a call or `...` that gives
 // several values, or a destructuring pattern declared it
-static AstExpr* initializerof(AstStatBlock* root, const AstLocal* local)
+static AstExpr* initializerof(DocumentState& state, const AstLocal* local)
 {
-    if (!root || !local)
+    if (!state.root || !local)
         return nullptr;
 
-    DeclarationFinder finder;
-    finder.local = local;
-    root->visit(&finder);
-    if (!finder.found)
+    // the first lookup indexes every declaration in the parse, so a query over many locals walks the tree once
+    if (!state.declarationsindexed)
+    {
+        InitializerIndexer indexer;
+        indexer.declarations = &state.declarations;
+        state.root->visit(&indexer);
+        state.declarationsindexed = true;
+    }
+
+    auto found = state.declarations.find(local);
+    if (found == state.declarations.end())
         return nullptr;
 
-    if (AstStatLocalFunction* function = finder.found->as<AstStatLocalFunction>())
+    if (AstStatLocalFunction* function = found->second.statement->as<AstStatLocalFunction>())
         return function->func;
 
-    AstStatLocal* declaration = finder.found->as<AstStatLocal>();
+    AstStatLocal* declaration = found->second.statement->as<AstStatLocal>();
     if (declaration->destructure || declaration->destructuredFrom)
         return nullptr;
-    return valueat(declaration, finder.index);
+    return valueat(declaration, found->second.index);
 }
 
 // Collects the reads of a local, or of the global `name` when `local` is NULL: expressions, and the `module` of
 // `module.Type` in type annotations
 struct UseFinder : AstVisitor
 {
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md):
+    // the library works on the code as written, not the clauses a pattern makes
+    bool visitsPatternClauses() const override
+    {
+        return false;
+    }
+
     const AstLocal* local;
     const char* name;
     std::vector<AstExpr*> uses;
@@ -166,6 +181,13 @@ static bool names(AstExpr* target, const AstLocal* local, const char* name)
 // function statements
 struct AssignmentFinder : AstVisitor
 {
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md):
+    // the library works on the code as written, not the clauses a pattern makes
+    bool visitsPatternClauses() const override
+    {
+        return false;
+    }
+
     const AstLocal* local;
     const char* name;
     std::vector<AstExpr*> targets;
@@ -227,7 +249,7 @@ int binding_initializer(lua_State* L)
     }
 
     Builder b(L, -1);
-    pushValue(b, static_cast<AstNode*>(initializerof(rootof(b), static_cast<const AstLocal*>(origin))));
+    pushValue(b, static_cast<AstNode*>(initializerof(*b.state, static_cast<const AstLocal*>(origin))));
     return 1;
 }
 
@@ -291,7 +313,7 @@ int node_assignments(lua_State* L)
 
 
 // Pushes the value `expr` gives when it's known without running anything, and returns whether it's known
-static bool pushconstant(lua_State* L, AstStatBlock* root, const AstExpr* expr, int depth)
+static bool pushconstant(lua_State* L, DocumentState& state, const AstExpr* expr, int depth)
 {
     if (!expr || depth > kConstantDepth)
         return false;
@@ -317,10 +339,10 @@ static bool pushconstant(lua_State* L, AstStatBlock* root, const AstExpr* expr, 
         return true;
     }
     if (const AstExprGroup* group = expr->as<AstExprGroup>())
-        return pushconstant(L, root, group->expr, depth + 1);
+        return pushconstant(L, state, group->expr, depth + 1);
 
     const AstExprUnary* negation = expr->as<AstExprUnary>();
-    if (negation && negation->op == AstExprUnary::Op::Minus && pushconstant(L, root, negation->expr, depth + 1))
+    if (negation && negation->op == AstExprUnary::Op::Minus && pushconstant(L, state, negation->expr, depth + 1))
     {
         if (lua_isnumber(L, -1))
         {
@@ -335,17 +357,17 @@ static bool pushconstant(lua_State* L, AstStatBlock* root, const AstExpr* expr, 
     // a `const` local gives what it was declared with
     const AstExprLocal* read = expr->as<AstExprLocal>();
     if (read && read->local->isConst)
-        return pushconstant(L, root, initializerof(root, read->local), depth + 1);
+        return pushconstant(L, state, initializerof(state, read->local), depth + 1);
     return false;
 }
 
-const AstExprTable::Item* lastproperty(lua_State* L, AstStatBlock* root, AstExprTable* table, const char* name)
+const AstExprTable::Item* lastproperty(lua_State* L, DocumentState& state, AstExprTable* table, const char* name)
 {
     const AstExprTable::Item* found = nullptr;
     size_t wanted = strlen(name);
     for (const AstExprTable::Item& item : table->items)
     {
-        if (item.kind == AstExprTable::Item::Kind::List || !pushconstant(L, root, item.key, 0))
+        if (item.kind == AstExprTable::Item::Kind::List || !pushconstant(L, state, item.key, 0))
             continue;
 
         size_t length = 0;
@@ -370,7 +392,7 @@ int table_property(lua_State* L)
     Builder b(L, -1);
     AstNode* node = trustednode(b.state, origin);
     AstExprTable* table = node ? node->as<AstExprTable>() : nullptr;
-    const AstExprTable::Item* found = table ? lastproperty(L, rootof(b), table, name) : nullptr;
+    const AstExprTable::Item* found = table ? lastproperty(L, *b.state, table, name) : nullptr;
     if (found)
         pushValue(b, found);
     else
@@ -393,12 +415,12 @@ int expr_constant(lua_State* L)
     if (isidentifier(b, self))
     {
         const AstLocal* local = trustedlocal(L, &luaR_members(self)[kSlot_Identifier_binding]);
-        known = local && local->isConst && pushconstant(L, rootof(b), initializerof(rootof(b), local), 1);
+        known = local && local->isConst && pushconstant(L, *b.state, initializerof(*b.state, local), 1);
     }
     else
     {
         AstNode* node = trustednode(b.state, origin);
-        known = node && pushconstant(L, rootof(b), node->asExpr(), 0);
+        known = node && pushconstant(L, *b.state, node->asExpr(), 0);
     }
     if (!known)
         lua_pushnil(L);
@@ -415,17 +437,17 @@ static const AstExprConstantString* requiredpath(const AstExpr* expr)
 }
 
 // The path of the `require` `local` was declared with, following `const` locals, or NULL
-static const AstExprConstantString* modulepath(AstStatBlock* root, const AstLocal* local, int depth)
+static const AstExprConstantString* modulepath(DocumentState& state, const AstLocal* local, int depth)
 {
     if (!local || depth > kConstantDepth)
         return nullptr;
 
-    const AstExpr* initializer = initializerof(root, local);
+    const AstExpr* initializer = initializerof(state, local);
     if (const AstExprConstantString* path = requiredpath(initializer))
         return path;
 
     const AstExprLocal* alias = initializer ? initializer->as<AstExprLocal>() : nullptr;
-    return alias && alias->local->isConst ? modulepath(root, alias->local, depth + 1) : nullptr;
+    return alias && alias->local->isConst ? modulepath(state, alias->local, depth + 1) : nullptr;
 }
 
 int expr_module(lua_State* L)
@@ -441,7 +463,7 @@ int expr_module(lua_State* L)
     LuauObject* self = objectvalue(L->base);
     const AstExprConstantString* path = nullptr;
     if (isidentifier(b, self))
-        path = modulepath(rootof(b), trustedlocal(L, &luaR_members(self)[kSlot_Identifier_binding]), 0);
+        path = modulepath(*b.state, trustedlocal(L, &luaR_members(self)[kSlot_Identifier_binding]), 0);
     if (path)
         lua_pushlstring(L, path->value.data, path->value.size);
     else
@@ -510,6 +532,13 @@ static bool contains(const AstArray<AstLocal*>& locals, const AstLocal* local)
 // statement is visited before the statements it expands into, so its pattern claims the names first.
 struct OwnerFinder : AstVisitor
 {
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md):
+    // the library works on the code as written, not the clauses a pattern makes
+    bool visitsPatternClauses() const override
+    {
+        return false;
+    }
+
     const AstLocal* local;
     AstNode* found = nullptr;
 
@@ -556,7 +585,9 @@ struct OwnerFinder : AstVisitor
 
     bool visit(AstStatClass* node) override
     {
-        return claim(node, node->name == local);
+        // a class's parameters and a tag's value are declared by the class statement too
+        bool isparam = node->primaryConstructor && contains(node->primaryConstructor->args, local);
+        return claim(node, node->name == local || isparam);
     }
 
     // A pattern's names belong to the `Pattern` under these, which binding_declaration finds
@@ -626,9 +657,12 @@ int binding_declaration(lua_State* L)
     finder.local = static_cast<const AstLocal*>(origin);
     if (rootof(b))
         rootof(b)->visit(&finder);
-    pushValue(b, finder.found);
-
     AstNode* found = finder.found;
+    // Luwu Tags (rfcs/tags.md): the Tag of `tag A, B` declares every name in the list
+    if (AstStatClass* tag = found ? found->as<AstStatClass>() : nullptr; islatertag(*b.state, tag))
+        found = taglist(*b.state, tag).data[0];
+    pushValue(b, found);
+
     bool inpattern = found && (found->is<AstExprMatch>() || found->is<AstStatMatch>() || found->is<AstExprMatchPattern>());
     if (inpattern)
         findbindingpattern(b);
@@ -645,6 +679,13 @@ static const int kPathDepth = 64;
 // Records each local's declaration, the statements a destructuring desugars to included
 struct DeclarationIndexer : AstVisitor
 {
+    // Luwu Pattern Matching (rfcs/control-flow/pattern-matching.md):
+    // the library works on the code as written, not the clauses a pattern makes
+    bool visitsPatternClauses() const override
+    {
+        return false;
+    }
+
     PathIndex* index;
 
     bool visit(AstStatLocal* node) override
@@ -740,9 +781,13 @@ static bool exprpathat(PathIndex& index, const AstExpr* expr, PathValue& path, i
 
     if (const AstExprGlobal* global = expr->as<AstExprGlobal>())
     {
+        // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested declaration's name is its path. `Node`
+        // in `List`'s body refers to what `List.Node` does outside it.
+        std::vector<std::string_view> parts = split(global->name.value, '.');
         path = PathValue{};
         path.kind = PathValue::Global;
-        path.name = global->name.value;
+        path.name = parts[0];
+        path.steps.assign(parts.begin() + 1, parts.end());
         return true;
     }
 
@@ -772,12 +817,8 @@ static bool exprpathat(PathIndex& index, const AstExpr* expr, PathValue& path, i
 
 // A local that's never reassigned refers to what it was declared with. Otherwise, or when its value isn't a path, the
 // local is the path's root. A destructuring's hidden local holds a value code can't name, so it has no path of its own.
-static bool localpathat(PathIndex& index, const AstLocal* local, PathValue& path, int depth)
+static bool resolvelocal(PathIndex& index, const AstLocal* local, PathValue& path, int depth)
 {
-    if (!local || depth > kPathDepth)
-        return false;
-
-    buildindex(index);
     auto alias = index.aliases.find(local);
     if (alias != index.aliases.end() && !index.reassigned.count(local) && localpathat(index, alias->second, path, depth + 1))
         return true;
@@ -800,6 +841,26 @@ static bool localpathat(PathIndex& index, const AstLocal* local, PathValue& path
     path.kind = PathValue::Local;
     path.local = local;
     return true;
+}
+
+static bool localpathat(PathIndex& index, const AstLocal* local, PathValue& path, int depth)
+{
+    if (!local || depth > kPathDepth)
+        return false;
+
+    buildindex(index);
+    const std::pair<const AstLocal*, int> key{local, depth};
+    auto resolved = index.localpaths.find(key);
+    if (resolved == index.localpaths.end())
+    {
+        PathIndex::LocalPath result;
+        result.known = resolvelocal(index, local, result.path, depth);
+        resolved = index.localpaths.emplace(key, std::move(result)).first;
+    }
+
+    if (resolved->second.known)
+        path = resolved->second.path;
+    return resolved->second.known;
 }
 
 bool exprpath(PathIndex& index, const AstExpr* expr, PathValue& path)

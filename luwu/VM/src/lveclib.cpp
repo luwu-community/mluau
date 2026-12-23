@@ -1,11 +1,14 @@
 // This file is part of the Luwu programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "lualib.h"
 
+#include "lstate.h"
 #include "lcommon.h"
 #include "lnumutils.h"
 #include "lobject.h"
 
 #include <math.h>
+
+LUAU_FASTFLAG(LuwuMathExtensions)
 
 static int vector_create(lua_State* L)
 {
@@ -295,6 +298,20 @@ static int vector_lerp(lua_State* L)
     return 1;
 }
 
+// Luwu Math Extensions (rfcs/math-extensions.md): each component's gap at the width the build stores components in
+static int vector_ulp(lua_State* L)
+{
+    const LUA_VECTOR_TYPE* v = luaL_checkvector(L, 1);
+
+#if LUA_VECTOR_SIZE == 4
+    lua_pushvector(L, luai_ulp(v[0]), luai_ulp(v[1]), luai_ulp(v[2]), luai_ulp(v[3]));
+#else
+    lua_pushvector(L, luai_ulp(v[0]), luai_ulp(v[1]), luai_ulp(v[2]));
+#endif
+
+    return 1;
+}
+
 static const luaL_Reg vectorlib[] = {
     {"create", vector_create},
     {"magnitude", vector_magnitude},
@@ -337,6 +354,8 @@ static void createmetatable(lua_State* L)
 
 int luaopen_vector(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     luaL_register(L, LUA_VECLIBNAME, vectorlib);
 
 #if LUA_VECTOR_SIZE == 4
@@ -350,6 +369,12 @@ int luaopen_vector(lua_State* L)
     lua_pushvector(L, 1.0, 1.0, 1.0);
     lua_setfield(L, -2, "one");
 #endif
+
+    if (FFlag::LuwuMathExtensions)
+    {
+        lua_pushcfunction(L, vector_ulp, "ulp");
+        lua_setfield(L, -2, "ulp");
+    }
 
     createmetatable(L);
 

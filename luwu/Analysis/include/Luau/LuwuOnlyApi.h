@@ -46,18 +46,24 @@ inline bool isLuwuOnlyMember(std::string_view library, std::string_view member)
 {
     // Upstream's `class` library has `isinstance` too, and `classof` where Luwu has `of`
     if (library == "class")
-        return member == "of" || member == "name" || member == "implements" || member == "fields" || member == "Opaque" || member == "parent" ||
-               member == "children";
+        return member == "of" || member == "name" || member == "implements" || member == "fields" || member == "members" || member == "member" ||
+               member == "Member" || member == "Opaque" || member == "parent" || member == "children" || member == "path" ||
+               member == "Path";
     if (library == "table")
         return member == "discard";
+    // Luwu Math Extensions (rfcs/math-extensions.md)
+    if (library == "math")
+        return member == "inf" || member == "epsilon" || member == "exactlimit" || member == "isclose" || member == "ulp";
+    if (library == "vector")
+        return member == "ulp";
     if (library == "buffer" && isBatchedBufferMember(member))
         return true;
     if (library == "buffer")
         return member == "isfrozen" || member == "order" || member == "equals";
     // Luwu String Extensions (rfcs/string-extensions.md)
     if (library == "string")
-        return member == "trim" || member == "trimstart" || member == "trimend" || member == "startswith" || member == "endswith" ||
-               member == "contains" || member == "replace" || member == "text";
+        return member == "trim" || member == "trimstart" || member == "trimend" || member == "cutstart" || member == "cutend" ||
+               member == "startswith" || member == "endswith" || member == "contains" || member == "replace" || member == "text";
     // Luwu runtime types library: the runtime `types` library's members that type functions' `types` lacks, and
     // `debug.fflags`
     if (library == "types" && isRuntimeTypesName(std::string(member).c_str()))

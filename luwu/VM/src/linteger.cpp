@@ -101,6 +101,7 @@ struct IntegerView
         bool negative = !isUnsignedIntegerMode(i.mode) && i.value < 0;
         digit = negative ? 0 - uint64_t(i.value) : uint64_t(i.value);
         inlined.isNegative = negative;
+        inlined.isLimit = false;
         inlined.size = digit == 0 ? 0 : 1;
         inlined.capacity = 1;
         inlined.digits = &digit;
@@ -111,6 +112,21 @@ private:
     IntegerView(const IntegerView&);
     IntegerView& operator=(const IntegerView&);
 };
+
+HeapInteger* luaZ_newlimit(lua_State* L, bool negative)
+{
+    HeapInteger* h = luaZB_newheapinteger(L, 0);
+    h->isNegative = negative;
+    h->isLimit = true;
+    return h;
+}
+
+l_noret luaZ_limiterror(lua_State* L, const TValue* o, const char* what)
+{
+    bool smallest = ((const HeapInteger*)o->value.gc)->isNegative;
+    const char* name = smallest ? "min" : "max";
+    luaG_runerror(L, "attempt to %s integer.dynamic.%s: an int has no %s value", what, name, smallest ? "smallest" : "largest");
+}
 
 void luaZ_setint(TValue* res, int64_t value, IntegerMode mode)
 {
@@ -352,6 +368,7 @@ static uint64_t wrappingpower(uint64_t base, uint64_t exponent)
 
 uint64_t luaZ_count(const TValue* o)
 {
+    LUAU_ASSERT(!luaZ_islimit(o));
     LUAU_ASSERT(luaZ_sign(o) >= 0);
     if (ttype(o) == LUA_THEAPINTEGER)
     {
@@ -399,8 +416,123 @@ void luaZ_pow(lua_State* L, StkId ra, const TValue* base, uint64_t exponent)
     L->top -= 2;
 }
 
+// Writes `integer.dynamic.max` to `ra` for a positive `sign` and `integer.dynamic.min` for a negative one
+static void setlimit(lua_State* L, StkId ra, int sign)
+{
+    setobj2s(L, ra, luaZ_limit(L, sign < 0));
+}
+
+// Raises an error about arithmetic on the limit `o` that gives NaN for `math.huge`, like `max - max` or `max * 0int`
+static l_noret limitnan(lua_State* L, const TValue* o)
+{
+    const char* name = luaZ_sign(o) < 0 ? "min" : "max";
+    luaG_runerror(L, "attempt to perform arithmetic on integer.dynamic.%s with no integer result (NaN for math.huge)", name);
+}
+
+// `base ^ exponent` when either is a limit. A negative exponent raises like it does for every integer.
+static void limitpow(lua_State* L, StkId ra, const TValue* base, const TValue* exponent)
+{
+    if (luaZ_sign(exponent) < 0)
+        luaG_runerror(L, "attempt to raise an integer to a negative power");
+
+    if (luaZ_islimit(base))
+    {
+        if (luaZ_sign(exponent) == 0)
+        {
+            luaZ_setint(ra, 1, IntegerMode_Dynamic);
+            return;
+        }
+
+        // `(-inf) ^ n` is negative for an odd `n`. `luaZ_count` keeps a bigint exponent's parity.
+        bool odd = !luaZ_islimit(exponent) && (luaZ_count(exponent) & 1) != 0;
+        setlimit(L, ra, luaZ_sign(base) < 0 && odd ? -1 : 1);
+        return;
+    }
+
+    // `0 ^ inf` is 0, and `1 ^ inf` and `(-1) ^ inf` are 1 in the base's mode
+    Integer b = unpack(base);
+    bool signedMode = !isUnsignedIntegerMode(b.mode);
+    bool unit = !b.heap && (b.value == 1 || (signedMode && b.value == -1));
+    if (!b.heap && (b.value == 0 || unit))
+    {
+        luaZ_setint(ra, unit ? 1 : 0, b.mode);
+        return;
+    }
+
+    // every other base grows past every int, and past every sized integer
+    if (b.mode != IntegerMode_Dynamic)
+        limitnan(L, exponent);
+    setlimit(L, ra, 1);
+}
+
+// `rb op rc` when either is a limit, with the result `math.huge` gives. A NaN result has no integer and raises.
+static void limitarith(lua_State* L, StkId ra, const TValue* rb, const TValue* rc, TMS op)
+{
+    if (op == TM_POW)
+    {
+        limitpow(L, ra, rb, rc);
+        return;
+    }
+
+    if (op == TM_UNM)
+    {
+        setlimit(L, ra, -luaZ_sign(rb));
+        return;
+    }
+
+    if (integermode(rb) != integermode(rc))
+        luaG_aritherror(L, rb, rc, op);
+
+    const TValue* limit = luaZ_islimit(rb) ? rb : rc;
+    bool bothLimits = luaZ_islimit(rb) && luaZ_islimit(rc);
+    int a = luaZ_sign(rb);
+    int b = luaZ_sign(rc);
+
+    switch (op)
+    {
+    case TM_ADD:
+    case TM_SUB:
+    {
+        int added = op == TM_SUB ? -b : b;
+        if (bothLimits && a != added)
+            limitnan(L, limit);
+        setlimit(L, ra, luaZ_islimit(rb) ? a : added);
+        return;
+    }
+    case TM_MUL:
+        if (a == 0 || b == 0)
+            limitnan(L, limit);
+        setlimit(L, ra, a * b);
+        return;
+    case TM_DIV:
+    case TM_IDIV:
+        if (b == 0)
+            luaG_runerror(L, "attempt to divide by zero");
+        if (bothLimits)
+            limitnan(L, limit);
+        if (luaZ_islimit(rc))
+            luaZ_setint(ra, 0, IntegerMode_Dynamic);
+        else
+            setlimit(L, ra, a * b);
+        return;
+    case TM_MOD:
+        if (b == 0)
+            luaG_runerror(L, "attempt to divide by zero");
+        limitnan(L, limit);
+    default:
+        LUAU_ASSERT(!"unexpected integer arithmetic");
+        luaG_aritherror(L, rb, rc, op);
+    }
+}
+
 void luaZ_arith(lua_State* L, StkId ra, const TValue* rb, const TValue* rc, TMS op)
 {
+    if (luaZ_islimit(rb) || (op != TM_UNM && luaZ_islimit(rc)))
+    {
+        limitarith(L, ra, rb, rc, op);
+        return;
+    }
+
     // `^` works like integer.pow: the exponent can have any mode, and the result has the base's mode
     if (op == TM_POW)
     {
@@ -429,6 +561,14 @@ void luaZ_arith(lua_State* L, StkId ra, const TValue* rb, const TValue* rc, TMS 
     bigarith(L, ra, a, b, op);
 }
 
+// -1 for `integer.dynamic.min`, 1 for `integer.dynamic.max` and 0 for every other integer
+static int limitrank(const TValue* o)
+{
+    if (!luaZ_islimit(o))
+        return 0;
+    return ((const HeapInteger*)o->value.gc)->isNegative ? -1 : 1;
+}
+
 int luaZ_compare(const TValue* a, const TValue* b)
 {
     LUAU_ASSERT(integermode(a) == integermode(b));
@@ -443,6 +583,11 @@ int luaZ_compare(const TValue* a, const TValue* b)
         uint64_t y = uint64_t(b->value.l);
         return x < y ? -1 : (x > y ? 1 : 0);
     }
+
+    int aRank = limitrank(a);
+    int bRank = limitrank(b);
+    if (aRank != 0 || bRank != 0)
+        return aRank < bRank ? -1 : (aRank > bRank ? 1 : 0);
 
     IntegerView x(unpack(a));
     IntegerView y(unpack(b));
@@ -556,7 +701,7 @@ IntegerConversion luaZ_convert(lua_State* L, TValue* res, const TValue* o, Integ
 
     IntegerView view(i);
     bool negative = view.heap->isNegative;
-    if (view.heap->size > 1)
+    if (luaZ_islimit(o) || view.heap->size > 1)
         return negative ? IntegerConversion_Underflow : IntegerConversion_Overflow;
 
     uint64_t magnitude = view.heap->size == 0 ? 0 : view.heap->digits[0];
@@ -662,6 +807,12 @@ bool luaZ_fromdecimal(lua_State* L, TValue* res, const char* digits)
 
 bool luaZ_tonumber(const TValue* o, double* n)
 {
+    if (luaZ_islimit(o))
+    {
+        *n = ((const HeapInteger*)o->value.gc)->isNegative ? -HUGE_VAL : HUGE_VAL;
+        return true;
+    }
+
     IntegerView view(unpack(o));
     const HeapInteger* h = view.heap;
 
@@ -709,6 +860,7 @@ uint64_t luaZ_bits(const TValue* o)
 
 uint64_t luaZ_trailingzeros(const TValue* o)
 {
+    LUAU_ASSERT(!luaZ_islimit(o));
     IntegerView view(unpack(o));
     const HeapInteger* h = view.heap;
     LUAU_ASSERT(h->size != 0);
@@ -721,6 +873,7 @@ uint64_t luaZ_trailingzeros(const TValue* o)
 
 uint64_t luaZ_bitlength(const TValue* o)
 {
+    LUAU_ASSERT(!luaZ_islimit(o));
     IntegerView view(unpack(o));
     const HeapInteger* h = view.heap;
     if (h->size == 0)
@@ -767,6 +920,7 @@ static void tocomplement(const HeapInteger* h, uint64_t* out, uint32_t count)
 void luaZ_bitwise(lua_State* L, TValue* res, const TValue* a, const TValue* b, IntegerBitwise op)
 {
     LUAU_ASSERT(integermode(a) == integermode(b));
+    LUAU_ASSERT(!luaZ_islimit(a) && !luaZ_islimit(b));
 
     if (ttype(a) == LUA_TINTEGER && ttype(b) == LUA_TINTEGER)
     {
@@ -835,6 +989,12 @@ char* luaZ_formatinline(const TValue* o, char* buf)
 
 void luaZ_pushstring(lua_State* L, const TValue* o)
 {
+    if (luaZ_islimit(o))
+    {
+        lua_pushstring(L, ((const HeapInteger*)o->value.gc)->isNegative ? "-inf" : "inf");
+        return;
+    }
+
     if (ttype(o) == LUA_THEAPINTEGER)
     {
         // the bigint is on the stack or in a constant while its digits are pushed
@@ -845,6 +1005,21 @@ void luaZ_pushstring(lua_State* L, const TValue* o)
     char buf[LUAI_MAXINT2STR];
     char* end = luaZ_formatinline(o, buf);
     lua_pushlstring(L, buf, end - buf);
+}
+
+void luaZ_pushliteral(lua_State* L, const TValue* o)
+{
+    if (luaZ_islimit(o))
+    {
+        lua_pushstring(L, luaZ_sign(o) < 0 ? "integer.dynamic.min" : "integer.dynamic.max");
+        return;
+    }
+
+    // pushing the digits can move the stack `o` is on, so the suffix is read first
+    const char* suffix = luaZ_modename(integermode(o));
+    luaZ_pushstring(L, o);
+    lua_pushstring(L, suffix);
+    lua_concat(L, 2);
 }
 
 // The `width` bits of `digits` (`count` of them) starting at bit `first`
@@ -861,6 +1036,8 @@ static uint64_t readbits(const uint64_t* digits, uint32_t count, uint64_t first,
 void luaZ_pushpow2digits(lua_State* L, const TValue* o, int bitsperdigit, bool upper)
 {
     LUAU_ASSERT(bitsperdigit == 1 || bitsperdigit == 3 || bitsperdigit == 4);
+    if (luaZ_islimit(o))
+        luaZ_limiterror(L, o, "write the digits of");
     const char* alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
 
     IntegerMode mode = integermode(o);

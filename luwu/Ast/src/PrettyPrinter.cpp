@@ -175,6 +175,10 @@ struct StringWriter : Writer
 
     void symbol(std::string_view s) override
     {
+        // `local x: Box<number>=5` doesn't parse because `>=` is one token.
+        if (lastChar == '>' && !s.empty() && s[0] == '=')
+            space();
+
         write(s);
     }
 
@@ -702,7 +706,7 @@ struct Printer
         else if (const auto& a = expr.as<AstExprGlobal>())
         {
             // Luwu Traits (rfcs/classes/traits.md): `Self` names the class or trait it refers to
-            writer.identifier(a->writtenAsSelf ? "Self" : a->name.value);
+            writer.identifier(a->writtenAsSelf ? "Self" : a->sourceName().value);
         }
         else if (expr.is<AstExprSelfClass>())
         {
@@ -1945,8 +1949,8 @@ struct Printer
         {
             visualizeAttributesOf(c->attributes, nullptr);
 
-            // Luwu Symbols (rfcs/symbols.md): a symbol after the first in `symbol A, B` shares its keywords
-            bool listed = c->continuesSymbolList;
+            // Luwu Tags (rfcs/tags.md): a tag after the first in `tag A, B` shares its keywords
+            bool listed = c->continuesTagList;
 
             if (c->exported && !listed)
                 writer.keyword("export");
@@ -1960,7 +1964,10 @@ struct Printer
             else
             {
                 writer.advance(c->keywordLocation.begin);
-                writer.keyword(c->isTrait ? "trait" : c->symbolKind != AstSymbolKind::None ? "symbol" : "class");
+                writer.keyword(c->tagKind != AstTagKind::None ? "tag" : c->kindName());
+                // Luwu Tags (rfcs/tags.md): `tag class Name`
+                if (c->tagKind == AstTagKind::Class)
+                    writer.keyword("class");
             }
             writer.advance(c->name->location.begin);
             writer.identifier(c->declaredName());
@@ -2106,7 +2113,27 @@ struct Printer
             auto visualizeNested = [&](const AstClassNestedDeclaration& nested)
             {
                 visualizeClassQualifiers(nested.qualifierLocation, nested.visibility, std::nullopt);
+                // Luwu Enums (rfcs/nested-declarations.md)
+                if (nested.variantLocation || nested.associatedLocation)
+                {
+                    writer.advance(nested.variantLocation ? nested.variantLocation->begin : nested.associatedLocation->begin);
+                    writer.keyword(nested.variantLocation ? "variant" : "associated");
+                }
                 visualizePlacementAndFinal({std::nullopt, nested.placement, nested.placementLocation, nested.inheritPattern, std::nullopt});
+                if (nested.constLocation)
+                {
+                    writer.advance(nested.constLocation->begin);
+                    writer.keyword("const");
+                }
+
+                // `own const Argument = class InvalidArgument`
+                if (nested.classDecl && nested.classDecl->memberNameLocation && nested.classDecl->equalsLocation)
+                {
+                    writer.advance(nested.classDecl->memberNameLocation->begin);
+                    writer.identifier(nested.classDecl->memberName());
+                    writer.advance(nested.classDecl->equalsLocation->begin);
+                    writer.symbol("=");
+                }
 
                 if (nested.typeAlias)
                     visualize(*nested.typeAlias);
@@ -2130,16 +2157,18 @@ struct Printer
             for (; nested != c->nestedDeclarations.end(); ++nested)
                 visualizeNested(*nested);
 
+            // Luwu Tags (rfcs/tags.md): a tag without a body has no `end`
+            bool hasBody = c->tagKind == AstTagKind::None || c->tagKind == AstTagKind::Class;
+
             // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class's `end` is indented with the class
-            if (c->outerClass && c->hasEnd)
+            if (hasBody && c->outerClass && c->hasEnd)
             {
                 advance(Position{c->location.end.line, c->location.end.column - 3});
                 writer.keyword("end");
                 return;
             }
 
-            // Luwu Symbols (rfcs/symbols.md): a bodyless symbol has no `end`
-            if (c->symbolKind != AstSymbolKind::Bodyless)
+            if (hasBody)
             {
                 writer.newline();
                 writer.keyword("end");
@@ -2313,6 +2342,10 @@ struct Printer
         CommaSeparatorInserter comma(writer);
         for (const AstClassTraitRef& ref : refs)
         {
+            // Luwu Enums (rfcs/nested-declarations.md): a variant's entry for its trait isn't written
+            if (ref.isVariantOf)
+                continue;
+
             comma();
             visualize(*ref.trait);
 
@@ -3496,19 +3529,6 @@ std::string toStringCaseHead(const AstMatchArm& arm)
     return writer.str();
 }
 
-std::string toString(const AstDestructurePattern& pattern)
-{
-    bool named = pattern.local->name != kDestructuredLocalName;
-
-    StringWriter writer;
-    writer.pos = named || !pattern.location ? pattern.local->location.begin : pattern.location->begin;
-
-    Printer printer(writer, CstNodeMap{nullptr});
-    printer.visualizeDestructuring(pattern);
-
-    return writer.str();
-}
-
 std::string toStringWithoutPlaceholders(AstNode* node)
 {
     StringWriter writer;
@@ -3580,6 +3600,19 @@ PrettyPrintResult prettyPrint(std::string_view source, ParseOptions options, boo
         return PrettyPrintResult{prettyPrintWithTypes(*parseResult.root, parseResult.cstNodeMap)};
 
     return PrettyPrintResult{prettyPrint(*parseResult.root, parseResult.cstNodeMap)};
+}
+
+std::string toString(const AstDestructurePattern& pattern)
+{
+    bool named = pattern.local->name != kDestructuredLocalName;
+
+    StringWriter writer;
+    writer.pos = named || !pattern.location ? pattern.local->location.begin : pattern.location->begin;
+
+    Printer printer(writer, CstNodeMap{nullptr});
+    printer.visualizeDestructuring(pattern);
+
+    return writer.str();
 }
 
 } // namespace Luau

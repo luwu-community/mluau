@@ -56,8 +56,10 @@ static int auxresume(lua_State* L, lua_State* co, int narg, bool keeprecord)
         int nres = cast_int(co->top - co->base);
         if (nres)
         {
-            // +1 accounts for true/false status in resumefinish
-            if (nres + 1 > LUA_MINSTACK && !lua_checkstack(L, nres + 1))
+            // +1 accounts for true/false status in resumefinish. Luwu: from upstream's LuauCoroResumeSpace (0.750), a host
+            // can leave the resuming thread with fewer than LUA_MINSTACK free slots, so a few results are checked too.
+            int count = nres + 1;
+            if ((count > LUA_MINSTACK || stacklimitreached(L, count)) && !lua_checkstack(L, count))
                 luaL_error(L, "too many results to resume");
             lua_xmove(co, L, nres); // move yielded values
         }
@@ -164,7 +166,7 @@ static int auxwrapfinish(lua_State* L, int r)
             // Luwu structured runtime errors: the error stays recorded, and its message gets the same position
             luaG_prefixerrorrecord(L);
         }
-        lua_error(L); // propagate error
+        return lua_raise(L); // propagate error
     }
     return r;
 }
@@ -273,6 +275,8 @@ static const luaL_Reg co_funcs[] = {
 
 int luaopen_coroutine(lua_State* L)
 {
+    LuaOpeningBuiltins opening(L);
+
     luaL_register(L, LUA_COLIBNAME, co_funcs);
 
     lua_pushcclosurek(L, coresumey, "resume", 0, coresumecont);

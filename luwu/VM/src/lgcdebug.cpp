@@ -11,7 +11,7 @@
 #include "ludata.h"
 #include "lbuffer.h"
 #include "lclass.h"
-#include "lsymbol.h"
+#include "ltag.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -31,9 +31,9 @@ static void validateobjref(global_State* g, GCObject* f, GCObject* t)
 
 static void validateref(global_State* g, GCObject* f, TValue* v)
 {
-    // Luwu Symbols (rfcs/symbols.md): a live object's symbols keep their declarations registered
-    if (ttissymbol(v) && !isdead(g, f))
-        LUAU_ASSERT(unsigned(symbolid(v)) < unsigned(g->symbolcount) && g->symbols[symbolid(v)].name);
+    // Luwu Tags (rfcs/tags.md): a live object's tags keep their declarations registered
+    if (ttistag(v) && !isdead(g, f))
+        LUAU_ASSERT(unsigned(tagid(v)) < unsigned(g->tagcount) && g->tags[tagid(v)].name);
 
     if (iscollectable(v))
     {
@@ -66,7 +66,7 @@ static void validatetable(global_State* g, LuaTable* h)
             TValue k = {};
             k.tt = gkey(n)->tt;
             k.value = gkey(n)->value;
-            // Luwu Symbols (rfcs/symbols.md): a symbol key's `extra` holds the tag of the object it points at
+            // Luwu Tags (rfcs/tags.md): a tag key's `extra` holds the type tag of the object it points at
             memcpy(k.extra, gkey(n)->extra, sizeof(k.extra));
 
             validateref(g, obj2gco(h), &k);
@@ -104,6 +104,8 @@ static void validatestack(global_State* g, lua_State* l)
         LUAU_ASSERT(l->stack <= ci->base);
         LUAU_ASSERT(ci->func <= ci->base && ci->base <= ci->top);
         LUAU_ASSERT(ci->top <= l->stack_last);
+        if (ci > l->base_ci && (ci->flags & LUA_CALLINFO_TAIL) && ci->tailp)
+            LUAU_ASSERT(!isdead(g, obj2gco(ci->tailp)));
     }
 
     // note: stack refs can violate gc invariant so we only check for liveness
@@ -182,6 +184,8 @@ static void validateclass(global_State* g, LuauClass* lco)
         validateobjref(g, obj, obj2gco(lco->instancemetatable));
     if (lco->outerclass)
         validateobjref(g, obj, obj2gco(lco->outerclass));
+    if (lco->membername)
+        validateobjref(g, obj, obj2gco(lco->membername));
 }
 
 static void validateobject(global_State* g, LuauObject* inst)
@@ -329,6 +333,17 @@ void luaC_validate(lua_State* L)
 
         if (g->udatadirectfields[i])
             LUAU_ASSERT(!isdead(g, obj2gco(g->udatadirectfields[i])));
+    }
+
+    // Luwu Tags (rfcs/tags.md): what the declarations hold, and the function that runs a call on a constructor
+    checkliveness(g, &g->tagconstruct);
+    for (int i = 0; i < g->tagcount; i++)
+    {
+        const LuwuTagInfo& info = g->tags[i];
+        if (info.name)
+            LUAU_ASSERT(!isdead(g, obj2gco(info.name)));
+        if (info.name && info.fielddefault)
+            LUAU_ASSERT(!isdead(g, obj2gco(info.fielddefault)));
     }
 
     validategraylist(g, g->weak);
@@ -599,7 +614,8 @@ static void dumpbigint(FILE* f, HeapInteger* h)
 static void dumpproto(FILE* f, Proto* p)
 {
     size_t size = sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
-                  sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues;
+                  sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues + sizeof(InlineSite) * p->sizeinlinesites +
+                  sizeof(InlineRange) * p->sizeinlineranges;
 
     fprintf(f, "{\"type\":\"proto\",\"cat\":%d,\"size\":%d", p->memcat, int(size));
 
@@ -1032,7 +1048,8 @@ static void enumbuffer(EnumContext* ctx, Buffer* b)
 static void enumproto(EnumContext* ctx, Proto* p)
 {
     size_t size = sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
-                  sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues;
+                  sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues + sizeof(InlineSite) * p->sizeinlinesites +
+                  sizeof(InlineRange) * p->sizeinlineranges;
 
     if (p->execdata && ctx->L->global->ecb.getmemorysize)
     {
@@ -1056,6 +1073,9 @@ static void enumproto(EnumContext* ctx, Proto* p)
 
     for (int i = 0; i < p->sizep; ++i)
         enumedge(ctx, obj2gco(p), obj2gco(p->p[i]), "protos");
+
+    for (int i = 0; i < p->sizeinlinesites; ++i)
+        enumedge(ctx, obj2gco(p), obj2gco(p->inlinesites[i].p), "inlined");
 
     if (p->ownerclass)
         enumedge(ctx, obj2gco(p), obj2gco(p->ownerclass), "ownerclass");
@@ -1107,6 +1127,8 @@ static void enumclass(EnumContext* ctx, LuauClass* lco)
         enumedge(ctx, obj, obj2gco(lco->instancemetatable), "instancemetatable");
     if (lco->outerclass)
         enumedge(ctx, obj, obj2gco(lco->outerclass), "outerclass");
+    if (lco->membername)
+        enumedge(ctx, obj, obj2gco(lco->membername), "membername");
 }
 
 static void enumobject(EnumContext* ctx, LuauObject* inst)

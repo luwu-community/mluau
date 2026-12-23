@@ -80,31 +80,35 @@ typedef struct lua_TValue
 #define ttisclass(o) (ttype(o) == LUA_TCLASS)
 #define ttisobject(o) (ttype(o) == LUA_TOBJECT)
 
-// Luwu Symbols (rfcs/symbols.md): a symbol's `extra[0]`, from the lowest bit:
-// - bits 0-4: the payload's tag, or LUAY_PAYLOAD_ABSENT or LUAY_PAYLOAD_BOXED
+// Luwu Tags (rfcs/tags.md): a tag's `extra[0]`, from the lowest bit:
+// - bits 0-4: the payload's type tag, or one of the LUAY_PAYLOAD_* codes
 // - bits 5-8: the payload's integer mode, when the payload is an integer
-// - bits 9-31: the declaration's id, an index into global_State::symbols
+// - bits 9-31: the declaration's id, an index into global_State::tags
 //
-// A payload that needs `extra` itself (a float vector, a light userdata, another symbol) is boxed: the symbol is a
-// LUA_TGCSYMBOL pointing at a one-slot table that holds the payload. Whether a payload is boxed depends only on its
-// tag, so a symbol value has one representation and equality never has to compare a boxed form with an unboxed one.
+// A payload that needs `extra` itself (a float vector, a light userdata, another tag) is boxed: the tag is a
+// LUA_TGCTAG pointing at a one-slot table that holds the payload. Whether a payload is boxed depends only on its
+// tag, so a tag value has one representation and equality never has to compare a boxed form with an unboxed one.
+//
+// `Some` of `tag Some(value: T)` is a tag too: the declaration's constructor. Calling it makes a tag that holds a value.
 
-#define LUAY_PAYLOAD_ABSENT 31
-#define LUAY_PAYLOAD_BOXED 30
+#define LUAY_PAYLOAD_ABSENT 31      // `Continue` of `tag Continue`
+#define LUAY_PAYLOAD_CONSTRUCTOR 30 // `Some` of `tag Some(value: T)`
+#define LUAY_PAYLOAD_BOXED 29
 
 #define LUAY_TAG_BITS 5
 #define LUAY_MODE_BITS 4
 #define LUAY_ID_SHIFT (LUAY_TAG_BITS + LUAY_MODE_BITS)
 #define LUAY_MAX_ID ((1 << (32 - LUAY_ID_SHIFT)) - 1)
 
-static_assert(LUA_T_COUNT < LUAY_PAYLOAD_BOXED, "symbol payload tags must fit below the reserved codes");
-static_assert(IntegerMode_U64 < (1 << LUAY_MODE_BITS), "integer modes must fit in a symbol's mode bits");
+static_assert(LUA_T_COUNT < LUAY_PAYLOAD_BOXED, "payload type tags must fit below the reserved codes");
+static_assert(IntegerMode_U64 < (1 << LUAY_MODE_BITS), "integer modes must fit in a tag's mode bits");
 
-#define ttissymbol(o) (ttype(o) == LUA_TSYMBOL || ttype(o) == LUA_TGCSYMBOL)
+#define ttistag(o) (ttype(o) == LUA_TTAG || ttype(o) == LUA_TGCTAG)
 
-#define symbolid(o) check_exp(ttissymbol(o), int(unsigned((o)->extra[0]) >> LUAY_ID_SHIFT))
-#define symbolpayloadtag(o) check_exp(ttissymbol(o), int(unsigned((o)->extra[0]) & ((1 << LUAY_TAG_BITS) - 1)))
-#define symbolhaspayload(o) (symbolpayloadtag(o) != LUAY_PAYLOAD_ABSENT)
+#define tagid(o) check_exp(ttistag(o), int(unsigned((o)->extra[0]) >> LUAY_ID_SHIFT))
+#define tagpayloadtt(o) check_exp(ttistag(o), int(unsigned((o)->extra[0]) & ((1 << LUAY_TAG_BITS) - 1)))
+#define taghaspayload(o) (tagpayloadtt(o) < LUAY_PAYLOAD_CONSTRUCTOR)
+#define ttistagconstructor(o) (ttype(o) == LUA_TTAG && tagpayloadtt(o) == LUAY_PAYLOAD_CONSTRUCTOR)
 
 // Macros to access values
 #define ttype(o) ((o)->tt)
@@ -131,11 +135,11 @@ static_assert(IntegerMode_U64 < (1 << LUAY_MODE_BITS), "integer modes must fit i
 // Internal tags used by the VM
 #define LU_TAG_ITERATOR LUA_UTAG_LIMIT
 
-// The header tag of the GC object a collectable value or key points at. Only a symbol's differs from its own tag.
+// The header tag of the GC object a collectable value or key points at. Only a LUA_TGCTAG value's differs from its TValue tag.
 template<typename T>
 inline int gcheadertag(const T* o)
 {
-    if (ttype(o) != LUA_TGCSYMBOL)
+    if (ttype(o) != LUA_TGCTAG)
         return ttype(o);
 
     int tag = int(unsigned(o->extra[0]) & ((1 << LUAY_TAG_BITS) - 1));
@@ -405,11 +409,13 @@ typedef struct LuauBuffer
 } Buffer;
 
 // Luwu Integers (rfcs/integers.md): a dynamically-sized integer that doesn't fit in 64 bits, as a sign and the 64-bit
-// digits of its absolute value, lowest first, without zero digits at the top
+// digits of its absolute value, lowest first, without zero digits at the top. A limit (`integer.dynamic.min` or `max`)
+// has no digits: it's below or above every other `int` by its sign.
 typedef struct HeapInteger
 {
     CommonHeader;
     bool isNegative;
+    bool isLimit;
     uint32_t size;
     uint32_t capacity;
     uint64_t* digits;
@@ -458,19 +464,36 @@ struct FeedbackVectorSlot
     };
 };
 
-// Luwu try expressions: an error raised while the function runs [startpc, endpc) resumes at handlerpc, with the error
-// in register target and where it was raised in the three registers after it (see LOP_WRAPRESULT)
+// Luwu try expressions: when the function raises an error while it runs [startpc, endpc), the VM resumes it at handlerpc.
+// Register target holds the error. The register after it holds the `Err` if needserr is set, and nil otherwise (see
+// LOP_WRAPRESULT).
 struct LuauTryRange
 {
     uint32_t startpc;
     uint32_t endpc;
     uint32_t handlerpc;
     uint8_t target;
+    bool needserr;
 };
 
 /*
 ** Function Prototypes
 */
+// A function whose body runtime inlining put in place of a call
+typedef struct InlineSite
+{
+    struct Proto* p; // the inlined function
+    int callline;    // line of the call
+    int parent;      // the site that function was itself inlined at, or -1
+} InlineSite;
+
+// The instructions from startpc up to the next range came from one function
+typedef struct InlineRange
+{
+    int startpc;
+    int site; // -1 when they weren't inlined
+} InlineRange;
+
 // clang-format off
 // Luwu table presizing: what one NEWTABLE instruction learned about the tables it makes
 typedef struct TableSite
@@ -525,6 +548,11 @@ typedef struct Proto
     // additionally requires the closure to be the class's `__init`.
     struct LuauClass* ownerclass;
 
+    // Luwu Traits (rfcs/classes/traits.md): the trait function's proto that this proto is a class's copy of, or NULL for
+    // any other proto. Copies of one trait function count as one metamethod when two values are compared
+    // (samemetamethod in lvmutils.cpp). It is GC-marked in traverseproto.
+    struct Proto* traitorigin;
+
     GCObject* gclist;
 
     int sizecode;
@@ -554,6 +582,11 @@ typedef struct Proto
     // Luwu try expressions: the protected ranges, innermost first where they nest; NULL when there are none
     LuauTryRange* tryranges;
     int sizetryranges;
+
+    InlineSite* inlinesites;
+    InlineRange* inlineranges; // sorted by startpc
+    int sizeinlinesites;
+    int sizeinlineranges;
 } Proto;
 // clang-format on
 
@@ -606,6 +639,9 @@ typedef struct Closure
     uint8_t nupvalues;
     uint8_t stacksize;
     uint8_t preload;
+    // Luwu Classes (rfcs/classes): a C function the VM or a standard library made, which has no member access rights of
+    // its own (see luaR_accessor)
+    uint8_t isbuiltin;
 
     GCObject* gclist;
     struct LuaTable* env;
@@ -733,9 +769,9 @@ typedef struct LuauClass
     // Mapping from member name to offset.
     LuaTable* memberstooffset;
 
-    // Luwu Traits (rfcs/classes/traits.md): the members only the class value reads (luaR_isclassonly) that share their name with an
-    // object field, by name. `memberstooffset` maps such a name to the field, which is what objects read, and reads
-    // through the class value look here (luaR_classvalueoffset). NULL when there are none.
+    // Luwu Traits (rfcs/classes/traits.md): the members only the class value reads (luaR_isclassonly) that share their name with a
+    // member only objects read (luaR_isobjectsonlyat), by name. `memberstooffset` maps such a name to the objects' member,
+    // and reads through the class value look here (luaR_classvalueoffset). NULL when there are none.
     LuaTable* staticshadows;
 
     // Luwu Traits (rfcs/classes/traits.md): a trait's scoped members (LBC_CLASSMEMBER_SCOPED), by name. They belong to
@@ -783,6 +819,8 @@ typedef struct LuauClass
     // class's constructor (`ClassName(...)`) calls `__init(self, ...)`
     // instead of the default POD table-copy constructor.
     bool hascustominit;
+    // Luwu Tags (rfcs/tags.md): a tag class's `__wrap` is set, so a call on the class passes its arguments to `__wrap`
+    bool haswrap;
 
     // The member offset of `__init` (index `staticmembers` with it minus `numberofinstancemembers`).
     // Every class has an `__init` member; its slot holds a closure only when `hascustominit` is set.
@@ -798,7 +836,7 @@ typedef struct LuauClass
 
     // Per-member attribute bits, indexed by the same offset as `offsettomember` (see
     // LBC_CLASSMEMBER_* in Luau/Bytecode.h). Owned by this class object; freed in luaR_freeclass.
-    uint16_t* memberflags;
+    uint32_t* memberflags;
 
     // True if any entry in `memberflags` has LBC_CLASSMEMBER_PRIVATE set, or the class has a static member the class value
     // doesn't read (`inherit(objects)`). Lets a member access whose slot is already cached skip the access check entirely
@@ -842,10 +880,17 @@ typedef struct LuauClass
     // Luwu Traits (rfcs/classes/traits.md): this class value is a trait. A trait is never constructed, and only its
     // functions can be read through it (the VM sets LBC_CLASSMEMBER_UNREADABLE on the others): implementing classes get copies.
     bool istrait;
+    // Luwu Enums (rfcs/nested-declarations.md): the trait is an enum (LBC_CLASSSHAPE_ENUM). Only messages read it.
+    bool isenum;
+    // Luwu Enums (rfcs/nested-declarations.md): only the trait's variants can implement or need it (LBC_CLASSSHAPE_SEALED)
+    bool issealed;
+    // Luwu Enums (rfcs/nested-declarations.md): the class or trait is a variant of the first entry of its `implements` or
+    // `needs` list (LBC_CLASSSHAPE_VARIANT), which luaR_collecttraits lets it implement or need while that one is sealed
+    bool isvariant;
 
-    // Luwu Symbols (rfcs/symbols.md): the id of a symbol class's declaration (luaY_register), whose values are symbols; -1
+    // Luwu Tags (rfcs/tags.md): the id of a tag class's declaration (luaY_register), whose values are tags; -1
     // for any other class
-    int symbolid;
+    int tagid;
 
     // Luwu Traits (rfcs/classes/traits.md): who may provide each of a trait's expected members, a LuauClassExpectTarget
     // per member offset (0 when anyone may). NULL when no member says. A trait's layout never changes, so the offsets
@@ -936,7 +981,7 @@ typedef struct LuauClass
     // trait without one implements it as a value too (luaR_valueimplements).
     bool notontraits;
 
-    // Luwu Native Classes (rfcs/native-classes.md): the traits a native trait needs, in order, from lua_traitneeds. Read
+    // Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): the traits a native trait needs, in order, from lua_traitneeds. Read
     // in place of a `__needs` function, which a trait statement compiles its `needs` list to. NULL for every other trait.
     struct LuaTable* listedneeds;
 
@@ -953,24 +998,49 @@ typedef struct LuauClass
     struct LuaTable* reflection;
 
     // Luwu Destructuring (rfcs/destructuring.md): what a positional pattern `.(a, b)` reads from an object of this class.
-    // `positionalmembers[i]` is the offset of the member at position i: a primary constructor's parameters, in order.
-    // `numberofpositional` is -1 for a class whose objects can't be destructured positionally (no primary constructor),
-    // and `positionalmembers` is NULL while it's 0 or less. Owned by this class object; freed in luaR_freeclass.
+    // `positionalmembers[i]` is the offset of the member at position i: a primary constructor's parameters in order,
+    // unless the class gives positions itself (rfcs/classes/positional-fields-pattern-matching-destructuring.md).
+    // `numberofpositional` is -1 for a class whose objects can't be destructured positionally (no primary constructor
+    // and no positions), and `positionalmembers` is NULL while it's 0 or less. A trait's positions are the ones it expects
+    // of its classes, which may skip: a skipped one is UINT32_MAX. Owned by this class object; freed in luaR_freeclass.
     uint32_t* positionalmembers;
     int numberofpositional;
+
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the position (from 1) of
+    // the member at each offset, 0 for none; NULL when no member has one. Which values read a member's position follows
+    // its placement: objects read the positions of members with LBC_CLASSMEMBER_OBJECTS (and every object field), and the
+    // class or trait value the ones it reads (luaR_buildpositions). `positionalmembers` and `valuepositionalmembers` are
+    // built from it. Owned by this class object; freed in luaR_freeclass.
+    uint8_t* memberpositions;
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): what `Cls.1` and `.(a) = Cls`
+    // read from the class or trait value, like `positionalmembers` for objects: the offset of the member at each
+    // position. -1 without any, and NULL while 0 or less.
+    uint32_t* valuepositionalmembers;
+    int numberofvaluepositional;
+
+    // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the offset of the field
+    // each primary constructor parameter fills, in parameter order, which a class's positions needn't follow.
+    // `numberofparameters` is -1 for a class without a primary constructor, and `parametermembers` is NULL while it's 0
+    // or less. Owned by this class object; freed in luaR_freeclass.
+    uint32_t* parametermembers;
+    int numberofparameters;
 
     // Luwu builtin classes: what `typeof` gives an object of this builtin class ("bundle", "vec", ...), or NULL for
     // "object". Marked in traverseclass.
     TString* typeofname;
 
-    // Luwu Native Classes (rfcs/native-classes.md): the number of bytes of native data each new object gets after its
+    // Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): the number of bytes of native data each new object gets after its
     // members, zeroed, and the destructor each new object copies. 0 bytes for a class without native data.
     uint32_t nativesize;
     lua_Destructor nativedtor;
 
-    // Luwu Native Classes (rfcs/native-classes.md): the namespace of a class an embedder built (lua_newclass), or NULL for
+    // Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): the namespace of a class an embedder built (lua_newclass), or NULL for
     // a builtin class and a class written in Luwu. Marked in traverseclass.
     TString* nativenamespace;
+
+    // Luwu builtin classes: the VM built the class or trait in C++ (luaR_newnativeclass, luaR_newnativetrait): bundles,
+    // collections and every other builtin. Their objects' layout is the VM's, so C code can't reach their fields by slot.
+    bool isbuiltin;
 
     // Luwu opaque values: the class and its objects are opaque (luaR_isopaque). `class.fields` raises on them, and a
     // private member read from outside raises the error a missing member gives.
@@ -985,6 +1055,10 @@ typedef struct LuauClass
     // outer class gets it as a member (LBC_CLASSMEMBER_NESTED), for `class.parent`. NULL for a class declared at the top
     // level. Nesting gives no private access either way.
     struct LuauClass* outerclass;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the member of `outerclass` that holds this class, for
+    // `class.path`. It differs from the class's name when `as` renames it (`class InvalidArgument as Argument`). NULL
+    // with `outerclass`.
+    TString* membername;
 
 } LuauClass;
 
@@ -1026,12 +1100,15 @@ enum LuwuStorageKind
     // Luwu bundles: no storage block. The values are the object's members, and a LuauBundleKey follows them in the same
     // allocation (luaR_bundlekey).
     LUAR_STORAGE_BUNDLE = 4,
-    // Luwu Native Classes (rfcs/native-classes.md): no storage block. A LuauNativeData header follows the members in the
+    // Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): no storage block. A LuauNativeData header follows the members in the
     // same allocation, and the embedder's bytes follow it (luaR_objectdata).
     LUAR_STORAGE_NATIVE = 8,
+    // Luwu try expressions: no storage block. An `Err` whose saved frames aren't text yet (luaR_writeerrorigin). The mark is
+    // on the object because opening the result library again replaces the `Err` class.
+    LUAR_STORAGE_SAVEDFRAMES = 16,
     // Luwu Text: a block of UTF-8 bytes like a `Vec<u8>`'s. It isn't in LUAR_STORAGE_CONTAINER: Vec's fast paths must
     // not write bytes that break the UTF-8.
-    LUAR_STORAGE_TEXT = 16,
+    LUAR_STORAGE_TEXT = 32,
 };
 
 // Luwu collections: the kinds that Vec and VecDeque methods and their fast paths take
@@ -1050,7 +1127,7 @@ typedef struct LuauBundleKey
     uint32_t weight;
 } LuauBundleKey;
 
-// Luwu Native Classes (rfcs/native-classes.md): the header of an object's native data. The object stores the size and
+// Luwu Native Classes (rfcs/classes/native-classes-and-traits.md): the header of an object's native data. The object stores the size and
 // the destructor itself because a sweep can free the class first.
 typedef struct LuauNativeData
 {
@@ -1074,8 +1151,8 @@ typedef struct LuauStorage
     // (luaR_slotshiftof). Native code reads it with `elementtag` and `elementenum` as one uint32.
     uint8_t slotshift;
     // The type the first value fixed (see lcollectionslib.cpp): the tag every entry has, LUAR_STORAGE_ENUM when the
-    // entries are the values of a builtin enum, LUAR_STORAGE_INTEGER for integers, or LUAR_STORAGE_SYMBOL for symbols of
-    // the declaration `elementsymbol`. Entries tagged LUA_TOBJECT are objects of `elementclass`.
+    // entries are the values of a builtin enum, LUAR_STORAGE_INTEGER for integers, or LUAR_STORAGE_TAG for tags of
+    // the declaration `elementtagid`. Entries tagged LUA_TOBJECT are objects of `elementclass`.
     uint8_t elementtag;
     // The builtin enum when `elementtag` is LUAR_STORAGE_ENUM, the IntegerMode when it is LUAR_STORAGE_INTEGER, and 0
     // otherwise
@@ -1089,9 +1166,9 @@ typedef struct LuauStorage
     uint8_t abandoned;
     // The memory category the block was allocated in, for the view that frees it
     uint8_t memcat;
-    // Luwu Symbols (rfcs/symbols.md): the declaration id (luaY_register) of every entry when `elementtag` is
-    // LUAR_STORAGE_SYMBOL, and -1 otherwise
-    int elementsymbol;
+    // Luwu Tags (rfcs/tags.md): the declaration id (luaY_register) of every entry when `elementtag` is
+    // LUAR_STORAGE_TAG, and -1 otherwise
+    int elementtagid;
     struct LuauClass* elementclass;
     // `capacity` TValues, or `capacity` payloads or integers of 1 << slotshift bytes each
     TValue items[1];
@@ -1130,9 +1207,9 @@ inline uint8_t luaR_slotshiftof(IntegerMode mode)
 // Luwu try expressions: LuauStorage::elementtag for a builtin enum, which no value's tag matches
 #define LUAR_STORAGE_ENUM 0xff
 
-// Luwu Symbols (rfcs/symbols.md): LuauStorage::elementtag for the symbols of one declaration, which no value's tag
-// matches. A symbol is a LUA_TSYMBOL or a LUA_TGCSYMBOL depending on its payload, so the tag can't be the type.
-#define LUAR_STORAGE_SYMBOL 0xfd
+// Luwu Tags (rfcs/tags.md): LuauStorage::elementtag for the tags of one declaration, which no value's tag
+// matches. A tag is a LUA_TTAG or a LUA_TGCTAG depending on its payload, so `elementtag` can't hold their type tag.
+#define LUAR_STORAGE_TAG 0xfd
 
 // Luwu collections: the slotshift of a block whose entries have the tag `tag`
 inline uint8_t luaR_slotshiftfortag(uint8_t tag)

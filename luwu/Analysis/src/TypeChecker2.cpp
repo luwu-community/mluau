@@ -32,6 +32,7 @@
 #include "Luau/Subtyping.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
+#include "Luau/TypeNaming.h"
 #include "Luau/TxnLog.h"
 #include "Luau/Type.h"
 #include "Luau/TypeFunction.h"
@@ -46,6 +47,7 @@
 #include "Luau/VisitType.h"
 
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -657,6 +659,7 @@ void check(
     typeChecker.helpifier = helpifier;
 
     typeChecker.visit(sourceModule.root);
+
     typeChecker.reportNoTypeNotes();
 
     unfreeze(module->interfaceTypes);
@@ -1562,13 +1565,15 @@ void TypeChecker2::visit(AstStatFor* forStatement)
 }
 
 // Luwu Classes (rfcs/classes): `for ... in x` where `x` is an object (or a class or trait value) without `__iter`.
-// `kind` is luwuNominalKind(iteratorTy).
-static std::string notIterableMessage(TypeId iteratorTy, const char* kind)
+// `kind` is luwuNominalKindOf(iteratorTy).
+static std::string notIterableMessage(TypeId iteratorTy, LuwuNominalKind kind)
 {
-    if (std::string_view(kind) == "object")
+    if (isMadeByClass(kind))
         return "Cannot iterate over " + describeLuwuNominalValue(iteratorTy) + ": its class doesn't define '__iter'";
 
-    return "Cannot iterate over " + describeLuwuNominalValue(iteratorTy) + " itself; only objects can be iterated, when their class defines '__iter'";
+    // Luwu Traits (rfcs/classes/traits.md): a class or trait value iterates with its own `__iter`
+    const char* placement = kind == LuwuNominalKind::Trait ? "an own" : "a static";
+    return "Cannot iterate over " + describeLuwuNominalValue(iteratorTy) + " itself: it doesn't define " + placement + " '__iter'";
 }
 
 static std::optional<std::string> bindingName(AstExpr* expr);
@@ -1666,26 +1671,55 @@ static std::optional<std::string> iterateeTableName(TypeId iteratee)
     return ttv->syntheticName;
 }
 
-// Luwu: what a for-in loop iterates over, for the subject of an error: an object, class or trait, or a named table type
-// when the loop goes through its indexer or `__iter`, else the code after `in` as written. Empty when neither has a short name.
+// Luwu: what kind of table `ty` is, for naming it in an error: "array" or "map" by its indexer's key, "record" for
+// named properties without an indexer, and "table" when it's both or neither. Null for anything that isn't a table.
+static const char* tableKind(TypeId ty)
+{
+    ty = follow(ty);
+    if (const MetatableType* mtv = get<MetatableType>(ty))
+        ty = follow(mtv->table);
+
+    const TableType* ttv = get<TableType>(ty);
+    if (!ttv)
+        return nullptr;
+    if (ttv->indexer && ttv->props.empty())
+        return isNumber(follow(ttv->indexer->indexType)) ? "array" : "map";
+    if (!ttv->indexer && !ttv->props.empty())
+        return "record";
+    return "table";
+}
+
+// Luwu: what a for-in loop iterates over, for the subject of an error. A table the loop goes through by its indexer or
+// `__iter` is named by its kind and the code after `in` (`map 'counts'`), or its type's name when the code can't be
+// quoted. Anything else is the code alone. Empty when nothing has a short name.
 static std::string describeIteratee(TypeId iteratee, const AstArray<AstExpr*>& values, bool throughTable)
 {
+    std::optional<std::string> quote = quotedIteratees(values);
     if (throughTable)
     {
         // Luwu Classes (rfcs/classes): an object, class or trait value is named by its declaration.
-        if (luwuNominalKind(iteratee))
+        if (luwuNominalKindOf(iteratee))
             return describeLuwuNominalValue(iteratee);
-        if (std::optional<std::string> name = iterateeTableName(iteratee))
-            return "table '" + *name + "'";
+        const char* kind = tableKind(iteratee);
+        std::optional<std::string> name = quote ? quote : iterateeTableName(iteratee);
+        if (kind && name)
+            return std::string(kind) + " '" + *name + "'";
     }
 
-    if (std::optional<std::string> quote = quotedIteratees(values))
+    if (quote)
         return "'" + *quote + "'";
     return "";
 }
 
-// Luwu Destructuring (rfcs/destructuring.md): loop variable `i` as written, which is its pattern when it has one. None
-// for a pattern written over several lines, which doesn't fit in a message.
+static std::string countOfValues(size_t count)
+{
+    if (count == 1)
+        return "one value";
+    return std::to_string(count) + " values";
+}
+
+// Luwu: loop variable `i` as written, for quoting in a suggestion: its pattern when it has one (Luwu Destructuring,
+// rfcs/destructuring.md). None for a pattern written over several lines, which doesn't fit in a message.
 static std::optional<std::string> loopVariableSource(AstStatForIn* forIn, size_t i)
 {
     if (i >= forIn->destructure.size || !forIn->destructure.data[i])
@@ -1698,18 +1732,14 @@ static std::optional<std::string> loopVariableSource(AstStatForIn* forIn, size_t
     return toString(pattern);
 }
 
-// The loop's variables as written, without its first `extra` placeholders. None when one of them can't be quoted.
-static std::optional<std::string> keptLoopVariables(AstStatForIn* forIn, size_t extra)
+// Luwu: the loop's variables as written, without the ones `dropped` marks. None when one of them can't be quoted.
+static std::optional<std::string> keptLoopVariables(AstStatForIn* forIn, const std::vector<bool>& dropped)
 {
     std::string kept;
-    size_t dropped = 0;
     for (size_t i = 0; i < forIn->vars.size; i++)
     {
-        if (forIn->vars.data[i]->name == "_" && dropped < extra)
-        {
-            ++dropped;
+        if (dropped[i])
             continue;
-        }
 
         std::optional<std::string> var = loopVariableSource(forIn, i);
         if (!var)
@@ -1719,50 +1749,265 @@ static std::optional<std::string> keptLoopVariables(AstStatForIn* forIn, size_t 
     return kept;
 }
 
-static std::string countOfValues(size_t count)
+// Luwu: where loop variable `i` is written, its annotation included. A pattern (Luwu Destructuring,
+// rfcs/destructuring.md) starts at its name, or at its `.` when it has none.
+static Location loopVariableSpan(AstStatForIn* forIn, size_t i)
 {
-    if (count == 1)
-        return "1 value";
-    return std::to_string(count) + " values";
+    AstLocal* var = forIn->vars.data[i];
+    Location span = var->location;
+    const AstDestructurePattern* pattern = i < forIn->destructure.size ? forIn->destructure.data[i] : nullptr;
+    if (pattern && pattern->location)
+    {
+        bool named = var->name != kDestructuredLocalName;
+        span = Location{named ? var->location.begin : pattern->location->begin, pattern->location->end};
+    }
+    if (var->annotation)
+        span.end = var->annotation->location.end;
+    return span;
+}
+
+// Luwu: the fix that removes loop variables `first` through `last` and the comma joining them to the rest. None when
+// they are all of the loop's variables.
+static std::optional<LoopVariableMistake::Fix> removeLoopVariables(AstStatForIn* forIn, size_t first, size_t last, std::string title)
+{
+    Location range;
+    if (last + 1 < forIn->vars.size)
+        range = Location{loopVariableSpan(forIn, first).begin, loopVariableSpan(forIn, last + 1).begin};
+    else if (first > 0)
+        range = Location{loopVariableSpan(forIn, first - 1).end, loopVariableSpan(forIn, last).end};
+    else
+        return std::nullopt;
+
+    return LoopVariableMistake::Fix{std::move(title), range, ""};
+}
+
+// Luwu: the fix that removes the placeholders `dropped` marks, from the one at `first` to the one at `last`. Named
+// variables between them are written back by name, so the fix is left out when one of those has an annotation.
+static std::optional<LoopVariableMistake::Fix> removePlaceholders(
+    AstStatForIn* forIn,
+    const std::vector<bool>& dropped,
+    size_t first,
+    size_t last,
+    std::string title
+)
+{
+    std::string between;
+    for (size_t i = first; i <= last; i++)
+    {
+        if (dropped[i])
+            continue;
+
+        std::optional<std::string> var = loopVariableSource(forIn, i);
+        if (!var || forIn->vars.data[i]->annotation)
+            return std::nullopt;
+        between += (between.empty() ? "" : ", ") + *var;
+    }
+
+    if (between.empty())
+        return removeLoopVariables(forIn, first, last, std::move(title));
+
+    Location range{loopVariableSpan(forIn, first).begin, loopVariableSpan(forIn, last).end};
+    return LoopVariableMistake::Fix{std::move(title), range, between};
+}
+
+static bool endsWith(std::string_view text, std::string_view suffix)
+{
+    return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+static std::string lowercase(std::string_view text)
+{
+    std::string lower(text);
+    for (char& c : lower)
+        c = char(tolower((unsigned char)c));
+    return lower;
+}
+
+// Luwu: whether a loop variable is named like an array index: `i`, `j`, `idx`, `index`, `Jndex`, `line_index`, `lineIdx`
+static bool namedLikeIndex(std::string_view name)
+{
+    std::string lower = lowercase(name);
+    if (lower == "i" || lower == "j" || lower == "idx" || lower == "index")
+        return true;
+    if (lower.size() == 5 && lower.substr(1) == "ndex")
+        return true;
+    return endsWith(name, "_index") || endsWith(name, "Index") || endsWith(name, "_idx") || endsWith(name, "Idx");
+}
+
+// Luwu: whether a loop variable is named like a table key: `k`, `key`, `map_key`, `nameKey`
+static bool namedLikeKey(std::string_view name)
+{
+    std::string lower = lowercase(name);
+    return lower == "k" || lower == "key" || endsWith(name, "_key") || endsWith(name, "Key");
+}
+
+// Luwu: "#3 'extra'", or "#3" when the variable can't be quoted
+static std::string numberedLoopVariable(AstStatForIn* forIn, size_t i)
+{
+    std::string numbered = "#" + std::to_string(i + 1);
+    if (std::optional<std::string> var = loopVariableSource(forIn, i))
+        numbered += " '" + *var + "'";
+    return numbered;
 }
 
 // Luwu: upstream says "next() does not return enough values" (or "__iter metamethod's next() function ...") when a
 // for-in loop binds more variables than its iteratee produces. That blames a `next` the user usually never wrote and
-// hides the fix, which is most often dropping a `_` placeholder written out of `for _, v in t` habit.
+// hides the fix, which is most often dropping a `_` placeholder, index or key written out of `for i, v in t` habit.
 static TypeError tooManyLoopVariablesError(AstStatForIn* forIn, size_t produced, const std::string& iteratee)
 {
     const AstArray<AstLocal*>& vars = forIn->vars;
     size_t extra = vars.size - produced;
 
     std::string subject = iteratee.empty() ? "Its iterator" : "Iterating over " + iteratee;
-    std::string counts = " but you bound " + std::to_string(vars.size) + ".";
-
-    size_t placeholders = 0;
-    for (AstLocal* var : vars)
-    {
-        if (var->name == "_")
-            ++placeholders;
-    }
+    std::string produces = produced == 0 ? " doesn't produce any values" : " only produces " + countOfValues(produced);
+    std::optional<std::string> quote = quotedIteratees(forIn->values);
 
     // Dropping the first `extra` placeholders keeps every named variable, so it's the fix to suggest.
-    std::optional<std::string> quote = quotedIteratees(forIn->values);
-    std::optional<std::string> kept;
-    if (placeholders >= extra && quote)
-        kept = keptLoopVariables(forIn, extra);
-
-    if (kept)
+    std::vector<bool> dropped(vars.size, false);
+    size_t placeholders = 0;
+    for (size_t i = 0; i < vars.size && placeholders < extra; i++)
     {
-        std::string message = "Did you mean 'for " + *kept + " in " + *quote + "' without the placeholder" + (extra == 1 ? "" : "s") + "? " +
-                              subject + " only produces " + countOfValues(produced) + counts;
-        Location header{forIn->location.begin, forIn->values.data[forIn->values.size - 1]->location.end};
-        return TypeError{header, GenericError{message}};
+        if (vars.data[i]->name == "_")
+        {
+            dropped[i] = true;
+            ++placeholders;
+        }
     }
 
-    std::string extraValues = extra == 1 ? "an extra value" : std::to_string(extra) + " extra values";
-    std::string produces = produced == 0 ? " produces no values" : " produces only " + countOfValues(produced);
-    std::string message = "This loop unexpectedly binds " + extraValues + ". " + subject + produces + counts;
+    if (quote && placeholders == extra)
+    {
+        // an iterator that produces nothing leaves no variable to suggest
+        std::optional<std::string> kept = keptLoopVariables(forIn, dropped);
+        if (kept && !kept->empty())
+        {
+            size_t first = 0;
+            size_t last = 0;
+            for (size_t i = 0; i < vars.size; i++)
+            {
+                if (!dropped[i])
+                    continue;
+                first = first ? first : i + 1;
+                last = i + 1;
+            }
+
+            std::string placeholder = extra == 1 ? "placeholder" : "placeholders";
+            std::string message = "Did you mean 'for " + *kept + " in " + *quote + "' without the " + placeholder + "? " + subject + produces;
+            Location span{vars.data[first - 1]->location.begin, vars.data[last - 1]->location.end};
+            std::optional<LoopVariableMistake::Fix> fix = removePlaceholders(forIn, dropped, first - 1, last - 1, "Remove the " + placeholder);
+            return TypeError{span, LoopVariableMistake{message, fix}};
+        }
+    }
+
+    // A loop over one value written as `for i, v` or `for k, v`: suggest dropping the first variable.
+    std::string_view first(vars.data[0]->name.value);
+    bool index = namedLikeIndex(first);
+    if (quote && vars.size == 2 && produced == 1 && (index || namedLikeKey(first)))
+    {
+        std::vector<bool> withoutFirst(vars.size, false);
+        withoutFirst[0] = true;
+        if (std::optional<std::string> kept = keptLoopVariables(forIn, withoutFirst))
+        {
+            std::string suggestion = "Did you mean 'for " + *kept + " in " + *quote + "'";
+            // a variable named `index` is quoted on its own: "without the 'index'", not "without the index 'index'"
+            std::string named = lowercase(first) == "index" ? "'" + std::string(first) + "'" : "index '" + std::string(first) + "'";
+            std::string message = index ? suggestion + " without the " + named + "? " + subject + " doesn't produce an index"
+                                        : suggestion + " without the key? " + subject + produces;
+            std::optional<LoopVariableMistake::Fix> fix = removeLoopVariables(forIn, 0, 0, index ? "Remove the " + named : "Remove the key");
+            return TypeError{vars.data[0]->location, LoopVariableMistake{message, fix}};
+        }
+    }
+
+    // The fix's title names the variables it removes ("'b' and 'c'"), or numbers them when one can't be quoted.
+    std::string variables = extra == 1 ? "loop variable " : "loop variables ";
+    std::string names;
+    bool quotable = true;
+    for (size_t i = produced; i < vars.size; i++)
+    {
+        if (i > produced)
+        {
+            std::string separator = i + 1 == vars.size ? " and " : ", ";
+            variables += separator;
+            names += separator;
+        }
+        variables += numberedLoopVariable(forIn, i);
+
+        std::optional<std::string> var = loopVariableSource(forIn, i);
+        quotable = quotable && var;
+        names += "'" + var.value_or("") + "'";
+    }
+
+    std::string message = "Did you intend to bind " + variables + "? " + subject + produces;
     Location extraVars{vars.data[produced]->location.begin, vars.data[vars.size - 1]->location.end};
-    return TypeError{extraVars, GenericError{message}};
+    std::optional<LoopVariableMistake::Fix> fix = removeLoopVariables(forIn, produced, vars.size - 1, "Remove " + (quotable ? names : variables));
+    return TypeError{extraVars, LoopVariableMistake{message, fix}};
+}
+
+// Luwu: what iterating a table gives first and second: an array's indices and elements, or a map's keys and values
+struct IteratedTable
+{
+    bool array;
+    TypeId first;
+    TypeId second;
+};
+
+// Luwu: the table a for-in loop iterates through its indexer, when `ty` is one
+static std::optional<IteratedTable> iteratedTable(TypeId ty)
+{
+    const TableType* ttv = get<TableType>(follow(ty));
+    if (!ttv || !ttv->indexer)
+        return std::nullopt;
+
+    TypeId first = follow(ttv->indexer->indexType);
+    return IteratedTable{isNumber(first), first, follow(ttv->indexer->indexResultType)};
+}
+
+// Luwu: the name a value of `ty` is usually given, from its type's name: `animal` for an `Animal`
+static std::optional<std::string> elementTypeName(TypeId ty)
+{
+    if (const TableType* ttv = get<TableType>(ty))
+        return ttv->name ? ttv->name : ttv->syntheticName;
+    if (const ExternType* etv = get<ExternType>(ty))
+        return etv->name;
+    return std::nullopt;
+}
+
+// Luwu: whether `name` reads as one element of a collection called `collection` (`animal` for `zoo.animals`)
+static bool namedLikeElementOf(const std::string& name, std::string collection)
+{
+    size_t dot = collection.find_last_of(".:");
+    if (dot != std::string::npos)
+        collection = collection.substr(dot + 1);
+    return lowercase(singularOf(collection)) == lowercase(name) && lowercase(collection) != lowercase(name);
+}
+
+// Luwu: `for animal in animals` binds each index, not each animal, and `for player in players` over a map binds each
+// key: a habit from languages whose for-each gives values. Without this, the mistake shows up as unrelated errors
+// wherever the index or key is used as an element or value.
+static std::optional<TypeError> forgottenIndexError(AstStatForIn* forIn, AstExpr* collection, const IteratedTable& table)
+{
+    AstLocal* var = forIn->vars.data[0];
+    std::string name(var->name.value);
+    // a map whose keys and values have the same type can't tell a key loop from the mistake
+    bool ambiguous = table.array ? isNumber(table.second) : table.first == table.second;
+    if (ambiguous || namedLikeIndex(name) || namedLikeKey(name))
+        return std::nullopt;
+
+    std::optional<std::string> collectionName = bindingName(collection);
+    std::optional<std::string> typeName = elementTypeName(table.second);
+    bool namedLikeElement = (collectionName && namedLikeElementOf(name, *collectionName)) || (typeName && lowercase(name) == lowercase(*typeName));
+    std::optional<std::string> quote = quotedIteratees(forIn->values);
+    std::optional<std::string> array = quotedIteratee(collection);
+    if (!namedLikeElement || !quote || !array)
+        return std::nullopt;
+
+    std::string kind = table.array ? "array" : "map";
+    std::string first = table.array ? "an index" : "a key";
+    std::string variable = table.array ? "index variable like elements" : "key variable like values";
+    std::string message = "Did you mean 'for _, " + name + " in " + *quote + "'? Iterating over '" + *array + "' produces " + first +
+                          " in front of each '" + name + "' (you seem to have accidentally named this " + variable + " of this " + kind + ")";
+    std::string title = table.array ? "Add a placeholder for the index" : "Add a placeholder for the key";
+    LoopVariableMistake::Fix fix{title, Location{var->location.begin, var->location.begin}, "_, "};
+    return TypeError{var->location, LoopVariableMistake{message, fix}};
 }
 
 void TypeChecker2::visit(AstStatForIn* forInStatement)
@@ -1775,6 +2020,25 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
 
     for (AstExpr* expr : forInStatement->values)
         visit(expr, ValueContext::RValue);
+
+    // Luwu: one variable over an array or map, or `ipairs`/`pairs` of one, named like its elements or values
+    if (forInStatement->vars.size == 1 && forInStatement->values.size == 1)
+    {
+        AstExpr* collection = forInStatement->values.data[0];
+        AstExprCall* call = collection->as<AstExprCall>();
+        AstExprGlobal* callee = call ? call->func->as<AstExprGlobal>() : nullptr;
+        if (callee && (callee->name == "ipairs" || callee->name == "pairs") && call->args.size == 1)
+            collection = call->args.data[0];
+
+        if (std::optional<IteratedTable> table = iteratedTable(lookupType(collection)))
+        {
+            if (std::optional<TypeError> error = forgottenIndexError(forInStatement, collection, *table))
+            {
+                reportError(*error);
+                forgottenIndexLocals.insert(forInStatement->vars.data[0]);
+            }
+        }
+    }
 
     visit(forInStatement->body);
 
@@ -1794,6 +2058,7 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
     }
 
     AstExpr* firstValue = forInStatement->values.data[0];
+
 
     // we need to build up a typepack for the iterators/values portion of the for-in statement.
     std::vector<TypeId> valueTypes;
@@ -2055,8 +2320,8 @@ void TypeChecker2::visit(AstStatForIn* forInStatement)
     {
         // Luwu Classes (rfcs/classes): upstream reports any other iteratee as "Cannot call a value of type X", which
         // for an object hides that its class just doesn't define `__iter`.
-        if (const char* kind = luwuNominalKind(iteratorTy))
-            reportError(GenericError{notIterableMessage(iteratorTy, kind)}, forInStatement->values.data[0]->location);
+        if (std::optional<LuwuNominalKind> kind = luwuNominalKindOf(iteratorTy))
+            reportError(GenericError{notIterableMessage(iteratorTy, *kind)}, forInStatement->values.data[0]->location);
         else
             reportError(CannotCallNonFunction{iteratorTy}, forInStatement->values.data[0]->location);
     }
@@ -2637,6 +2902,11 @@ void TypeChecker2::checkTraitFieldExpectations(AstStatClass* stat, const AstClas
 
         for (const Name& name : traitFields->fieldNames)
         {
+            // Luwu Tags (rfcs/tags.md): each value would store this field, but a tag without a class has no room for it
+            const Property* traitField = stat->tagKind == AstTagKind::Bodyless ? findNominalMember(traitType, name) : nullptr;
+            if (traitField && !traitField->isSharedField && !traitType->traitInfo->expectations.count(name))
+                addMissingTraitMember(missing, stat, traitType, name, /* isField= */ true);
+
             bool classHasField = classFields && classFields->fieldNames.count(name);
             if (traitType->traitInfo->expectations.count(name) || !classHasField)
                 continue;
@@ -2722,7 +2992,7 @@ void TypeChecker2::checkTraitFieldExpectations(AstStatClass* stat, const AstClas
     }
 
     for (const MissingTraitMembers& group : missing)
-        reportMissingTraitMembers(classType, group);
+        reportMissingTraitMembers(stat, classType, group);
 
     for (const AstClassTraitRef& ref : stat->implements)
     {
@@ -3061,6 +3331,17 @@ void TypeChecker2::checkTraitRefs(AstStatClass* stat, const AstArray<AstClassTra
         bool isTraitValue = valueType && valueType->root == builtinTypes->traitType;
         bool isClassValue = valueType && valueType->root == builtinTypes->classType;
 
+        // Luwu Enums (rfcs/nested-declarations.md): only a sealed trait's variants implement or need it, through the entry
+        // the parser gives them
+        if (std::optional<TypeFun> found = ref.isVariantOf ? std::nullopt : scope->lookupTraitRef(ref))
+        {
+            const ExternType* foundType = get<ExternType>(follow(found->type));
+            if (foundType && foundType->traitInfo && foundType->traitInfo->isSealed)
+                reportError(
+                    SealedTraitImplemented{stat->declaredName(), stat->isTrait, foundType->name, foundType->traitInfo->isEnum}, ref.trait->location
+                );
+        }
+
         if (isTraitValue)
             continue;
         else if (isClassValue)
@@ -3097,6 +3378,17 @@ void TypeChecker2::checkTraitRefs(AstStatClass* stat, const AstArray<AstClassTra
 
                 if (isModule)
                     got = "nil";
+
+                // Luwu Nested Declarations (rfcs/nested-declarations.md): a path that starts at a class or trait,
+                // `Status.Markers.Complete`, names a class or trait nested in it
+                AstExprGlobal* root = pathRoot(index)->as<AstExprGlobal>();
+                std::optional<TypeId> rootValue = root ? scope->lookup(root->name) : std::nullopt;
+                const ExternType* rootType = rootValue ? get<ExternType>(follow(*rootValue)) : nullptr;
+                bool startsAtClass = rootType && (rootType->root == builtinTypes->traitType || rootType->root == builtinTypes->classType);
+                if (startsAtClass && !root->writtenAsSelf)
+                    reportError(unknownMemberType(*scope, *traitRefPrefix(ref), index->index.value), ref.trait->location);
+                else if (root && !rootValue)
+                    reportError(UnknownSymbol{root->sourceName().value, UnknownSymbol::Context::Binding}, root->location);
             }
         }
 
@@ -3310,8 +3602,22 @@ void TypeChecker2::addMissingTraitMember(
 
 // "'Flag' is missing 3 members to implement 'ArgInProgress':" and a bullet per member, like a table literal's missing
 // fields
-void TypeChecker2::reportMissingTraitMembers(const ExternType* classType, const MissingTraitMembers& group)
+void TypeChecker2::reportMissingTraitMembers(const AstStatClass* stat, const ExternType* classType, const MissingTraitMembers& group)
 {
+    // Luwu Tags (rfcs/tags.md): there's nowhere to write the field
+    if (stat->tagKind == AstTagKind::Bodyless && group.fields > 0)
+    {
+        reportError(
+            GenericError{format(
+                "'%s' cannot implement '%s' because it cannot have fields; consider making it a class instead",
+                classType->name.c_str(),
+                group.traitName.c_str()
+            )},
+            group.location
+        );
+        return;
+    }
+
     size_t count = group.members.size();
     const char* kind = group.functions == 0 ? "field" : group.fields == 0 ? "function" : "member";
 
@@ -3772,6 +4078,14 @@ void TypeChecker2::visit(AstStatClass* stat)
                         reportError(GenericError{format("Metamethod '%s' must return a number", name)}, location);
                     break;
                 }
+
+                // Luwu Tags (rfcs/tags.md): what `__wrap` returns becomes the tag's field, so it has to fit the field's type
+                const AstClassProperty* field = stat->tagKind == AstTagKind::Class && method->functionName == "__wrap" ? stat->tagField() : nullptr;
+                if (ret && field && field->ty)
+                {
+                    const AstExprFunction* fn = method->function;
+                    testIsSubtype(follow(*ret), lookupAnnotation(field->ty), fn->returnAnnotation ? fn->returnAnnotation->location : location);
+                }
             }
         }
         else
@@ -4095,7 +4409,7 @@ static std::optional<std::string> bindingName(AstExpr* expr)
 static bool namesItsOwnDeclaration(const std::string& name, TypeId ty)
 {
     const ExternType* etv = get<ExternType>(follow(ty));
-    return etv && nominalValueKind(*etv) && etv->name == name;
+    return etv && nominalValueKind(*etv) && nominalPath(*etv) == name;
 }
 
 // Luwu (helpful subtyping errors): how to refer to the function being called in a diagnostic: a name as
@@ -5084,15 +5398,11 @@ void TypeChecker2::checkImpossiblePattern(AstExprCall* call)
 
     std::string value = patternOperandName(bindingName(call->args.data[0]), "This value");
     std::string type = patternOperandName(bindingName(call->args.data[1]), "this class");
-    std::string message = value + " can never be " + type + ": it's '" + toString(valueTy) + "'";
 
-    // `x is ok` on a value that isn't a result is usually a call missing its `try`
+    // `x is Ok` on a value that isn't a result is usually a call missing its `try`
     const ExternType* objectClass = get<ExternType>(follow(*objectTy));
-    bool resultVariant = objectClass && (objectClass->name == "ok" || objectClass->name == "err");
-    if (resultVariant)
-        message += ". Write 'try' before the call to test its result";
-
-    reportError(GenericError{std::move(message)}, call->location);
+    bool resultVariant = objectClass && (objectClass->name == "Ok" || objectClass->name == "Err");
+    reportError(ImpossiblePattern{std::move(value), std::move(type), valueTy, resultVariant}, call->location);
 
     if (const AstExprLocal* tested = call->args.data[0]->as<AstExprLocal>())
         improperlyUsedLocals.insert(tested->local);
@@ -5173,6 +5483,30 @@ TypeId TypeChecker2::stripFromNilAndReport(TypeId ty, const Location& location)
     return ty;
 }
 
+// Luwu Destructuring (rfcs/destructuring.md): `expr` as written when it's a read path (`v.type`, `pair.1`), for messages
+static std::optional<std::string> readPathName(const AstExpr* expr)
+{
+    if (const AstExprGroup* group = expr->as<AstExprGroup>())
+        return readPathName(group->expr);
+    if (const AstExprLocal* local = expr->as<AstExprLocal>())
+        return std::string(local->local->name.value);
+    if (const AstExprGlobal* global = expr->as<AstExprGlobal>())
+        return std::string(global->name.value);
+
+    if (const AstExprIndexName* index = expr->as<AstExprIndexName>())
+    {
+        std::optional<std::string> base = readPathName(index->expr);
+        return base ? std::optional<std::string>{*base + "." + index->index.value} : std::nullopt;
+    }
+
+    const AstExprIndexExpr* positional = expr->as<AstExprIndexExpr>();
+    const AstExprConstantNumber* number = positional && positional->positional ? positional->index->as<AstExprConstantNumber>() : nullptr;
+    std::optional<std::string> base = number ? readPathName(positional->expr) : std::nullopt;
+    if (!base)
+        return std::nullopt;
+    return *base + "." + std::to_string(size_t(number->value));
+}
+
 // Luwu Destructuring (rfcs/destructuring.md): a position read (`x.1`, or an element of `.(a, b)`) from an object, or a
 // union of objects, reads the field each class's primary constructor takes at that position. Anything else has no
 // positions. Returns false only when the position isn't a number literal.
@@ -5182,7 +5516,7 @@ bool TypeChecker2::checkPositionalElement(AstExprIndexExpr* indexExpr)
     if (!number || number->value < 0)
         return false;
 
-    // Luwu Symbols (rfcs/symbols.md): `.0` reads a symbol's field, its first position
+    // Luwu Tags (rfcs/tags.md): `.0` reads a tag's field, its first position
     size_t position = number->value >= 1 ? size_t(number->value) - 1 : 0;
 
     std::vector<TypeId> options;
@@ -5190,17 +5524,28 @@ bool TypeChecker2::checkPositionalElement(AstExprIndexExpr* indexExpr)
     if (const UnionType* union_ = get<UnionType>(exprType))
     {
         for (TypeId option : union_)
-            options.push_back(follow(option));
+            options.push_back(positionalObjectType(option));
     }
     else
     {
-        options.push_back(exprType);
+        options.push_back(positionalObjectType(exprType));
     }
 
     visit(indexExpr->expr, ValueContext::RValue);
 
     // the parser writes the position of a pattern's element nowhere in the source
     bool inPattern = indexExpr->index->location.begin == indexExpr->index->location.end;
+
+    // `unknown`, or a union where some options have positions, needs narrowing before a position can be read
+    bool someHavePositions = std::any_of(
+        options.begin(),
+        options.end(),
+        [](TypeId option)
+        {
+            return getClassFieldUserData(option) != nullptr;
+        }
+    );
+    std::string valueName = readPathName(indexExpr->expr).value_or("");
 
     for (TypeId option : options)
     {
@@ -5222,11 +5567,29 @@ bool TypeChecker2::checkPositionalElement(AstExprIndexExpr* indexExpr)
         {
             // only objects have positions; `any` and an earlier error read as anything
             bool readsAnything = get<AnyType>(option) || get<ErrorType>(option);
-            if (!readsAnything)
-                reportError(PositionalDestructuring{toString(option), position, std::nullopt, /* notObject */ true, inPattern}, indexExpr->location);
+            if (readsAnything)
+                continue;
+
+            PositionalDestructuring error{toString(option), position, std::nullopt, /* notObject */ true, inPattern};
+            error.needsNarrowing = get<UnknownType>(option) || someHavePositions;
+            error.valueName = valueName;
+            reportError(std::move(error), indexExpr->location);
             continue;
         }
         LUAU_ASSERT(cls);
+
+        // Luwu Tags (rfcs/tags.md): a tag's field is `.0`, and an object's positions start at `.1`. A pattern's
+        // first element reads either.
+        bool readsZero = number->value == 0;
+        bool onTag = luwuNominalKindOf(option) == LuwuNominalKind::Tag;
+        if (!inPattern && readsZero != onTag && data->positionalFields)
+        {
+            PositionalDestructuring error{cls->name, position, data->positionalFields};
+            error.zeroOnObject = readsZero;
+            error.positionOnTag = onTag;
+            reportError(std::move(error), indexExpr->location);
+            continue;
+        }
 
         bool hasPosition = data->positionalFields && position < data->positionalFields->size();
         if (hasPosition)
@@ -5269,13 +5632,13 @@ void TypeChecker2::checkPrivatePropertyAccess(TypeId tableTy, const std::string&
         {
             // a class's functions are its only read-only members; its fields are always read-write,
             // even `const` ones (see ConstraintGenerator)
-            if (found->isPrivate && !isInsideClassDeclaration(cls, module->name, location))
+            if (found->isPrivate && !canReadPrivateMember(cls, *found, module->name, location))
             {
                 PrivatePropertyAccess error{tableTy, prop, found->isReadOnly(), cls->name};
                 // Luwu Nested Declarations (rfcs/nested-declarations.md): a nested class or trait is a read-only member too
-                const char* kind = found->readTy ? luwuNominalKind(*found->readTy) : nullptr;
-                if (kind && (strcmp(kind, "class") == 0 || strcmp(kind, "trait") == 0))
-                    error.nestedKind = kind;
+                std::optional<LuwuNominalKind> kind = found->readTy ? luwuNominalKindOf(*found->readTy) : std::nullopt;
+                if (kind == LuwuNominalKind::Class || kind == LuwuNominalKind::Trait)
+                    error.nestedKind = luwuNominalKindName(*kind);
                 reportError(std::move(error), location);
             }
             return;
@@ -5294,8 +5657,8 @@ bool TypeChecker2::checkConstructorReadByName(TypeId tableTy, const std::string&
         return false;
 
     const ExternType* cls = get<ExternType>(follow(tableTy));
-    const bool isClassOrObject =
-        cls && (cls->root == builtinTypes->classType || cls->root == builtinTypes->objectType || cls->root == builtinTypes->traitType);
+    std::optional<LuwuNominalKind> kind = luwuNominalKindOf(tableTy);
+    const bool isClassOrObject = kind && kind != LuwuNominalKind::Vector;
     if (!isClassOrObject)
         return false;
 
@@ -5415,7 +5778,7 @@ bool TypeChecker2::isInitWritingItsSelf(const ExternType* cls, const AstExpr* ob
 // Luwu Traits (rfcs/classes/traits.md): a class or trait value, whose const fields not even `__init` writes
 static bool isClassValue(const ExternType* cls, NotNull<BuiltinTypes> builtinTypes)
 {
-    return cls->root == builtinTypes->classType || cls->root == builtinTypes->traitType;
+    return cls->root == builtinTypes->classType || cls->root == builtinTypes->traitType || nominalValueKind(*cls);
 }
 
 // Luwu Traits (rfcs/classes/traits.md): a receiver as written when it's a name, and `fallback` otherwise
@@ -5440,11 +5803,14 @@ void TypeChecker2::reportSharedFieldWrite(
 )
 {
     std::string receiver = writtenReceiver(objectExpr, cls->name);
+    const char* noun = cls->root == builtinTypes->tagType ? "tag" : "object";
     std::string message = format(
-        "%s%s%s is shared between all objects of its class and cannot be mutated through this object; mutate it through class '%s' instead",
+        "%s%s%s is shared between all %ss of its class and cannot be mutated through this %s; mutate it through class '%s' instead",
         receiver.c_str(),
         separator,
         prop.c_str(),
+        noun,
+        noun,
         cls->name.c_str()
     );
     reportError(GenericError{std::move(message)}, location);
@@ -5788,6 +6154,10 @@ void TypeChecker2::visit(AstExprIndexName* indexName, ValueContext context)
             reportError(LuaIntegerUse{*luaInteger, module->language}, indexName->location);
         return;
     }
+
+    // Luwu: `animal.name` after `for animal in animals` (or over a map) already has the loop's error
+    if (AstExprLocal* local = indexName->expr->as<AstExprLocal>(); local && forgottenIndexLocals.contains(local->local))
+        return;
 
     // If we're indexing like _.foo - foo could either be a prop or a string.
     visitExprName(indexName->expr, indexName->location, indexName->index.value, context, builtinTypes->stringType, indexName->op);
@@ -6723,6 +7093,9 @@ static bool isOkToCompare(
     if (NormalizationResult::False != typesHaveIntersection)
         return true;
 
+    if (!normLeft || !normRight)
+        return true;
+
     // We allow anything to be compared to nil or none.
     if (normLeft->isNil() || normRight->isNil() || normLeft->isNone() || normRight->isNone())
         return true;
@@ -6779,9 +7152,8 @@ static std::optional<std::string> luwuNominalCheckHint(TypeId queriedTy)
     if (!declaration)
         return std::nullopt;
 
-    const char* declarationKind = luwuNominalKind(*declaration);
-    bool isTrait = declarationKind && std::string_view(declarationKind) == "trait";
-    return luwuNominalCheckSuggestion(etv->name, isTrait);
+    bool isTrait = luwuNominalKindOf(*declaration) == LuwuNominalKind::Trait;
+    return luwuNominalCheckSuggestion(*etv, isTrait);
 }
 
 static std::string luwuNominalTypeComparisonMessage(
@@ -6817,14 +7189,16 @@ void TypeChecker2::checkLuwuNominalTypeComparison(AstExprBinary* expr)
         return;
 
     TypeId queriedTy = lookupType(query->argument);
-    const char* kind = luwuNominalKind(queriedTy);
+    std::optional<LuwuNominalKind> nominalKind = luwuNominalKindOf(queriedTy);
+    const char* kind = nominalKind ? luwuNominalKindName(*nominalKind) : nullptr;
     std::string_view comparedName{compared->value.data, compared->value.size};
     if (!kind || comparedName == kind)
         return;
 
-    // Luwu builtin classes: `typeof` names an object of a builtin class after its class ("bundle", "vec"), not "object"
+    // Luwu builtin classes: `typeof` names an object or tag of a builtin class after its class ("bundle", "vec",
+    // "some"), not "object" or "tag"
     bool builtinClassTypeof =
-        query->function == "typeof" && std::string_view(kind) == "object" && isBuiltinClassTypeofName(std::string(comparedName));
+        query->function == "typeof" && isMadeByClass(*nominalKind) && isBuiltinClassTypeofName(std::string(comparedName));
     if (builtinClassTypeof)
         return;
 
@@ -6922,9 +7296,22 @@ TypeId TypeChecker2::visit(AstExprBinary* expr, AstNode* overrideKey)
 
     NormalizationResult typesHaveIntersection = normalizer.isIntersectionInhabited(leftType, rightType);
 
+    // Luwu Traits (rfcs/classes/traits.md): two classes a trait gives one `__lt` or `__le` share it, so their values compare
+    // through it although neither is the other's type
+    bool sharedTraitOrder = false;
+    if (isComparison)
+    {
+        auto it = kBinaryOpMetamethods.find(expr->op);
+        ErrorVec ignored;
+        std::optional<TypeId> leftMm = findMetatableEntry(builtinTypes, ignored, leftType, it->second, expr->left->location);
+        std::optional<TypeId> rightMm = findMetatableEntry(builtinTypes, ignored, rightType, it->second, expr->right->location);
+        sharedTraitOrder = leftMm && rightMm && follow(*leftMm) == follow(*rightMm) && get<ExternType>(leftType) &&
+                           get<ExternType>(follow(rightType));
+    }
+
     if (isEquality || isComparison)
     {
-        if (!isOkToCompare(normalizer, typesHaveIntersection, normLeft, normRight))
+        if (!sharedTraitOrder && !isOkToCompare(normalizer, typesHaveIntersection, normLeft, normRight))
         {
             if (reportIntegerNumberMix(expr, leftType, rightType))
                 return builtinTypes->errorType;
@@ -6952,7 +7339,7 @@ TypeId TypeChecker2::visit(AstExprBinary* expr, AstNode* overrideKey)
 
         std::optional<TypeId> leftMt = metatableOf(leftType);
         std::optional<TypeId> rightMt = metatableOf(rightType);
-        bool matches = leftMt == rightMt;
+        bool matches = leftMt == rightMt || sharedTraitOrder;
 
 
         if (isEquality && !matches)
@@ -6979,6 +7366,11 @@ TypeId TypeChecker2::visit(AstExprBinary* expr, AstNode* overrideKey)
                 testUnion(utv, leftMt);
             }
         }
+
+        // Luwu Traits (rfcs/classes/traits.md): a trait's value and one of an implementing class have different metatables,
+        // and `==` between them is how the value is tested for being that one
+        if (isEquality && !matches)
+            matches = subtyping->isSubtype(leftType, rightType, scope).isSubtype || subtyping->isSubtype(rightType, leftType, scope).isSubtype;
 
         // If we're working with things that are not tables, the metatable comparisons above are a little excessive
         // It's ok for one type to have a meta table and the other to not. In that case, we should fall back on
@@ -7720,8 +8112,7 @@ static std::optional<std::string> spellNameExpr(const AstExpr* expr)
     return std::nullopt;
 }
 
-// `valueKind` is "class", or "trait" for a trait's value
-void TypeChecker2::reportClassTypeofSpelling(AstTypeTypeof* ty, const std::string& className, TypeId objectTy, const char* valueKind)
+void TypeChecker2::reportClassTypeofSpelling(AstTypeTypeof* ty, const std::string& className, TypeId objectTy, bool isTrait)
 {
     // The suggestion names the class's type only where that name resolves to it: an imported class
     // or a shadowed name has no bare spelling here.
@@ -7729,13 +8120,8 @@ void TypeChecker2::reportClassTypeofSpelling(AstTypeTypeof* ty, const std::strin
     std::optional<TypeFun> named = scope ? scope->lookupType(className) : std::nullopt;
     const bool nameable = named && follow(named->type) == follow(objectTy);
 
-    const std::string typeofText = "'typeof(" + spellNameExpr(ty->expr).value_or("...") + ")'";
-    const std::string kind = valueKind;
-    const std::string classText =
-        nameable ? "'" + kind + "<" + className + ">'" : "'" + kind + "<T>', where T is the type of '" + className + "' objects,";
-
-    const std::string target = kind == "trait" ? "the trait '" + className + "'" : "the class of '" + className + "'";
-    reportError(GenericError{"Use " + classText + " instead of " + typeofText + " to get " + target}, ty->location);
+    std::string written = "typeof(" + spellNameExpr(ty->expr).value_or("...") + ")";
+    reportError(ClassTypeofSpelling{className, isTrait, std::move(written), nameable}, ty->location);
 }
 
 void TypeChecker2::visit(AstTypeTypeof* ty)
@@ -7755,7 +8141,7 @@ void TypeChecker2::visit(AstTypeTypeof* ty)
             if ((isClassValue || isTraitValue) && klass->relation)
             {
                 if (const Obj* obj = klass->relation->get_if<Obj>())
-                    reportClassTypeofSpelling(ty, klass->name, obj->ty, isTraitValue ? "trait" : "class");
+                    reportClassTypeofSpelling(ty, klass->name, obj->ty, isTraitValue);
             }
         }
     }
@@ -8950,7 +9336,7 @@ static std::optional<std::string> destinationName(const SourceModule& sourceModu
 
 // Luwu try expressions: "Wrap this in 'Ok(...)' to make it fit 'Ok<T>'" when `given` fits the value of an `Ok`, `Err` or
 // `Some` that `expected` has as a member, and nullopt otherwise. A variant given as another variant is a real mismatch.
-std::optional<std::string> TypeChecker2::variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope)
+std::optional<TypeChecker2::VariantWrapHint> TypeChecker2::variantWrapHint(TypeId given, TypeId expected, NotNull<Scope> scope)
 {
     if (!resultLibraryEnabled() || builtinVariant(scope, given))
         return std::nullopt;
@@ -8962,6 +9348,7 @@ std::optional<std::string> TypeChecker2::variantWrapHint(TypeId given, TypeId ex
     else
         options.push_back(expected);
 
+    VariantWrapHint hint;
     std::vector<std::string> wrappers;
     std::vector<std::string> wrapped;
     for (TypeId option : options)
@@ -8973,17 +9360,22 @@ std::optional<std::string> TypeChecker2::variantWrapHint(TypeId given, TypeId ex
 
         wrappers.push_back("'" + std::string(variant->name) + "(...)'");
         wrapped.push_back("'" + toString(option) + "'");
+        hint.wraps.push_back({std::string(variant->name) + "(", ")"});
     }
 
     if (wrappers.empty())
         return std::nullopt;
     if (wrappers.size() == 1)
-        return "Wrap this in " + wrappers[0] + " to make it fit " + wrapped[0] + ".";
+    {
+        hint.message = "Wrap this in " + wrappers[0] + " to make it fit " + wrapped[0] + ".";
+        return hint;
+    }
 
     std::string choices = wrappers[0];
     for (size_t i = 1; i < wrappers.size(); ++i)
         choices += (i + 1 == wrappers.size() ? " or " : ", ") + wrappers[i];
-    return "Wrap this in " + choices + ": it fits " + MismatchWording::joinedWithAnd(wrapped) + ".";
+    hint.message = "Wrap this in " + choices + ": it fits " + MismatchWording::joinedWithAnd(wrapped) + ".";
+    return hint;
 }
 
 void TypeChecker2::explainError(
@@ -9112,11 +9504,12 @@ void TypeChecker2::explainError(
     }
 
     // Luwu try expressions: a value that fits the `T` of an expected `Ok<T>`, `Err<E>` or `Some<T>` only needs wrapping
-    if (std::optional<std::string> wrap = variantWrapHint(subTy, superTy, scope))
+    if (std::optional<VariantWrapHint> wrap = variantWrapHint(subTy, superTy, scope))
     {
-        TypeMismatch tm{superTy, subTy, MismatchWording::paragraph(*wrap)};
+        TypeMismatch tm{superTy, subTy, MismatchWording::paragraph(wrap->message)};
         tm.givenVariable = variable;
         tm.explained = TypeMismatch::Explained{};
+        tm.explained->wraps = std::move(wrap->wraps);
         tm.contextVerb = contextVerb;
         reportError(std::move(tm), location);
         return;
@@ -9164,6 +9557,7 @@ void TypeChecker2::explainError(
             std::move(explanation->wantedExpansion),
             std::move(explanation->givenExpansion),
             explanation->notation,
+            std::move(explanation->wraps),
         };
         tm.contextVerb = contextVerb;
         reportError(std::move(tm), location);
@@ -10031,9 +10425,11 @@ bool TypeChecker2::checkIndexTypeFromType(
             else if (auto et = get<ExternType>(tableTy))
             {
                 // Luwu Classes (rfcs/classes): upstream calls a write to a missing property of an extern type
-                // "read-only", since an embedder's type can't grow new properties. For an object, class or trait
-                // that hides a misspelled field name, so report the field as not found.
-                bool reportAsUnknown = et->indexer || luwuNominalKind(tableTy);
+                // "read-only", since an embedder's type can't grow new properties. For an object, tag, class or
+                // trait that hides a misspelled field name, so report the field as not found. A vector's members are
+                // read-only.
+                std::optional<LuwuNominalKind> kind = luwuNominalKindOf(tableTy);
+                bool reportAsUnknown = et->indexer || (kind && kind != LuwuNominalKind::Vector);
                 if (reportAsUnknown)
                     reportMissingProperty(UnknownProperty{tableTy, prop}, tableTy, prop, receiver, location);
                 else
@@ -10364,7 +10760,7 @@ static bool isFieldOfItsObjects(TypeId tableTy, const std::string& prop)
 {
     const ExternType* classValue = get<ExternType>(follow(tableTy));
     const char* kind = classValue ? nominalValueKind(*classValue) : nullptr;
-    if (!kind || std::string_view(kind) != "class")
+    if (!kind || std::string_view(kind) == "trait")
         return false;
 
     const Obj* obj = classValue->relation->get_if<Obj>();

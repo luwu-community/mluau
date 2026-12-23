@@ -23,6 +23,20 @@ Scope::Scope(const ScopePtr& parent, int subLevel)
     level.subLevel = subLevel;
 }
 
+// Luwu: frees the chain of parents in a loop. Upstream's implicit destructor recurses once per scope. A `match` nests a
+// scope per arm, more scopes than the stack has room to recurse through.
+Scope::~Scope()
+{
+    ScopePtr next = std::move(parent);
+
+    // A scope that something else still holds stays alive along with the rest of its chain
+    while (next && next.use_count() == 1)
+    {
+        ScopePtr above = std::move(next->parent);
+        next = std::move(above);
+    }
+}
+
 void Scope::addBuiltinTypeBinding(const Name& name, const TypeFun& tyFun)
 {
     exportedTypeBindings[name] = tyFun;
@@ -95,12 +109,16 @@ std::optional<TypeId> Scope::lookupRValueRefinementType(DefId def) const
     return std::nullopt;
 }
 
-const Scope::PropertyTests* Scope::lookupPropertyTests(DefId def) const
+std::shared_ptr<const Scope::PropertyTest> Scope::lookupPropertyTest(DefId def, const std::string& path) const
 {
     for (const Scope* current = this; current; current = current->parent.get())
     {
-        if (const PropertyTests* tests = current->propertyTests.find(def))
-            return tests;
+        const PropertyTests* tests = current->propertyTests.find(def);
+        if (!tests)
+            continue;
+
+        if (auto test = tests->find(path); test != tests->end())
+            return test->second;
     }
     return nullptr;
 }
@@ -141,11 +159,26 @@ std::optional<TypeFun> Scope::lookupType(const Name& name) const
         if (it != scope->privateTypeBindings.end())
             return it->second;
 
+        if (const NestedDeclaration* nested = scope->lookupNested(name))
+            return nested->type;
+
         if (scope->parent)
             scope = scope->parent.get();
         else
             return std::nullopt;
     }
+}
+
+const Scope::NestedDeclaration* Scope::lookupNested(const Name& name) const
+{
+    for (const Scope* body = this; body; body = body->enclosingBody)
+    {
+        auto it = body->nestedDeclarations.find(name);
+        if (it != body->nestedDeclarations.end())
+            return &it->second;
+    }
+
+    return nullptr;
 }
 
 AstExpr* pathRoot(AstExpr* path)
@@ -212,8 +245,8 @@ std::optional<TypeFun> Scope::lookupTraitRef(const AstClassTraitRef& ref) const
     if (!index)
         return std::nullopt;
 
-    std::optional<AstName> prefix = traitRefPrefix(ref);
-    if (std::optional<TypeFun> imported = prefix ? lookupImportedType(prefix->value, index->index.value) : std::nullopt)
+    std::optional<std::string> prefix = traitRefPrefix(ref);
+    if (std::optional<TypeFun> imported = prefix ? lookupImportedType(*prefix, index->index.value) : std::nullopt)
         return imported;
 
     AstExpr* root = pathRoot(index);
@@ -247,16 +280,24 @@ std::optional<AstName> traitRefName(const AstClassTraitRef& ref)
     return std::nullopt;
 }
 
-std::optional<AstName> traitRefPrefix(const AstClassTraitRef& ref)
+std::optional<std::string> traitRefPrefix(const AstClassTraitRef& ref)
 {
     AstExprIndexName* index = ref.trait->as<AstExprIndexName>();
     if (!index)
         return std::nullopt;
 
-    if (AstExprLocal* moduleLocal = index->expr->as<AstExprLocal>())
-        return moduleLocal->local->name;
-    if (AstExprGlobal* moduleGlobal = index->expr->as<AstExprGlobal>())
-        return moduleGlobal->name;
+    std::string fields;
+    AstExpr* prefix = index->expr;
+    while (AstExprIndexName* path = prefix->as<AstExprIndexName>())
+    {
+        fields = std::string(".") + path->index.value + fields;
+        prefix = path->expr;
+    }
+
+    if (AstExprLocal* local = prefix->as<AstExprLocal>())
+        return local->local->name.value + fields;
+    if (AstExprGlobal* global = prefix->as<AstExprGlobal>())
+        return global->name.value + fields;
     return std::nullopt;
 }
 
@@ -391,8 +432,12 @@ void Scope::inheritRefinements(const ScopePtr& childScope)
     }
 
     // Luwu: refinements a guard leaves behind (`if not h.enc then return end`) keep what their property tests were
-    for (const auto& [k, tests] : childScope->propertyTests)
-        propertyTests[k] = tests;
+    for (const auto& [k, childTests] : childScope->propertyTests)
+    {
+        PropertyTests& tests = propertyTests[k];
+        for (const auto& [path, test] : childTests)
+            tests[path] = test;
+    }
     for (const auto& [k, base] : childScope->propertyRefinementBases)
         propertyRefinementBases[k] = base;
 }

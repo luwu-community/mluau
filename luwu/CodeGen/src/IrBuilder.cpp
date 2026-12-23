@@ -12,7 +12,7 @@
 
 #include <string.h>
 
-LUAU_FASTFLAG(DebugLuwuSymbols)
+LUAU_FASTFLAG(DebugLuwuTags)
 
 namespace Luau
 {
@@ -375,9 +375,9 @@ void IrBuilder::beforeInstWithTryRanges(LuauOpcode op, int i)
     if (raisesInRange && target > 0)
         inst(IrCmd::MARK_TRY_READS, vmReg(0), constInt(target));
 
-    // A result kept in registers gets its flag right after its range (see compileTryRange). The code after it reads where
-    // an error was raised behind a test of the flag, which the IR can't follow, so on the ok path those registers are
-    // defined here instead of only by the VM.
+    // A result kept in registers gets its flag right after its range (see compileTryRange). The code after it tests the
+    // flag before it reads the `Err`. The IR can't follow that test. The ok path defines the register of the `Err` here
+    // because otherwise only the VM would.
     int endTarget = tryRangeEndTargets[i];
     bool setsOkFlag = op == LOP_LOADB && int(LUAU_INSN_A(function.proto->code[i])) == endTarget + LBC_TRYRESULT_OKFLAG;
     if (endTarget != kNoTryRange && setsOkFlag)
@@ -447,7 +447,10 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         inst(IrCmd::INTERRUPT, constUint(i));
         inst(IrCmd::SET_SAVEDPC, constUint(i + getOpLength(op)));
 
-        inst(IrCmd::CALL, vmReg(LUAU_INSN_A(*pc)), constInt(LUAU_INSN_B(*pc) - 1), constInt(LUAU_INSN_C(*pc) - 1));
+        if (op == LOP_CALLFB && function.recordCallHits)
+            inst(IrCmd::CALL, vmReg(LUAU_INSN_A(*pc)), constInt(LUAU_INSN_B(*pc) - 1), constInt(LUAU_INSN_C(*pc) - 1), constInt(1));
+        else
+            inst(IrCmd::CALL, vmReg(LUAU_INSN_A(*pc)), constInt(LUAU_INSN_B(*pc) - 1), constInt(LUAU_INSN_C(*pc) - 1));
 
         if (activeFastcallFallback)
         {
@@ -674,6 +677,9 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
     case LOP_GETUPVAL:
         translateInstGetUpval(*this, pc, i);
         break;
+    case LOP_GETCLOSUREUPVAL:
+        translateInstGetClosureUpval(*this, pc, i);
+        break;
     case LOP_SETUPVAL:
         translateInstSetUpval(*this, pc, i);
         break;
@@ -839,6 +845,21 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         );
         break;
 
+    case LOP_NEWTAG:
+        translateInstNewTag(*this, pc, i);
+        break;
+
+    case LOP_MAKETAG:
+        translateInstMakeTag(*this, pc, i);
+        break;
+
+    case LOP_DECLARETAG:
+    {
+        IrOp fielddefault = (LUAU_INSN_B(*pc) & LBC_DECLARETAG_DEFAULT) ? vmReg(LUAU_INSN_C(*pc)) : undef();
+        inst(IrCmd::FALLBACK_DECLARETAG, constUint(i), vmReg(LUAU_INSN_A(*pc)), fielddefault, constInt(LUAU_INSN_B(*pc)));
+        break;
+    }
+
     case LOP_GETQUALIFIED:
         inst(IrCmd::FALLBACK_GETQUALIFIED, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_B(*pc)), vmReg(LUAU_INSN_C(*pc)));
         break;
@@ -861,6 +882,10 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
 
     case LOP_GETPOSITIONAL:
         translateInstGetPositional(*this, pc, i);
+        break;
+
+    case LOP_SETPOSITIONAL:
+        inst(IrCmd::FALLBACK_SETPOSITIONAL, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_B(*pc)));
         break;
 
     case LOP_CHECKSELFCLASS:
@@ -932,23 +957,23 @@ void IrBuilder::loadAndCheckTag(IrOp loc, uint8_t tag, IrOp fallback)
     inst(IrCmd::CHECK_TAG, inst(IrCmd::LOAD_TAG, loc), constTag(tag), fallback);
 }
 
-void IrBuilder::exitIfSymbolTag(IrOp tag, int pcpos)
+void IrBuilder::exitIfTagValue(IrOp tag, int pcpos)
 {
-    if (!FFlag::DebugLuwuSymbols)
+    if (!FFlag::DebugLuwuTags)
         return;
 
-    IrOp symbolExit = fallbackBlock(pcpos);
-    IrOp notSymbol = block(IrBlockKind::Internal);
-    IrOp notGcSymbol = block(IrBlockKind::Internal);
+    IrOp tagExit = fallbackBlock(pcpos);
+    IrOp notTag = block(IrBlockKind::Internal);
+    IrOp notGcTag = block(IrBlockKind::Internal);
 
-    inst(IrCmd::JUMP_EQ_TAG, tag, constTag(LUA_TSYMBOL), symbolExit, notSymbol);
-    beginBlock(notSymbol);
-    inst(IrCmd::JUMP_EQ_TAG, tag, constTag(LUA_TGCSYMBOL), symbolExit, notGcSymbol);
+    inst(IrCmd::JUMP_EQ_TAG, tag, constTag(LUA_TTAG), tagExit, notTag);
+    beginBlock(notTag);
+    inst(IrCmd::JUMP_EQ_TAG, tag, constTag(LUA_TGCTAG), tagExit, notGcTag);
 
-    beginBlock(symbolExit);
+    beginBlock(tagExit);
     inst(IrCmd::JUMP, vmExit(pcpos));
 
-    beginBlock(notGcSymbol);
+    beginBlock(notGcTag);
 }
 
 void IrBuilder::checkSafeEnv(int pcpos)

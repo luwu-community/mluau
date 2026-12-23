@@ -255,6 +255,21 @@ static void errorToString(std::ostream& stream, const T& err)
         stream << "DocSyntaxError { " << err.message << " }";
     else if constexpr (std::is_same_v<T, PositionalDestructuring>)
         stream << "PositionalDestructuring { className = " << err.className << ", position = " << err.position << " }";
+    else if constexpr (std::is_same_v<T, ClassTypeofSpelling>)
+        stream << "ClassTypeofSpelling { className = " << err.className << ", written = " << err.written << " }";
+    else if constexpr (std::is_same_v<T, ScopedFieldPlacement>)
+        stream << "ScopedFieldPlacement { member = " << err.traitName << "." << err.field << ", className = " << err.className << " }";
+    else if constexpr (std::is_same_v<T, MetamethodMissingSelf>)
+        stream << "MetamethodMissingSelf { metamethod = " << err.metamethod << ", parameter = " << err.parameter << " }";
+    else if constexpr (std::is_same_v<T, ImpossiblePattern>)
+        stream << "ImpossiblePattern { value = " << err.value << ", className = " << err.className
+               << ", valueType = " << toString(err.valueType) << " }";
+    else if constexpr (std::is_same_v<T, LoopVariableMistake>)
+        stream << "LoopVariableMistake { " << err.message << " }";
+    else if constexpr (std::is_same_v<T, UnsharedTagComparison>)
+        stream << "UnsharedTagComparison { tag = " << err.problem.tag << ", function = " << err.problem.function << " }";
+    else if constexpr (std::is_same_v<T, SealedTraitImplemented>)
+        stream << "SealedTraitImplemented { user = " << err.user << ", trait = " << err.trait << " }";
     else if constexpr (std::is_same_v<T, UninstantiableClass>)
         stream << "UninstantiableClass { classTy = " << toString(err.classTy) << " }";
     else if constexpr (std::is_same_v<T, CheckedFunctionIncorrectArgs>)

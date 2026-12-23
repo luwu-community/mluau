@@ -378,6 +378,18 @@ struct InstantiateNominalPropConstraint
     std::vector<TypeId> typeArguments;
     std::vector<TypePackId> typePackParams;
     std::vector<TypePackId> typePackArguments;
+
+    // Luwu Traits (rfcs/classes/traits.md): set by a qualified read (`obj:Trait:name()`) of a function generic over `Self`
+    // when its receiver isn't solved yet, like a class another module exports. The class of the receiver joins
+    // `typeArguments` for `Self` once it is known. `templateType` is the trait.
+    struct SelfReceiver
+    {
+        TypeId receiver;
+        std::string function;
+        // whether `function` is one of the trait's scoped functions
+        bool scoped = false;
+    };
+    std::optional<SelfReceiver> selfReceiver = std::nullopt;
 };
 
 struct PushTypeConstraint
@@ -387,6 +399,14 @@ struct PushTypeConstraint
     NotNull<DenseHashMap<const AstExpr*, TypeId>> astTypes;
     NotNull<DenseHashMap<const AstExpr*, TypeId>> astExpectedTypes;
     NotNull<const AstExpr> expr;
+};
+
+// Luwu Enums (rfcs/nested-declarations.md): resultType is the type of a field or parameter whose default has the type
+// defaultType. A variant gives its enum: `status = Status.NotStarted` can hold every Status.
+struct DefaultValueConstraint
+{
+    TypeId resultType;
+    TypeId defaultType;
 };
 
 using ConstraintV = Variant<
@@ -412,7 +432,8 @@ using ConstraintV = Variant<
     PushFunctionTypeConstraint,
     PushTypeConstraint,
     TypeInstantiationConstraint,
-    InstantiateNominalPropConstraint>;
+    InstantiateNominalPropConstraint,
+    DefaultValueConstraint>;
 
 struct Constraint
 {

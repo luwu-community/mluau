@@ -35,6 +35,7 @@ struct Scope
 {
     explicit Scope(TypePackId returnType);                    // root scope
     explicit Scope(const ScopePtr& parent, int subLevel = 0); // child scope.  Parent must not be nullptr.
+    ~Scope();
 
     ScopePtr parent; // null for the root
 
@@ -63,6 +64,23 @@ struct Scope
     // classes declared in this scope's classes (`Player.Gold`), which only resolve inside their class. Kept for the error
     // that names them.
     std::unordered_set<Name> privateMemberTypes;
+
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a class, trait or type declared in the body this scope is for,
+    // which code in the body names without its path
+    struct NestedDeclaration
+    {
+        Name qualifiedName;
+        // takes only the declaration's generics, since the enclosing class's are in scope
+        TypeFun type;
+        // a member type has none
+        std::optional<Binding> value;
+    };
+    std::unordered_map<Name, NestedDeclaration> nestedDeclarations;
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): the scope of the body this scope's class is nested in, which
+    // isn't its parent (ConstraintGenerator::prototypeNestedClasses)
+    const Scope* enclosingBody = nullptr;
+    // The declaration `name` means in this scope's body, from the body or the closest one around it, or nullptr
+    const NestedDeclaration* lookupNested(const Name& name) const;
 
     DenseHashSet<Name> builtinTypeNames{""};
     void addBuiltinTypeBinding(const Name& name, const TypeFun& tyFun);
@@ -101,12 +119,12 @@ struct Scope
     // types here.
     DenseHashMap<const Def*, TypeId> rvalueRefinements{nullptr};
 
-    // Luwu: what tests on properties (`not h.enc`) have refined so far, so that a test contradicting an earlier one can
-    // be told apart from a union running out of members (ConstraintGenerator::refineUnlessContradicted).
-    // `propertyTests` holds, for each def a test refined, the last test on each property path below it on the way to
-    // this scope (`enc` for `h`, the empty path for `h.enc` itself). Each test links to the test before it, so a scope
-    // shares the earlier tests instead of copying them. `propertyRefinementBases` holds the type each def had before
-    // the first of those tests refined it.
+    // Luwu: what tests on properties (`not h.enc`) have refined so far. ConstraintGenerator::refineUnlessContradicted
+    // reads it to tell a test that contradicts an earlier one apart from a union running out of members.
+    // `propertyTests` holds, for each def a test in this scope refined, the last test on each property path below it
+    // (`enc` for `h`, the empty path for `h.enc` itself). A path this scope didn't test is found in a parent
+    // (lookupPropertyTest). Each test links to the test before it: no scope copies the earlier tests.
+    // `propertyRefinementBases` holds the type each def had before the first of those tests refined it.
     struct PropertyTest
     {
         TypeId discriminant;
@@ -117,7 +135,7 @@ struct Scope
     using PropertyTests = std::unordered_map<std::string, std::shared_ptr<const PropertyTest>>;
     DenseHashMap<const Def*, PropertyTests> propertyTests{nullptr};
     DenseHashMap<const Def*, TypeId> propertyRefinementBases{nullptr};
-    const PropertyTests* lookupPropertyTests(DefId def) const;
+    std::shared_ptr<const PropertyTest> lookupPropertyTest(DefId def, const std::string& path) const;
     std::optional<TypeId> lookupPropertyRefinementBase(DefId def) const;
 
     void inheritAssignments(const ScopePtr& childScope);
@@ -172,8 +190,9 @@ TypeId traitObjectType(const std::optional<TypeFun>& found);
 // Luwu Traits (rfcs/classes/traits.md): the name an `implements` or `needs` entry ends with, `Trait` in `Trait`, `mod.Trait`
 // and `a.b.Trait`; nullopt for any other expression
 std::optional<AstName> traitRefName(const AstClassTraitRef& ref);
-// Luwu Traits (rfcs/classes/traits.md): the module an entry `mod.Trait` reads, when `mod` is a name
-std::optional<AstName> traitRefPrefix(const AstClassTraitRef& ref);
+// Luwu Traits (rfcs/classes/traits.md): the path before an entry's last name, `mod` in `mod.Trait` and
+// `Status.Markers` in `Status.Markers.Complete`
+std::optional<std::string> traitRefPrefix(const AstClassTraitRef& ref);
 // Luwu Traits (rfcs/classes/traits.md): the types the trait arguments of `ref` (an entry naming `traitFun`) are checked
 // against: the type of each parameter's field. An argument past the trait's parameters has none. Neither has any argument
 // of a generic trait, whose field types mention its generics.

@@ -2,10 +2,12 @@
 #include "Luau/BytecodeBuilder.h"
 
 #include "Luau/BytecodeUtils.h"
+#include "Luau/SmallVector.h"
 #include "Luau/StringHash.h"
 #include "Luau/StringUtils.h"
 
 #include <algorithm>
+#include <array>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,11 +27,6 @@ namespace Luau
 
 static_assert(LWBC_VERSION_TARGET >= LWBC_VERSION_MIN && LWBC_VERSION_TARGET <= LWBC_VERSION_MAX, "Invalid bytecode version setup");
 static_assert(LWBC_VERSION_WIP > LWBC_VERSION_MAX && LWBC_VERSION_WIP < LWBC_MAGIC, "Invalid bytecode version setup");
-
-static const uint32_t kMaxConstantCount = 1 << 23;
-static const uint32_t kMaxClosureCount = 1 << 15;
-
-static const int kMaxJumpDistance = 1 << 23;
 
 static int log2(int v)
 {
@@ -386,13 +383,14 @@ int32_t BytecodeBuilder::addConstantIntegerHeap(StringRef value, uint8_t mode)
     return addConstant(k, c);
 }
 
-int32_t BytecodeBuilder::addConstantSymbol(StringRef name)
+int32_t BytecodeBuilder::addConstantTag(StringRef name, StringRef field, uint32_t declaration)
 {
-    Constant c = {Constant::Type_Symbol};
-    c.valueString = addStringTableEntry(name);
+    Constant c = {Constant::Type_Tag};
+    c.valueTag.name = addStringTableEntry(name);
+    c.valueTag.field = field.data ? addStringTableEntry(field) : 0;
 
-    ConstantKey k = {Constant::Type_Symbol};
-    k.value = ++symbolDeclarations;
+    ConstantKey k = {Constant::Type_Tag};
+    k.value = declaration;
 
     return addConstant(k, c);
 }
@@ -490,10 +488,9 @@ int32_t BytecodeBuilder::addConstantClosure(uint32_t fid)
     return addConstant(k, c);
 }
 
-uint32_t BytecodeBuilder::addFbSlot(LuauFeedbackType t)
+uint32_t BytecodeBuilder::addCallTargetSlot(uint32_t pc)
 {
-    LUAU_ASSERT(t == LuauFeedbackType::LFT_CALLTARGET);
-    fbSlots.push_back(uint32_t(getInstructionCount()));
+    fbSlots.push_back(pc);
     return uint32_t(fbSlots.size() - 1);
 }
 
@@ -561,6 +558,33 @@ void BytecodeBuilder::emitAux(uint32_t aux)
     lines.push_back(debugLine);
 }
 
+// Luwu: removes the instruction before `pc` from the locals' live ranges. Upstream checks every local each time, which takes
+// quadratic time in a function with many inlined calls. The compiler records a local when its scope closes, so `endpc` never
+// decreases along the list and only the last locals can reach `pc`.
+template<typename T>
+static void shortenLocalRanges(std::vector<T>& locals, size_t pc)
+{
+    size_t first = locals.size();
+    while (first > 0 && locals[first - 1].endpc >= pc)
+        first--;
+
+    for (size_t i = first; i < locals.size();)
+    {
+        T& l = locals[i];
+
+        // If live range start has been removed, the local never existed
+        if (l.startpc == pc)
+        {
+            locals.erase(locals.begin() + i);
+            continue;
+        }
+
+        if (l.endpc == pc)
+            l.endpc--;
+        i++;
+    }
+}
+
 void BytecodeBuilder::undoEmit(LuauOpcode op)
 {
     LUAU_ASSERT(!insns.empty());
@@ -568,37 +592,8 @@ void BytecodeBuilder::undoEmit(LuauOpcode op)
 
     // Luwu: ported from upstream 0.738 with LuauCompileMoveElision, which undoes MOVEs after locals may have been
     // recorded around them. Adjust local ranges referencing this instruction
-    for (size_t i = 0; i < debugLocals.size();)
-    {
-        DebugLocal& l = debugLocals[i];
-
-        // If live range start has been removed, the local never existed
-        if (l.startpc == insns.size())
-        {
-            debugLocals.erase(debugLocals.begin() + i);
-            continue;
-        }
-
-        if (l.endpc == insns.size())
-            l.endpc--;
-        i++;
-    }
-
-    for (size_t i = 0; i < typedLocals.size();)
-    {
-        TypedLocal& l = typedLocals[i];
-
-        // If live range start has been removed, the local never existed
-        if (l.startpc == insns.size())
-        {
-            typedLocals.erase(typedLocals.begin() + i);
-            continue;
-        }
-
-        if (l.endpc == insns.size())
-            l.endpc--;
-        i++;
-    }
+    shortenLocalRanges(debugLocals, insns.size());
+    shortenLocalRanges(typedLocals, insns.size());
 
     // Remove the instruction
     insns.pop_back();
@@ -800,7 +795,7 @@ void BytecodeBuilder::pushDebugLocal(StringRef name, uint8_t reg, uint32_t start
     debugLocals.push_back(local);
 }
 
-void BytecodeBuilder::pushTryRange(uint32_t startpc, uint32_t endpc, uint32_t handlerpc, uint8_t target)
+void BytecodeBuilder::pushTryRange(uint32_t startpc, uint32_t endpc, uint32_t handlerpc, uint8_t target, bool needsErr)
 {
     LUAU_ASSERT(startpc < endpc && endpc <= handlerpc);
 
@@ -809,8 +804,24 @@ void BytecodeBuilder::pushTryRange(uint32_t startpc, uint32_t endpc, uint32_t ha
     range.endpc = endpc;
     range.handlerpc = handlerpc;
     range.target = target;
+    range.needsErr = needsErr;
 
     tryRanges.push_back(range);
+}
+
+void BytecodeBuilder::requireTryErr(uint8_t target)
+{
+    for (size_t i = tryRanges.size(); i > 0; --i)
+    {
+        TryRange& range = tryRanges[i - 1];
+        if (range.target == target)
+        {
+            range.needsErr = true;
+            return;
+        }
+    }
+
+    LUAU_ASSERT(!"no try range has this target");
 }
 
 void BytecodeBuilder::pushDebugUpval(StringRef name)
@@ -1096,9 +1107,10 @@ void BytecodeBuilder::writeFunction(std::string& ss, uint32_t id, uint8_t flags,
             writeClassShape(ss, classShapes[c.valueClassShape]);
             break;
 
-        case Constant::Type_Symbol:
-            writeByte(ss, LBC_CONSTANT_SYMBOL);
-            writeVarInt(ss, c.valueString);
+        case Constant::Type_Tag:
+            writeByte(ss, LBC_CONSTANT_TAG);
+            writeVarInt(ss, c.valueTag.name);
+            writeVarInt(ss, c.valueTag.field);
             break;
 
         default:
@@ -1187,6 +1199,7 @@ void BytecodeBuilder::writeFunction(std::string& ss, uint32_t id, uint8_t flags,
             writeVarInt(ss, range.endpc);
             writeVarInt(ss, range.handlerpc);
             writeByte(ss, range.target);
+            writeByte(ss, range.needsErr ? 1 : 0);
         }
     }
     else
@@ -1210,10 +1223,22 @@ void BytecodeBuilder::writeClassShape(std::string& ss, const ClassShape& cs) con
         shapeFlags |= LBC_CLASSSHAPE_TRAIT;
     if (cs.implementsTraits)
         shapeFlags |= LBC_CLASSSHAPE_IMPLEMENTS;
+    if (cs.isEnum)
+        shapeFlags |= LBC_CLASSSHAPE_ENUM;
+    if (cs.isSealed)
+        shapeFlags |= LBC_CLASSSHAPE_SEALED;
+    if (cs.isVariant)
+        shapeFlags |= LBC_CLASSSHAPE_VARIANT;
     if (!cs.expectTargets.empty())
         shapeFlags |= LBC_CLASSSHAPE_EXPECTTARGETS;
-    if (cs.isSymbol)
-        shapeFlags |= LBC_CLASSSHAPE_SYMBOL;
+    if (cs.parameterFields)
+        shapeFlags |= LBC_CLASSSHAPE_PARAMETERS;
+    if (!cs.staticPositions.empty())
+        shapeFlags |= LBC_CLASSSHAPE_STATICPOSITIONS;
+    if (cs.isTag)
+        shapeFlags |= LBC_CLASSSHAPE_TAG;
+    if (cs.isHiddenTag)
+        shapeFlags |= LBC_CLASSSHAPE_HIDDENTAG;
     writeVarInt(ss, shapeFlags);
     // Each member's name and flags byte are written together (properties first, then methods,
     // matching offset order) so the reader can fill in offsetToMember/memberFlags in one pass.
@@ -1243,6 +1268,23 @@ void BytecodeBuilder::writeClassShape(std::string& ss, const ClassShape& cs) con
         {
             writeVarInt(ss, member);
             writeByte(ss, target);
+        }
+    }
+
+    if (cs.parameterFields)
+    {
+        writeVarInt(ss, uint32_t(cs.parameterFields->size()));
+        for (uint32_t field : *cs.parameterFields)
+            writeVarInt(ss, field);
+    }
+
+    if (!cs.staticPositions.empty())
+    {
+        writeVarInt(ss, uint32_t(cs.staticPositions.size()));
+        for (const auto& [member, position] : cs.staticPositions)
+        {
+            writeVarInt(ss, member);
+            writeVarInt(ss, position);
         }
     }
 }
@@ -1657,7 +1699,7 @@ uint8_t BytecodeBuilder::getVersion()
     if (FFlag::LuwuClasses || FFlag::DebugLuwuTryExpressions || FFlag::DebugLuwuIntegers || FFlag::LuwuStringFormatFastcall)
         return LWBC_VERSION_WIP;
 
-    // Luwu Destructuring (rfcs/destructuring.md): LOP_GETPOSITIONAL is WIP bytecode too
+    // Luwu Destructuring (rfcs/destructuring.md): LOP_GETPOSITIONAL and LOP_SETPOSITIONAL are WIP bytecode too
     if (FFlag::LuwuDestructuring)
         return LWBC_VERSION_WIP;
 
@@ -1716,6 +1758,7 @@ void BytecodeBuilder::validate() const
 {
     validateInstructions();
     validateVariadic();
+    validateCaptures();
 }
 
 void BytecodeBuilder::validateInstructions() const
@@ -1745,7 +1788,6 @@ void BytecodeBuilder::validateInstructions() const
         LUAU_ASSERT(i <= insns.size());
     }
 
-    std::vector<uint8_t> openCaptures;
 
     // validate individual instructions
     for (size_t i = 0; i < insns.size();)
@@ -1793,8 +1835,6 @@ void BytecodeBuilder::validateInstructions() const
 
         case LOP_CLOSEUPVALS:
             VREG(LUAU_INSN_A(insn));
-            while (openCaptures.size() && openCaptures.back() >= LUAU_INSN_A(insn))
-                openCaptures.pop_back();
             break;
 
         case LOP_GETIMPORT:
@@ -1846,7 +1886,10 @@ void BytecodeBuilder::validateInstructions() const
             VREG(LUAU_INSN_A(insn));
             VREG(LUAU_INSN_B(insn));
             VCONST(insns[i + 1], String);
-            LUAU_ASSERT(LUAU_INSN_OP(insns[i + 2]) == LOP_CALLFB || LUAU_INSN_OP(insns[i + 2]) == LOP_CALL || LUAU_INSN_OP(insns[i + 2]) == LOP_TAILCALL);
+            LUAU_ASSERT(
+                LUAU_INSN_OP(insns[i + 2]) == LOP_CALLFB || LUAU_INSN_OP(insns[i + 2]) == LOP_CALL || LUAU_INSN_OP(insns[i + 2]) == LOP_TAILCALL ||
+                LUAU_INSN_OP(insns[i + 2]) == LOP_CMPPROTO
+            );
             break;
 
         case LOP_CALL:
@@ -2105,7 +2148,6 @@ void BytecodeBuilder::validateInstructions() const
 
             case LCT_REF:
                 VREG(LUAU_INSN_B(insn));
-                openCaptures.push_back(LUAU_INSN_B(insn));
                 break;
 
             case LCT_UPVAL:
@@ -2140,7 +2182,9 @@ void BytecodeBuilder::validateInstructions() const
             {
                 LUAU_ASSERT(
                     LUAU_INSN_B(insn) == 0 || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_FIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED ||
-                    LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD || LBC_NEWCLASSMEMBER_ISVALUEMETAMETHOD(LUAU_INSN_B(insn))
+                    LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTS ||
+                    LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTSFIELD ||
+                    LBC_NEWCLASSMEMBER_ISVALUEMETAMETHOD(LUAU_INSN_B(insn))
                 );
                 VREG(LUAU_INSN_C(insn));
                 VCONST(insns[i + 1], String);
@@ -2195,6 +2239,7 @@ void BytecodeBuilder::validateInstructions() const
             LUAU_ASSERT((insns[i + 1] & ~(0xffu | 0x80000000u)) == 0);
             break;
 
+        case LOP_GETCLOSUREUPVAL:
         case LOP_GETOBJECTMEMBER:
         case LOP_SETOBJECTMEMBER:
             VREG(LUAU_INSN_A(insn));
@@ -2202,12 +2247,13 @@ void BytecodeBuilder::validateInstructions() const
             break;
 
         case LOP_GETPOSITIONAL:
+        case LOP_SETPOSITIONAL:
             VREG(LUAU_INSN_A(insn));
             VREG(LUAU_INSN_B(insn));
             break;
 
         case LOP_NEWOBJECT:
-            LUAU_ASSERT(LUAU_INSN_C(insn) <= LBC_NEWOBJECT_SYMBOL);
+            LUAU_ASSERT(LUAU_INSN_C(insn) <= LBC_NEWOBJECT_TAG);
             // with a user __init the instruction lays out `__init`, `self` and the arguments above A;
             // the other forms use one register per argument or per field
             VREG(LUAU_INSN_A(insn) + (LUAU_INSN_C(insn) == LBC_NEWOBJECT_INIT ? 2 : 0) + insns[i + 1]);
@@ -2239,9 +2285,9 @@ void BytecodeBuilder::validateInstructions() const
             break;
 
         case LOP_WRAPRESULT:
-            // the `err` form reads where the error was raised from the three registers after A
+            // the `err` form reads the `Err` object from the register after A
             LUAU_ASSERT(LUAU_INSN_B(insn) <= LBC_WRAPRESULT_ERR);
-            VREG(LUAU_INSN_A(insn) + (LUAU_INSN_B(insn) == LBC_WRAPRESULT_ERR ? 3 : 0));
+            VREG(LUAU_INSN_A(insn) + (LUAU_INSN_B(insn) == LBC_WRAPRESULT_ERR ? 1 : 0));
             break;
 
         case LOP_RESULTGET:
@@ -2276,6 +2322,21 @@ void BytecodeBuilder::validateInstructions() const
             VREG(LUAU_INSN_B(insn));
             break;
 
+        case LOP_NEWTAG:
+        case LOP_MAKETAG:
+            VREG(LUAU_INSN_A(insn));
+            VREG(LUAU_INSN_B(insn));
+            VREG(LUAU_INSN_C(insn));
+            break;
+
+        case LOP_DECLARETAG:
+            VREG(LUAU_INSN_A(insn));
+            if (LUAU_INSN_B(insn) & LBC_DECLARETAG_DEFAULT)
+                VREG(LUAU_INSN_C(insn));
+            if (LUAU_INSN_B(insn) & LBC_DECLARETAG_NEW)
+                VCONST(insns[i + 1], Tag);
+            break;
+
         case LOP_GETTABLEBUNDLE:
         case LOP_SETTABLEBUNDLE:
             VREG(LUAU_INSN_A(insn));
@@ -2290,12 +2351,6 @@ void BytecodeBuilder::validateInstructions() const
         i += getOpLength(op);
         LUAU_ASSERT(i <= insns.size());
     }
-
-    // all CAPTURE REF instructions must have a CLOSEUPVALS instruction after them in the bytecode stream
-    // this doesn't guarantee safety as it doesn't perform basic block based analysis, but if this fails
-    // then the bytecode is definitely unsafe to run since the compiler won't generate backwards branches
-    // except for loop edges
-    LUAU_ASSERT(openCaptures.empty());
 
 #undef VREG
 #undef VREGEND
@@ -2433,12 +2488,13 @@ void BytecodeBuilder::validateVariadic() const
             // variadic sequence since they are never executed if FASTCALL does anything, so it's okay to skip their validation until CALL
             // (we can't simply start a variadic sequence here because that would trigger assertions during linked CALL validation)
         }
-        else if (op == LOP_CLOSEUPVALS || op == LOP_NAMECALL || op == LOP_GETIMPORT || op == LOP_MOVE || op == LOP_GETUPVAL || op == LOP_GETGLOBAL ||
-                 op == LOP_GETTABLEKS || op == LOP_COVERAGE)
+        else if (op == LOP_CLOSEUPVALS || op == LOP_NAMECALL || op == LOP_GETIMPORT || op == LOP_MOVE || op == LOP_GETUPVAL || op == LOP_GETCLOSUREUPVAL ||
+                 op == LOP_GETGLOBAL || op == LOP_GETTABLEKS || op == LOP_COVERAGE || op == LOP_GETQUALIFIED)
         {
             // instructions inside a variadic sequence must be neutral (can't change L->top)
             // while there are many neutral instructions like this, here we check that the instruction is one of the few
             // that we'd expect to exist in FASTCALL fallback sequences or between consecutive CALLs for encoding reasons
+            // Luwu Traits (rfcs/classes/traits.md): a qualified call looks its function up after its arguments, as NAMECALL does
         }
         else
         {
@@ -2451,6 +2507,188 @@ void BytecodeBuilder::validateVariadic() const
 
     LUAU_ASSERT(!variadicSeq);
 }
+
+void BytecodeBuilder::validateCaptures() const
+{
+    // Mark jump targets
+    std::vector<int8_t> jumpTargets(insns.size(), 0);
+
+    for (int i = 0; i < int(insns.size());)
+    {
+        LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insns[i]));
+
+        int target = getJumpTarget(insns[i], uint32_t(i));
+
+        if (target >= 0 && !isFastCall(op))
+            jumpTargets[target] = 1;
+
+        i += getOpLength(op);
+    }
+
+    struct BytecodeBlock
+    {
+        int startpc = -1;
+        int finishpc = -1;
+        std::array<bool, 256> captured;
+        bool visited = false;
+        bool inWorklist = false;
+        SmallVector<uint32_t, 4> predecessors;
+        SmallVector<uint32_t, 4> successors;
+    };
+
+    // Reconstruct bytecode basic block graph
+    std::vector<BytecodeBlock> blocks;
+    blocks.push_back(BytecodeBlock{0, -1});
+
+    int previ = 0;
+    for (int i = 0; i < int(insns.size());)
+    {
+        LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insns[i]));
+        int nexti = i + getOpLength(op);
+
+        // If instruction is a jump target, begin new block starting from it
+        if (i != 0 && jumpTargets[i] == 1)
+        {
+            blocks.back().finishpc = previ;
+            blocks.push_back(BytecodeBlock{i, -1});
+        }
+
+        int target = getJumpTarget(insns[i], uint32_t(i));
+
+        // Implicit fallthrough terminate the block and might start a new one
+        if ((target >= 0 && !isFastCall(op)) || op == LOP_RETURN)
+        {
+            blocks.back().finishpc = i;
+
+            // Start a new block if there was no explicit jump for the fallthrough
+            if (nexti < int(insns.size()) && jumpTargets[nexti] == 0)
+                blocks.push_back(BytecodeBlock{nexti, -1});
+        }
+
+        previ = i;
+        i = nexti;
+    }
+
+    if (!blocks.empty() && blocks.back().finishpc == -1)
+        blocks.back().finishpc = previ;
+
+    // Collect mapping from instruction to a block
+    std::vector<uint32_t> ownerBlockIdx(insns.size(), ~0u);
+
+    for (uint32_t blockIdx = 0; blockIdx < uint32_t(blocks.size()); blockIdx++)
+    {
+        BytecodeBlock& block = blocks[blockIdx];
+
+        for (int i = block.startpc; i <= block.finishpc; i += getOpLength(LuauOpcode(LUAU_INSN_OP(insns[i]))))
+            ownerBlockIdx[i] = blockIdx;
+    }
+
+    // Collect predecessors and successors
+    for (uint32_t blockIdx = 0; blockIdx < uint32_t(blocks.size()); blockIdx++)
+    {
+        BytecodeBlock& block = blocks[blockIdx];
+
+        // Loop variables are used after the loop to handle fallthrough
+        int i = block.startpc;
+        uint32_t insn = 0;
+        LuauOpcode op = LOP_NOP;
+
+        while (i <= block.finishpc)
+        {
+            insn = insns[i];
+            op = LuauOpcode(LUAU_INSN_OP(insn));
+
+            int target = getJumpTarget(insn, i);
+
+            if (target >= 0 && !isFastCall(op))
+            {
+                uint32_t targetIdx = ownerBlockIdx[target];
+                LUAU_ASSERT(targetIdx != ~0u);
+                block.successors.push_back(targetIdx);
+                blocks[targetIdx].predecessors.push_back(blockIdx);
+            }
+
+            i += getOpLength(op);
+        }
+
+        // Include fallthrough jump as well (excluding non-fallthrough version of LOADB)
+        if (isFallthrough(op) && !(isSkipC(op) && LUAU_INSN_C(insn) != 0) && i < int(insns.size()))
+        {
+            uint32_t targetIdx = ownerBlockIdx[i];
+            LUAU_ASSERT(targetIdx != ~0u && blockIdx != targetIdx);
+            block.successors.push_back(targetIdx);
+            blocks[targetIdx].predecessors.push_back(blockIdx);
+        }
+    }
+
+    // Walk the graph and ensure that at any reachable RETURN, we have all upvalues closed
+    std::vector<uint32_t> worklist;
+
+    worklist.push_back(0);
+    blocks[0].inWorklist = true;
+
+    while (!worklist.empty())
+    {
+        uint32_t blockIdx = worklist.back();
+        worklist.pop_back();
+
+        BytecodeBlock& block = blocks[blockIdx];
+        block.visited = true;
+        block.inWorklist = false;
+
+        std::array<bool, 256> oldCaptured = block.captured;
+
+        // Collect captured registers from each predecessor
+        for (uint32_t predIdx : block.predecessors)
+        {
+            BytecodeBlock& pred = blocks[predIdx];
+
+            for (int reg = 0; reg < int(pred.captured.size()); reg++)
+                block.captured[reg] |= pred.captured[reg];
+        }
+
+        for (int i = block.startpc; i <= block.finishpc;)
+        {
+            uint32_t insn = insns[i];
+            LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
+
+            switch (op)
+            {
+            case LOP_CLOSEUPVALS:
+                for (int reg = LUAU_INSN_A(insn); reg < int(block.captured.size()); reg++)
+                    block.captured[reg] = false;
+                break;
+            case LOP_CAPTURE:
+                if (LUAU_INSN_A(insn) == LCT_REF)
+                    block.captured[LUAU_INSN_B(insn)] = true;
+                break;
+            case LOP_RETURN:
+                for (int reg = 0; reg < int(block.captured.size()); reg++)
+                    LUAU_ASSERT(block.captured[reg] == false);
+                break;
+            default:
+                break;
+            }
+
+            i += getOpLength(op);
+        }
+
+        bool changed = oldCaptured != block.captured;
+
+        // Check all successors if something changed or if they have not been visited yet
+        for (uint32_t succIdx : block.successors)
+        {
+            BytecodeBlock& succ = blocks[succIdx];
+
+            if ((!succ.visited || changed) && !succ.inWorklist)
+            {
+                worklist.push_back(succIdx);
+                succ.inWorklist = true;
+            }
+        }
+    }
+}
+
 #endif
 
 static bool printableStringConstant(const char* str, size_t len)
@@ -2489,10 +2727,10 @@ void BytecodeBuilder::dumpConstant(std::string& result, int k, bool detailed) co
         formatAppend(result, "%.*sint", int(str.length), str.data);
         break;
     }
-    case Constant::Type_Symbol:
+    case Constant::Type_Tag:
     {
-        const StringRef& name = debugStrings[data.valueString - 1];
-        formatAppend(result, "symbol %.*s", int(name.length), name.data);
+        const StringRef& name = debugStrings[data.valueTag.name - 1];
+        formatAppend(result, "tag %.*s", int(name.length), name.data);
         break;
     }
     case Constant::Type_Vectorf:
@@ -2653,7 +2891,7 @@ void BytecodeBuilder::dumpConstant(std::string& result, int k, bool detailed) co
         formatAppend(
             result,
             "%s %.*s (props: %zu, methods: %zu)",
-            cs.isTrait ? "trait" : "class",
+            cs.isEnum ? "enum" : cs.isTrait ? "trait" : "class",
             int(str.length),
             str.data,
             cs.propertyNames.size(),
@@ -3100,7 +3338,7 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         else if (LBC_NEWCLASSMEMBER_ISTRAITCOPY(LUAU_INSN_B(insn)) || LBC_NEWCLASSMEMBER_ISQUALIFIED(LUAU_INSN_B(insn)))
         {
             const char* form = "QUALIFIED";
-            if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_TRAITCOPY)
+            if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_TRAITCOPY || LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTSTRAITCOPY)
                 form = "TRAITCOPY";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDTRAITCOPY)
                 form = "SCOPEDTRAITCOPY";
@@ -3133,8 +3371,12 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
             const char* form = "FIELD";
             if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPED)
                 form = "SCOPED";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTS)
+                form = "OBJECTS";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_SCOPEDFIELD)
                 form = "SCOPEDFIELD";
+            else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_OBJECTSFIELD)
+                form = "OBJECTSFIELD";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_VALUEMETAMETHOD)
                 form = "VALUEMETAMETHOD";
             else if (LUAU_INSN_B(insn) == LBC_NEWCLASSMEMBER_PRIVATEVALUEMETAMETHOD)
@@ -3171,10 +3413,10 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         else if (LUAU_INSN_C(insn) & 1)
             form = " SELF";
 
-        // Luwu Symbols (rfcs/symbols.md): a symbol class's check is marked SYMBOL
-        const char* symbol = (LUAU_INSN_C(insn) & LBC_SELFCLASS_SYMBOL) ? " SYMBOL" : "";
+        // Luwu Tags (rfcs/tags.md): a tag class's check is marked TAG
+        const char* tag = (LUAU_INSN_C(insn) & LBC_SELFCLASS_TAG) ? " TAG" : "";
 
-        formatAppend(result, "]%s%s\n", form, symbol);
+        formatAppend(result, "]%s%s\n", form, tag);
         break;
     }
 
@@ -3200,6 +3442,10 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         );
         break;
 
+    case LOP_GETCLOSUREUPVAL:
+        formatAppend(result, "GETCLOSUREUPVAL R%d R%d %d\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), LUAU_INSN_C(insn));
+        break;
+
     case LOP_GETOBJECTMEMBER:
         formatAppend(result, "GETOBJECTMEMBER R%d R%d %d\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), *code++);
         break;
@@ -3212,10 +3458,14 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
         formatAppend(result, "GETPOSITIONAL R%d R%d %d [%d]\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), LUAU_INSN_C(insn), LUAU_INSN_C(insn) + 1);
         break;
 
+    case LOP_SETPOSITIONAL:
+        formatAppend(result, "SETPOSITIONAL R%d R%d %d [%d]\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), LUAU_INSN_C(insn), LUAU_INSN_C(insn) + 1);
+        break;
+
     case LOP_NEWOBJECT:
     {
-        static const char* const kForms[] = {"", " INIT", " FIELDS", " ALLOC", " APPLY", " SYMBOL"};
-        LUAU_ASSERT(LUAU_INSN_C(insn) <= LBC_NEWOBJECT_SYMBOL);
+        static const char* const kForms[] = {"", " INIT", " FIELDS", " ALLOC", " APPLY", " TAG"};
+        LUAU_ASSERT(LUAU_INSN_C(insn) <= LBC_NEWOBJECT_TAG);
         formatAppend(result, "NEWOBJECT R%d R%d %d%s\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), *code++, kForms[LUAU_INSN_C(insn)]);
         break;
     }
@@ -3279,6 +3529,28 @@ void BytecodeBuilder::dumpInstruction(const uint32_t* code, std::string& result,
 
     case LOP_POP:
         formatAppend(result, "POP R%d R%d\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn));
+        break;
+
+    case LOP_NEWTAG:
+        formatAppend(result, "NEWTAG R%d R%d R%d\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), LUAU_INSN_C(insn));
+        break;
+
+    case LOP_MAKETAG:
+        formatAppend(result, "MAKETAG R%d R%d R%d\n", LUAU_INSN_A(insn), LUAU_INSN_B(insn), LUAU_INSN_C(insn));
+        break;
+
+    case LOP_DECLARETAG:
+        formatAppend(result, "DECLARETAG R%d", LUAU_INSN_A(insn));
+        if (LUAU_INSN_B(insn) & LBC_DECLARETAG_NEW)
+        {
+            formatAppend(result, " K%d [", *code);
+            dumpConstant(result, *code, false);
+            result.append("]");
+        }
+        if (LUAU_INSN_B(insn) & LBC_DECLARETAG_DEFAULT)
+            formatAppend(result, " DEFAULT R%d", LUAU_INSN_C(insn));
+        result.append("\n");
+        code++;
         break;
 
     default:
@@ -3419,7 +3691,15 @@ std::string BytecodeBuilder::dumpCurrentFunction(std::vector<int>& dumpinstoffs)
     if (dumpFlags & Dump_Code)
     {
         for (const TryRange& range : tryRanges)
-            formatAppend(result, "try: pc %d to %d, handler pc %d, R%d\n", range.startpc, range.endpc - 1, range.handlerpc, range.target);
+            formatAppend(
+                result,
+                "try: pc %d to %d, handler pc %d, R%d%s\n",
+                range.startpc,
+                range.endpc - 1,
+                range.handlerpc,
+                range.target,
+                range.needsErr ? ", needs Err" : ""
+            );
     }
 
     if (dumpFlags & Dump_Constants)

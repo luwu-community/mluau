@@ -25,7 +25,14 @@ pub struct luwu_CompileOptions {
     pub vectorPrecision: c_int,
     /// The language the source is written in, one of the `LUA_LANGUAGE_*` constants
     pub language: c_int,
+    /// Called with the work spent so far; a nonzero result stops the compile
+    pub budget: Option<luwu_CompileBudgetCallback>,
+    pub budgetContext: *mut c_void,
 }
+
+/// Luwu: the budget callback of `luwu_CompileOptions` (luwu_CompileBudgetCallback in luacode.h). It's `extern "C"`,
+/// not `"C-unwind"`: a panic in it aborts instead of unwinding through the compiler.
+pub type luwu_CompileBudgetCallback = unsafe extern "C" fn(context: *mut c_void, work: u64) -> c_int;
 
 // Luwu: values of luwu_CompileOptions::language (lua_Language in luacode.h)
 pub const LUA_LANGUAGE_LUWU: c_int = 0;
@@ -51,6 +58,8 @@ impl Default for luwu_CompileOptions {
             vectorPrecision: 0,
             // Luau, as mlua compiles it: Luwu syntax is opt-in. luwu_compile's own default is Luwu.
             language: LUA_LANGUAGE_LUAU,
+            budget: None,
+            budgetContext: ptr::null_mut(),
         }
     }
 }

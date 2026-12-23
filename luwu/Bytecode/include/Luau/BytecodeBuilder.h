@@ -5,10 +5,23 @@
 #include "Luau/DenseHash.h"
 #include "Luau/StringUtils.h"
 
+#include <optional>
 #include <string>
 
 namespace Luau
 {
+
+static const uint32_t kMaxRegisterCount = 255;
+static const uint32_t kMaxUpvalueCount = 200;
+static const uint32_t kMaxLocalCount = 200;
+static const uint32_t kMaxInstructionCount = 1'000'000'000;
+
+static const uint8_t kInvalidReg = 255;
+
+static const uint32_t kMaxConstantCount = 1 << 23;
+static const uint32_t kMaxClosureCount = 1 << 15;
+
+static const int kMaxJumpDistance = 1 << 23;
 
 class BytecodeEncoder
 {
@@ -55,22 +68,33 @@ public:
         std::vector<int32_t> methodNames;
         // Parallel to propertyNames/methodNames; LBC_CLASSMEMBER_* bits (see Luau/Bytecode.h) for
         // each member, in the same order (properties first, then methods).
-        std::vector<uint16_t> propertyFlags;
-        std::vector<uint16_t> methodFlags;
+        std::vector<uint32_t> propertyFlags;
+        std::vector<uint32_t> methodFlags;
         // Parallel to propertyNames: for a member flagged LBC_CLASSMEMBER_CONSTDEFAULT, the proto
         // constant index of its default value; -1 for every other member.
         std::vector<int32_t> propertyDefaults;
         // Luwu Traits (rfcs/classes/traits.md): the shape is a trait's (LBC_CLASSSHAPE_TRAIT), or a class's with an
         // `implements` list (LBC_CLASSSHAPE_IMPLEMENTS)
         bool isTrait = false;
-        bool isSymbol = false; // Luwu Symbols (rfcs/symbols.md): LBC_CLASSSHAPE_SYMBOL
+        bool isTag = false; // Luwu Tags (rfcs/tags.md): LBC_CLASSSHAPE_TAG
+        bool isHiddenTag = false; // LBC_CLASSSHAPE_HIDDENTAG
         bool implementsTraits = false;
+        // Luwu Enums (rfcs/nested-declarations.md): LBC_CLASSSHAPE_ENUM, LBC_CLASSSHAPE_SEALED and LBC_CLASSSHAPE_VARIANT
+        bool isEnum = false;
+        bool isSealed = false;
+        bool isVariant = false;
         // Luwu Traits (rfcs/classes/traits.md): the trait's expected members that name who may provide them
         // (LBC_CLASSSHAPE_EXPECTTARGETS), as a member index (properties, then methods) and a LuauClassExpectTarget
         std::vector<std::pair<uint32_t, uint8_t>> expectTargets;
         // Luwu Destructuring (rfcs/destructuring.md): parallel to propertyNames: for a member flagged
         // LBC_CLASSMEMBER_POSITIONAL, its position among the primary constructor's parameters; -1 for every other member.
         std::vector<int32_t> propertyPositions;
+        // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): a class with a primary
+        // constructor (LBC_CLASSSHAPE_PARAMETERS) lists the property index of the field each parameter fills
+        std::optional<std::vector<uint32_t>> parameterFields;
+        // Luwu Positional Fields (rfcs/classes/positional-fields-pattern-matching-destructuring.md): the members in static
+        // slots with positions (LBC_CLASSSHAPE_STATICPOSITIONS), as a member index and position - 1
+        std::vector<std::pair<uint32_t, uint32_t>> staticPositions;
     };
 
     BytecodeBuilder(BytecodeEncoder* encoder = 0);
@@ -86,9 +110,9 @@ public:
     int32_t addConstantNumber(double value);
     int32_t addConstantInteger(int64_t value, uint8_t mode = 0);
     int32_t addConstantIntegerHeap(StringRef value, uint8_t mode = 0);
-    // Luwu Symbols (rfcs/symbols.md): a bodyless symbol's declaration, which the loader registers. Its value is the symbol.
-    // Every call adds a new constant.
-    int32_t addConstantSymbol(StringRef name);
+    // Luwu Tags (rfcs/tags.md): a tag without a class. It holds the field `field` when that has a name. `declaration` tells
+    // the function's tag statements apart: the constants of one statement are one constant.
+    int32_t addConstantTag(StringRef name, StringRef field, uint32_t declaration);
     int32_t addConstantVectorf(float x, float y, float z, float w);
     int32_t addConstantVectord(double x, double y, double z, double w);
     int32_t addConstantString(StringRef value);
@@ -96,7 +120,7 @@ public:
     int32_t addConstantTable(const TableShape& shape);
     int32_t addConstantClosure(uint32_t fid);
 
-    uint32_t addFbSlot(LuauFeedbackType t);
+    uint32_t addCallTargetSlot(uint32_t pc);
 
     int16_t addChildFunction(uint32_t fid);
     int32_t addClassShape(ClassShape shape);
@@ -137,7 +161,9 @@ public:
     void pushDebugUpval(StringRef name);
 
     // Luwu try expressions: an error raised while running [startpc, endpc) resumes at handlerpc, with the error in target
-    void pushTryRange(uint32_t startpc, uint32_t endpc, uint32_t handlerpc, uint8_t target);
+    void pushTryRange(uint32_t startpc, uint32_t endpc, uint32_t handlerpc, uint8_t target, bool needsErr);
+    // Luwu try expressions: makes the last range pushed for `target` give its handler the `Err` object
+    void requireTryErr(uint8_t target);
 
     size_t getInstructionCount() const;
     size_t getTotalInstructionCount() const;
@@ -234,7 +260,7 @@ protected:
             Type_Closure,
             Type_ClassShape,
             Type_IntegerHeap,
-            Type_Symbol,
+            Type_Tag,
         };
 
         Type type;
@@ -251,6 +277,11 @@ protected:
             uint32_t valueTable;      // index into tableShapes[]
             uint32_t valueClosure;    // index of function in global list
             uint32_t valueClassShape; // index into classShapes[]
+            struct
+            {
+                uint32_t name;  // index into string table
+                uint32_t field; // index into string table, or 0
+            } valueTag;
         };
     };
 
@@ -309,6 +340,7 @@ protected:
         uint32_t endpc;
         uint32_t handlerpc;
         uint8_t target;
+        bool needsErr;
     };
 
     struct TypedLocal
@@ -365,7 +397,6 @@ protected:
 
     std::vector<TableShape> tableShapes;
     std::vector<ClassShape> classShapes;
-    uint32_t symbolDeclarations = 0; // Luwu Symbols (rfcs/symbols.md): keeps each declaration's constant separate
 
     std::vector<uint32_t> fbSlots;
 
@@ -424,6 +455,7 @@ protected:
     void validate() const;
     void validateInstructions() const;
     void validateVariadic() const;
+    void validateCaptures() const;
     virtual void validateConst(int32_t cid) const;
     virtual void validateConst(int32_t cid, Constant::Type constType) const;
     virtual uint8_t validateProto(int32_t pid) const;

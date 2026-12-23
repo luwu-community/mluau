@@ -17,6 +17,8 @@
 
 LUAU_FASTFLAG(DebugLuwuLiteralTypes)
 
+LUAU_FASTFLAG(DebugLuwuTags)
+
 namespace Luau
 {
 
@@ -119,9 +121,10 @@ std::optional<BinaryOperatorFunction> findBinaryOperatorFunction(
     if (std::optional<TypeId> fn = findMetatableEntry(builtinTypes, errors, lhsTy, metamethod, lhsLocation))
         return BinaryOperatorFunction{*fn, false};
 
-    // Luwu Classes (rfcs/classes): the VM calls `rhs:__rmul(lhs)` for an object on the right
+    // Luwu Classes (rfcs/classes): the VM calls `rhs:__rmul(lhs)` for an object on the right. Luwu Traits
+    // (rfcs/classes/traits.md): and for a class or trait value with its own reflected operator.
     bool rhsIsObject = isObjectType(rhsTy);
-    std::optional<std::string> reflected = rhsIsObject ? reflectedOperatorName(metamethod) : std::nullopt;
+    std::optional<std::string> reflected = isLuwuNominalValue(rhsTy) ? reflectedOperatorName(metamethod) : std::nullopt;
     if (reflected)
     {
         if (std::optional<TypeId> fn = findMetatableEntry(builtinTypes, errors, rhsTy, *reflected, rhsLocation))
@@ -1354,24 +1357,56 @@ bool isInsideClassDeclaration(const ExternType* cls, const ModuleName& moduleNam
     return true;
 }
 
-static const char* luwuNominalKindOfExternType(const ExternType* etv)
+bool canReadPrivateMember(const ExternType* cls, const Property& prop, const ModuleName& moduleName, const Location& location)
 {
-    // The roots `object`, `class` and `trait` have no root of their own.
-    const ExternType* rootEtv = etv->root ? get<ExternType>(follow(*etv->root)) : etv;
-    if (!rootEtv)
-        return nullptr;
+    if (isInsideClassDeclaration(cls, moduleName, location))
+        return true;
 
-    if (rootEtv->name == "object")
-        return "object";
-    if (rootEtv->name == "class")
-        return "class";
-    if (rootEtv->name == "trait")
-        return "trait";
+    if (!prop.location || !cls->definitionLocation || cls->definitionModuleName != moduleName || !cls->definitionLocation->encloses(location))
+        return false;
 
-    return nullptr;
+    for (const Location& nested : cls->nestedDefinitionLocations)
+    {
+        if (nested.encloses(*prop.location))
+            return true;
+    }
+
+    return false;
 }
 
-const char* luwuNominalKind(TypeId ty)
+// The roots, `object`, `tag`, `class`, `trait` and `vector`, have no root of their own
+static std::optional<LuwuNominalKind> luwuNominalKindOfExternType(const ExternType* etv)
+{
+    const ExternType* rootEtv = etv->root ? get<ExternType>(follow(*etv->root)) : etv;
+    if (!rootEtv)
+        return std::nullopt;
+
+    static const std::pair<const char*, LuwuNominalKind> kRoots[] = {
+        {"object", LuwuNominalKind::Object},
+        {"tag", LuwuNominalKind::Tag},
+        {"class", LuwuNominalKind::Class},
+        {"trait", LuwuNominalKind::Trait},
+        {"vector", LuwuNominalKind::Vector},
+    };
+    for (const auto& [name, kind] : kRoots)
+    {
+        if (rootEtv->name != name)
+            continue;
+
+        // Luwu Tags (rfcs/tags.md): a declaration's value links to the type of what it makes with `Obj`
+        bool makesTags = kind == LuwuNominalKind::Tag && etv->relation && etv->relation->get_if<Obj>();
+        return makesTags ? LuwuNominalKind::TagConstructor : kind;
+    }
+    return std::nullopt;
+}
+
+bool isLuwuNominalValue(TypeId ty)
+{
+    const ExternType* etv = get<ExternType>(follow(ty));
+    return etv && luwuNominalKindOfExternType(etv);
+}
+
+std::optional<LuwuNominalKind> luwuNominalKindOf(TypeId ty)
 {
     ty = follow(ty);
 
@@ -1380,16 +1415,16 @@ const char* luwuNominalKind(TypeId ty)
 
     const UnionType* utv = get<UnionType>(ty);
     if (!utv)
-        return nullptr;
+        return std::nullopt;
 
     // UnionTypeIterator follows and flattens nested unions, and stops on cycles.
-    const char* kind = nullptr;
+    std::optional<LuwuNominalKind> kind;
     for (TypeId option : utv)
     {
         const ExternType* etv = get<ExternType>(option);
-        const char* optionKind = etv ? luwuNominalKindOfExternType(etv) : nullptr;
-        if (!optionKind || (kind && std::string_view(kind) != optionKind))
-            return nullptr;
+        std::optional<LuwuNominalKind> optionKind = etv ? luwuNominalKindOfExternType(etv) : std::nullopt;
+        if (!optionKind || (kind && *kind != *optionKind))
+            return std::nullopt;
 
         kind = optionKind;
     }
@@ -1397,33 +1432,97 @@ const char* luwuNominalKind(TypeId ty)
     return kind;
 }
 
+const char* luwuNominalKindName(LuwuNominalKind kind)
+{
+    switch (kind)
+    {
+    case LuwuNominalKind::Object:
+        return "object";
+    case LuwuNominalKind::Tag:
+    case LuwuNominalKind::TagConstructor:
+        return "tag";
+    case LuwuNominalKind::Class:
+        return "class";
+    case LuwuNominalKind::Trait:
+        return "trait";
+    case LuwuNominalKind::Vector:
+        return "vector";
+    }
+    LUAU_UNREACHABLE();
+}
+
+bool isMadeByClass(LuwuNominalKind kind)
+{
+    return kind == LuwuNominalKind::Object || kind == LuwuNominalKind::Tag;
+}
+
+bool isMadeByClass(TypeId ty)
+{
+    std::optional<LuwuNominalKind> kind = luwuNominalKindOf(ty);
+    return kind && isMadeByClass(*kind);
+}
+
+bool isMadeByClassRoot(NotNull<BuiltinTypes> builtinTypes, TypeId root)
+{
+    return root == builtinTypes->objectType || root == builtinTypes->tagType;
+}
+
+TypeId anyMadeByClassType(NotNull<BuiltinTypes> builtinTypes, NotNull<TypeArena> arena)
+{
+    if (!FFlag::DebugLuwuTags)
+        return builtinTypes->objectType;
+
+    return arena->addType(UnionType{{builtinTypes->objectType, builtinTypes->tagType}});
+}
+
+std::optional<LuwuNominalKind> luwuNominalKindOfMade(TypeId declaration)
+{
+    const ExternType* etv = get<ExternType>(follow(declaration));
+    const Obj* made = etv && etv->relation ? etv->relation->get_if<Obj>() : nullptr;
+    return made ? luwuNominalKindOf(made->ty) : std::nullopt;
+}
+
 std::string describeLuwuNominalValue(TypeId ty)
 {
     ty = follow(ty);
     const ExternType* etv = get<ExternType>(ty);
-    const char* kind = etv ? luwuNominalKindOfExternType(etv) : nullptr;
+    std::optional<LuwuNominalKind> kind = etv ? luwuNominalKindOfExternType(etv) : std::nullopt;
     if (!kind)
         return "'" + toString(ty) + "'";
 
-    if (std::string_view(kind) != "object")
-        return std::string(kind) + " '" + etv->name + "'";
+    if (*kind == LuwuNominalKind::Vector)
+        return "a vector";
+
+    // toString keeps a generic class's type arguments (`Box<number>`, `Some<number>`)
+    if (*kind == LuwuNominalKind::Tag)
+        return "tag '" + toString(ty) + "'";
+
+    if (*kind != LuwuNominalKind::Object)
+        return std::string(luwuNominalKindName(*kind)) + " '" + etv->name + "'";
 
     // An object's type points at its declaration (a class or a trait) through a `Klass` relation.
     std::optional<TypeId> declaration = declaringValueOf(ty);
-    const char* declarationKind = declaration ? luwuNominalKind(*declaration) : nullptr;
-    if (declarationKind && std::string_view(declarationKind) == "trait")
+    std::optional<LuwuNominalKind> declarationKind = declaration ? luwuNominalKindOf(*declaration) : std::nullopt;
+    if (declarationKind == LuwuNominalKind::Trait)
         return "an object implementing '" + etv->name + "'";
 
-    // toString keeps a generic class's type arguments (`Box<number>`)
     return "an object of class '" + toString(ty) + "'";
 }
 
-std::string luwuNominalCheckSuggestion(const std::string& declarationName, bool isTrait)
+std::string nominalPath(const ExternType& etv)
 {
-    if (isTrait)
-        return "to check whether a value implements '" + declarationName + "', use 'class.implements(value, " + declarationName + ")'";
+    return etv.path.empty() ? etv.name : etv.path;
+}
 
-    return "to check whether a value is an object of class '" + declarationName + "', use 'class.isinstance(value, " + declarationName + ")'";
+std::string luwuNominalCheckSuggestion(const ExternType& declaration, bool isTrait)
+{
+    const std::string path = nominalPath(declaration);
+    if (isTrait)
+        return "to check whether a value implements '" + declaration.name + "', use 'class.implements(value, " + path + ")'";
+
+    bool isTag = luwuNominalKindOfExternType(&declaration) == LuwuNominalKind::Tag;
+    const std::string made = isTag ? "a tag made by" : "an object of class";
+    return "to check whether a value is " + made + " '" + declaration.name + "', use 'class.isinstance(value, " + path + ")'";
 }
 
 void applyDeprecatedAttribute(Property& prop, const AstArray<AstAttr*>& attributes)
@@ -1478,6 +1577,34 @@ ExternType* declaringValueOf(ExternType* objectType)
     return klass ? getMutable<ExternType>(follow(klass->ty)) : nullptr;
 }
 
+TypeId typeOfDefaultValue(NotNull<TypeArena> arena, NotNull<BuiltinTypes> builtinTypes, TypeId defaultType)
+{
+    defaultType = follow(defaultType);
+
+    const ExternType* object = get<ExternType>(defaultType);
+    if (object && object->isVariant && !object->implementedTraits.empty())
+        return follow(object->implementedTraits.front());
+
+    const UnionType* options = get<UnionType>(defaultType);
+    if (!options)
+        return defaultType;
+
+    bool hasVariant = false;
+    for (TypeId option : options)
+    {
+        const ExternType* variant = get<ExternType>(follow(option));
+        hasVariant = hasVariant || (variant && variant->isVariant);
+    }
+
+    if (!hasVariant)
+        return defaultType;
+
+    TypeId result = builtinTypes->neverType;
+    for (TypeId option : options)
+        result = simplifyUnion(builtinTypes, arena, result, typeOfDefaultValue(arena, builtinTypes, option)).result;
+    return result;
+}
+
 std::optional<TypeId> classValueOfObjectType(NotNull<BuiltinTypes> builtinTypes, TypeId objectType)
 {
     objectType = follow(objectType);
@@ -1488,7 +1615,7 @@ std::optional<TypeId> classValueOfObjectType(NotNull<BuiltinTypes> builtinTypes,
 
     // `object` is the top of the object lattice, so the class that produced such a value could be
     // any class at all -- which is exactly `class`, the top of the class lattice.
-    if (objectType == builtinTypes->objectType)
+    if (objectType == builtinTypes->objectType || objectType == builtinTypes->tagType)
         return builtinTypes->classType;
 
     const ExternType* obj = get<ExternType>(objectType);
@@ -1497,7 +1624,7 @@ std::optional<TypeId> classValueOfObjectType(NotNull<BuiltinTypes> builtinTypes,
     if (obj && obj->traitInfo && obj->traitInfo->implementorClass)
         return *obj->traitInfo->implementorClass;
 
-    const Klass* klass = obj && obj->root == builtinTypes->objectType ? klassOf(obj) : nullptr;
+    const Klass* klass = obj && obj->root && isMadeByClassRoot(builtinTypes, *obj->root) ? klassOf(obj) : nullptr;
     return klass ? std::optional<TypeId>{klass->ty} : std::nullopt;
 }
 
@@ -1508,8 +1635,10 @@ std::optional<TypeId> classValueCallType(NotNull<BuiltinTypes> builtinTypes, Typ
 
 std::optional<TypeId> classValueCallType(NotNull<BuiltinTypes> builtinTypes, const ExternType* etv)
 {
+    // Luwu Tags (rfcs/tags.md): or the constructor of a tag
     bool isClassOrTraitValue = etv && (etv->root == builtinTypes->classType || etv->root == builtinTypes->traitType);
-    if (!isClassOrTraitValue || !etv->metatable)
+    bool isDeclarationValue = isClassOrTraitValue || (etv && nominalValueKind(*etv));
+    if (!isDeclarationValue || !etv->metatable)
         return std::nullopt;
 
     const TableType* metatable = get<TableType>(follow(*etv->metatable));
@@ -1654,6 +1783,20 @@ std::optional<TypeId> undecidedLiteral(TypeId ty)
         return std::nullopt;
 
     return ft->lowerBound;
+}
+
+TypeId positionalObjectType(TypeId ty)
+{
+    ty = follow(ty);
+    const IntersectionType* intersection = get<IntersectionType>(ty);
+    if (!intersection)
+        return ty;
+
+    for (TypeId part : intersection->parts)
+        if (getClassFieldUserData(part))
+            return follow(part);
+
+    return ty;
 }
 
 } // namespace Luau

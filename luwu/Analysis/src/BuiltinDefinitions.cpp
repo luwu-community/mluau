@@ -41,6 +41,7 @@ LUAU_FASTFLAG(DebugLuwuRuntimeTypesLibrary)
 LUAU_FASTFLAG(DebugLuwuUnicodeText)
 LUAU_FASTFLAG(LuauAllowGlobalDeclarationToBeCalledClass)
 LUAU_FASTFLAG(DebugLuwuBufferBatched)
+LUAU_FASTFLAG(DebugLuwuTags)
 
 namespace Luau
 {
@@ -166,6 +167,26 @@ struct MagicGmatch final : MagicFunction
         WithPredicate<TypePackId>
     ) override;
     bool infer(const MagicFunctionCallContext& context) override;
+};
+
+// Luwu: `table.sort` reads the element type of its table and never decides it. Upstream solves `<V>({V}, ...)` like any
+// generic. A comparator's unannotated parameters are then `unknown`. A `table.sort(t)` solved before the writes to
+// `local t = {}` also leaves `t` with an unknown element type. Later uses of the elements decide that type instead.
+struct MagicSort final : MagicFunction
+{
+    std::optional<WithPredicate<TypePackId>>
+    handleOldSolver(struct TypeChecker&, const std::shared_ptr<struct Scope>&, const class AstExprCall&, WithPredicate<TypePackId>) override
+    {
+        return std::nullopt;
+    }
+
+    bool infer(const MagicFunctionCallContext&) override
+    {
+        return false;
+    }
+
+    std::optional<TypeId> unfilledArgument(TypePackId arguments) const override;
+    std::optional<TypeId> signatureFor(NotNull<ConstraintSolver> solver, TypePackId arguments) const override;
 };
 
 struct MagicFind final : MagicFunction
@@ -1240,6 +1261,20 @@ static void registerBuiltinModule(
     if (name == "collections")
         exported.erase("Groups");
 
+    // Luwu Nested Declarations (rfcs/nested-declarations.md): a library that's a declared trait (`Error`) exports the trait
+    // and its nested classes, `Error.NotFound`, which code names as the library's types
+    if (exported.count(name))
+    {
+        std::unordered_map<Name, TypeFun> members;
+        const std::string prefix = name + ".";
+        for (const auto& [typeName, fun] : exported)
+        {
+            if (typeName.compare(0, prefix.size(), prefix) == 0)
+                members[typeName.substr(prefix.size())] = fun;
+        }
+        exported = std::move(members);
+    }
+
     globals.globalScope->importedTypeBindings[name] = std::move(exported);
     globals.globalScope->importedModules[name] = moduleName;
     for (const auto& [symbol, binding] : library->bindings)
@@ -1305,6 +1340,41 @@ static void prepareBundleTypes(GlobalTypes& globals)
     }
 }
 
+// Luwu Tags (rfcs/tags.md): makes `declared`, a builtin class (under `object`) or extern type (under `userdata`),
+// a type of tags
+static void declareTagValues(NotNull<BuiltinTypes> builtinTypes, TypeId declared)
+{
+    ExternType* values = getMutable<ExternType>(follow(declared));
+    LUAU_ASSERT(values && (values->parent == builtinTypes->objectType || values->parent == builtinTypes->externType));
+    if (!values)
+        return;
+
+    values->parent = builtinTypes->tagType;
+    values->root = builtinTypes->tagType;
+}
+
+// Luwu Tags (rfcs/tags.md): the instantiations the definitions made of `templates` before their classes became tag
+// classes, like the `Some<T>` in `Option<T>`
+struct EarlyTagInstantiations : TypeOnceVisitor
+{
+    NotNull<BuiltinTypes> builtinTypes;
+    DenseHashSet<TypeId> templates{nullptr};
+
+    explicit EarlyTagInstantiations(NotNull<BuiltinTypes> builtinTypes)
+        : TypeOnceVisitor("EarlyTagInstantiations", /* skipBoundTypes */ true)
+        , builtinTypes(builtinTypes)
+    {
+    }
+
+    bool visit(TypeId ty, const ExternType& etv) override
+    {
+        bool instantiatesTemplate = etv.genericTemplate && templates.contains(follow(*etv.genericTemplate));
+        if (instantiatesTemplate && etv.parent == builtinTypes->objectType)
+            declareTagValues(builtinTypes, ty);
+        return true;
+    }
+};
+
 void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeCheckForAutocomplete)
 {
     LUAU_ASSERT(!globals.globalTypes.types.isFrozen());
@@ -1328,6 +1398,30 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
         typeCheckForAutocomplete
     );
     LUAU_ASSERT(loadResult.success);
+
+    // Luwu Tags (rfcs/tags.md): `Some` and `Ok` are tag classes (maketagclass in lresultlib.cpp). Their values
+    // are tags before anything instantiates the generic classes.
+    if (FFlag::DebugLuwuTags && resultLibraryEnabled())
+    {
+        EarlyTagInstantiations instantiations{builtinTypes};
+        for (const char* name : {"Some", "Ok"})
+        {
+            std::optional<TypeFun> declared = globals.globalScope->lookupType(name);
+            LUAU_ASSERT(declared);
+            if (!declared)
+                continue;
+
+            declareTagValues(builtinTypes, declared->type);
+            instantiations.templates.insert(follow(declared->type));
+        }
+
+        for (const auto& [_, alias] : globals.globalScope->exportedTypeBindings)
+            instantiations.traverse(alias.type);
+        for (const auto& [_, alias] : globals.globalScope->privateTypeBindings)
+            instantiations.traverse(alias.type);
+        for (const auto& [_, binding] : globals.globalScope->bindings)
+            instantiations.traverse(binding.typeId);
+    }
 
     if (classLibraryModule)
         registerBuiltinModule(frontend, globals, "class", getClassDefinitionSource(), typeCheckForAutocomplete);
@@ -1496,6 +1590,7 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
         attachMagicFunction(*ttv->props["pack"].readTy, std::make_shared<MagicPack>());
         attachMagicFunction(*ttv->props["clone"].readTy, std::make_shared<MagicClone>());
         attachMagicFunction(*ttv->props["freeze"].readTy, std::make_shared<MagicFreeze>());
+        attachMagicFunction(*ttv->props["sort"].readTy, std::make_shared<MagicSort>());
     }
 
     if (FFlag::LuwuClasses && FFlag::LuauAllowGlobalDeclarationToBeCalledClass)
@@ -1532,7 +1627,19 @@ void registerBuiltinGlobals(Frontend& frontend, GlobalTypes& globals, bool typeC
         prepareBundleTypes(globals);
     }
     if (collectionsLibraryEnabled())
+    {
         registerBuiltinModule(frontend, globals, "collections", getCollectionsDefinitionSource(), typeCheckForAutocomplete);
+
+        // Luwu Tags (rfcs/tags.md): `types.number` and the other values that describe a container's elements are
+        // tags at runtime. Their type is the opaque `PrimitiveType` the collections declarations give them, unless a
+        // fuller `types` library declares them otherwise.
+        std::optional<Binding> types = FFlag::DebugLuwuTags ? globals.globalScope->linearSearchForBinding("types") : std::nullopt;
+        const TableType* library = types ? get<TableType>(follow(types->typeId)) : nullptr;
+        auto number = library ? library->props.find("number") : TableType::Props::const_iterator{};
+        bool opaque = library && number != library->props.end() && number->second.readTy && get<ExternType>(follow(*number->second.readTy));
+        if (opaque)
+            declareTagValues(builtinTypes, *number->second.readTy);
+    }
     // Luwu ast library: after `collections`, whose `Groups` NodeList's declaration names
     if (astLibraryEnabled())
         registerBuiltinModule(frontend, globals, "ast", getAstDefinitionSource(), typeCheckForAutocomplete);
@@ -2052,6 +2159,94 @@ bool MagicMatch::infer(const MagicFunctionCallContext& context)
     return true;
 }
 
+std::optional<TypeId> MagicSort::unfilledArgument(TypePackId arguments) const
+{
+    std::optional<TypeId> first = Luau::first(arguments);
+    if (!first)
+        return std::nullopt;
+
+    TypeId table = follow(*first);
+    const TableType* ttv = get<TableType>(table);
+    if (!ttv || ttv->state != TableState::Unsealed)
+        return std::nullopt;
+
+    if (!ttv->indexer)
+        return table;
+
+    const FreeType* element = get<FreeType>(follow(ttv->indexer->indexResultType));
+    const bool nothing_written = element && get<NeverType>(follow(element->lowerBound));
+    if (!nothing_written)
+        return std::nullopt;
+
+    return table;
+}
+
+// The type written to a table that's still being inferred. Passing the free element type itself to a comparator would let
+// the comparator's body add to what the table holds.
+static TypeId writtenElementType(TypeArena& arena, TypeId element)
+{
+    const FreeType* free_element = get<FreeType>(element);
+    if (!free_element)
+        return element;
+
+    TypeId lower = follow(free_element->lowerBound);
+    if (get<NeverType>(lower))
+        return element;
+
+    // A literal such as `{ "a" }` holds `"a"` or more, up to `string`
+    TypeId upper = follow(free_element->upperBound);
+    if (get<SingletonType>(lower) && get<PrimitiveType>(upper))
+        return upper;
+
+    const UnionType* options = get<UnionType>(lower);
+    if (!options)
+        return lower;
+
+    // A free member is `element` itself or a type bounded by `element`
+    std::vector<TypeId> written;
+    for (TypeId option : options)
+    {
+        if (!get<FreeType>(follow(option)))
+            written.push_back(follow(option));
+    }
+
+    if (written.empty())
+        return element;
+
+    if (written.size() == 1)
+        return written.front();
+
+    return arena.addType(UnionType{std::move(written)});
+}
+
+std::optional<TypeId> MagicSort::signatureFor(NotNull<ConstraintSolver> solver, TypePackId arguments) const
+{
+    std::optional<TypeId> first = Luau::first(arguments);
+    if (!first)
+        return std::nullopt;
+
+    // The generic signature reports an argument that isn't an array
+    const TableType* table = get<TableType>(follow(*first));
+    if (!table || !table->indexer)
+        return std::nullopt;
+
+    TypeArena& arena = *solver->arena;
+    const TypeId element = writtenElementType(arena, follow(table->indexer->indexResultType));
+
+    // With nothing known about the elements, a comparator is checked against the generic signature
+    const TypeId known = follow(element);
+    const FreeType* free_element = get<FreeType>(known);
+    const bool nothing_known = get<UnknownType>(known) || (free_element && get<NeverType>(follow(free_element->lowerBound)));
+    if (nothing_known)
+        return std::nullopt;
+
+    // The first parameter is the argument's type. This call then adds nothing to what the table holds.
+    const TypeId comparator = makeFunction(arena, std::nullopt, {element, element}, {solver->builtinTypes->booleanType});
+    const TypeId optional_comparator = makeOption(solver->builtinTypes, arena, comparator);
+
+    return makeFunction(arena, std::nullopt, {*first, optional_comparator}, {});
+}
+
 std::optional<WithPredicate<TypePackId>> MagicFind::handleOldSolver(
     TypeChecker& typechecker,
     const ScopePtr& scope,
@@ -2315,8 +2510,8 @@ TypeId makeStringMetatable(NotNull<BuiltinTypes> builtinTypes, SolverMode mode)
 
     if (FFlag::LuwuStringExtensions)
     {
-        // Luwu String Extensions (rfcs/string-extensions.md): the trims take any number of strings to remove.
-        // startswith, endswith and contains need one needle and take any number of alternatives, so `s:startswith()` is an
+        // Luwu String Extensions (rfcs/string-extensions.md): you can pass the trims any number of strings to remove. You
+        // have to pass at least one needle to cutstart, cutend, startswith, endswith, and contains: `s:startswith()` is an
         // error.
         FunctionType trimFtv{{}, {}, arena->addTypePack(TypePack{{stringType}, stringVariadicList}), oneStringPack, {}, /* hasSelf */ true};
         trimFtv.argNames = {FunctionArgument{"self", {}}};
@@ -2332,6 +2527,13 @@ TypeId makeStringMetatable(NotNull<BuiltinTypes> builtinTypes, SolverMode mode)
         stringLib["trim"] = {trimFunc};
         stringLib["trimstart"] = {trimFunc};
         stringLib["trimend"] = {trimFunc};
+        FunctionType cutFtv{{}, {}, needleTestParams, oneStringPack, {}, /* hasSelf */ true};
+        cutFtv.argNames = {FunctionArgument{"self", {}}};
+        cutFtv.isCheckedFunction = true;
+        const TypeId cutFunc = arena->addType(std::move(cutFtv));
+
+        stringLib["cutstart"] = {cutFunc};
+        stringLib["cutend"] = {cutFunc};
         stringLib["startswith"] = {needleTestFunc};
         stringLib["endswith"] = {needleTestFunc};
         stringLib["contains"] = {needleTestFunc};
@@ -2647,7 +2849,7 @@ static bool reportLuwuNominalFirstArgument(const MagicFunctionTypeCheckContext& 
         return false;
 
     TypeId firstArgument = follow(paramTypes[0]);
-    if (!luwuNominalKind(firstArgument))
+    if (!luwuNominalKindOf(firstArgument))
         return false;
 
     ctx.typechecker->reportError(TypeMismatch{ctx.builtinTypes->tableType, firstArgument}, ctx.callSite->args.data[0]->location);
@@ -2743,10 +2945,7 @@ static void reportMetamethodsMissingSelf(const MagicFunctionTypeCheckContext& co
                 GenericError{format("'self' here is the table, which isn't a '%s'", toString(parameterTypes[0]).c_str())}, parameter->location
             );
         else
-            context.typechecker->reportError(
-                GenericError{format("Add 'self' before '%s': '%s' gets the table as its first argument", parameter->name.value, name.c_str())},
-                parameter->location
-            );
+            context.typechecker->reportError(MetamethodMissingSelf{name, parameter->name.value}, parameter->location);
     }
 }
 
@@ -3165,8 +3364,7 @@ bool MagicClassFields::infer(const MagicFunctionCallContext& context)
     // were handed the class type, its relation points (via Obj) at the corresponding instance
     // type.
     const ExternType* instanceEtv = etv;
-    bool isClassOrTraitValue = etv->root == builtinTypes->classType || etv->root == builtinTypes->traitType;
-    if (isClassOrTraitValue && etv->relation)
+    if (nominalValueKind(*etv))
     {
         if (const Obj* obj = get_if<Obj>(&*etv->relation))
             instanceEtv = get<ExternType>(follow(obj->ty));
@@ -3347,7 +3545,7 @@ static bool collectClassName(NotNull<BuiltinTypes> builtinTypes, TypeId ty, std:
         return false;
 
     TypeId root = *etv->root;
-    if (root != builtinTypes->classType && root != builtinTypes->objectType && root != builtinTypes->traitType)
+    if (root != builtinTypes->classType && !isMadeByClassRoot(builtinTypes, root) && root != builtinTypes->traitType)
         return false;
 
     // a class and its objects share a name, as do the instantiations of a generic class
@@ -3398,12 +3596,12 @@ bool MagicClassName::infer(const MagicFunctionCallContext& context)
     return true;
 }
 
-// The class value that made an object of type `ty`, or nullopt when `ty` isn't an object type known to come from one
+// The class value that made an object or tag of type `ty`, or nullopt when `ty` isn't known to come from one
 static std::optional<TypeId> classOfObjectType(NotNull<BuiltinTypes> builtinTypes, TypeId ty)
 {
-    // `class<object>` is `class`, but `class.of` of a value typed `object` has nothing to narrow to
+    // `class<object>` is `class`, but `class.of` of a value typed `object` or `tag` has nothing to narrow to
     const ExternType* etv = get<ExternType>(follow(ty));
-    if (!etv || etv->root != builtinTypes->objectType || follow(ty) == builtinTypes->objectType)
+    if (!etv || !etv->root || !isMadeByClassRoot(builtinTypes, *etv->root))
         return std::nullopt;
 
     return classValueOfObjectType(builtinTypes, ty);
@@ -3567,6 +3765,15 @@ static std::optional<TypeId> classValuesImplementing(TypeId traitObject)
     return etv->traitInfo->implementorClass;
 }
 
+// Luwu Tags (rfcs/tags.md): the type of `Continue` from `tag Continue`. The `tag` type and a tag that holds a value have more
+// than one value: failing to match one of them doesn't rule the type out.
+static bool isTagWithoutField(TypeId ty)
+{
+    const ExternType* etv = get<ExternType>(follow(ty));
+    const ClassFieldUserData* fields = etv ? dynamic_cast<const ClassFieldUserData*>(etv->userData.get()) : nullptr;
+    return fields && fields->fieldNames.empty() && luwuNominalKindOf(ty) == LuwuNominalKind::Tag;
+}
+
 void MagicClassInstanceCheck::refine(const MagicRefinementContext& context)
 {
     // The value checked is the first argument. A method call (`lib:isinstance(c)`) puts `lib` there, which is not what
@@ -3584,10 +3791,14 @@ void MagicClassInstanceCheck::refine(const MagicRefinementContext& context)
     NotNull<BuiltinTypes> builtinTypes = context.solver->builtinTypes;
     TypeId passed = objectTypeOfClassValue(builtinTypes, argTypes[1]).value_or(builtinTypes->errorType);
 
+    // Luwu Tags (rfcs/tags.md): a tag without a field is the one value of its type
+    if (passed == builtinTypes->errorType && isTagWithoutField(argTypes[1]))
+        passed = follow(argTypes[1]);
+
     // Luwu Traits (rfcs/classes/traits.md): with no specific class or trait known (`expected: class | trait`), a value that
-    // passes is only known to be some object
+    // passes is only known to be some object, or a tag
     if (passed == builtinTypes->errorType && isAnyClassOrTraitValue(builtinTypes, argTypes[1]))
-        passed = builtinTypes->objectType;
+        passed = anyMadeByClassType(builtinTypes, context.solver->arena);
     else if (std::optional<TypeId> classValues = classValuesImplementing(passed))
         passed = context.solver->arena->addType(UnionType{{passed, *classValues}});
 

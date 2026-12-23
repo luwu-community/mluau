@@ -7,6 +7,7 @@
 #include "Luau/ConstraintSet.h"
 #include "Luau/DataFlowGraph.h"
 #include "Luau/DenseHash.h"
+#include "Luau/InsertionOrderedMap.h"
 #include "Luau/Error.h"
 #include "Luau/Location.h"
 #include "Luau/Module.h"
@@ -144,7 +145,8 @@ struct ConstraintSolver
     DcrLogger* logger;
     TypeCheckLimits limits;
 
-    DenseHashMap<TypeId, const Constraint*> typeFunctionsToFinalize{nullptr};
+    // Luwu: keeps insertion order. Upstream finalizes them in an order that depends on the addresses of the types.
+    InsertionOrderedMap<TypeId, const Constraint*> typeFunctionsToFinalize;
 
     // Luwu: a return pack dispatchInferredReturn made, by the pack.
     struct InferredReturn
@@ -266,6 +268,7 @@ public:
 
     bool tryDispatch(const PushFunctionTypeConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint, bool force);
+    bool tryDispatch(const DefaultValueConstraint& c, NotNull<const Constraint> constraint, bool force);
 
     // for a, ... in some_table do
     // also handles __iter metamethod
@@ -403,6 +406,10 @@ public:
      * @returns whether or not it is unsafe to replace the free type by one of its bounds
      */
     bool hasUnresolvedConstraints(TypeId ty);
+
+    // Luwu: see MagicFunction::unfilledArgument and MagicFunction::signatureFor
+    bool mustWaitForArgument(const FunctionType& callee, TypePackId arguments, bool force) const;
+    std::optional<TypeId> magicSignature(const FunctionType& callee, TypePackId arguments);
 
     /** Attempts to unify subTy with superTy.  If doing so would require unifying
      * BlockedTypes, fail and block the constraint on those BlockedTypes.
